@@ -81,6 +81,7 @@ public:
     }
 
     bool IsConcave() const;
+    size_t InitialBeamTreeReserve() const;
     bool HasConvexComponents() const { return m_hasConvexComponents; }
 
     void Output(const std::string &name) const;
@@ -95,6 +96,7 @@ public:
     bool isConcave;
 protected:
     bool m_hasConvexComponents = false;
+    bool m_joinedBulletRosette = false;
 public:
     int nFacetsInPart = 0;
 

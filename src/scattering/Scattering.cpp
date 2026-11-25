@@ -1,5 +1,4 @@
 #include "Scattering.h"
-#include "../TraceTreeReserve.h"
 
 #include <float.h>
 #include <assert.h>
@@ -87,8 +86,7 @@ bool Scattering::EnsureBeamTree()
 {
     if (m_beamTree.capacity() == 0)
     {
-        const bool convex=!m_particle->IsConcave() && !m_particle->isAggregated;
-        m_beamTree.reserve(TraceTreeReserve::Count(std::getenv("MBS_TRACE_TREE_RESERVE"),convex));
+        m_beamTree.reserve(m_particle->InitialBeamTreeReserve());
     }
     return true;
 }

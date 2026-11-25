@@ -6495,7 +6495,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 for(const auto& row:*grid)addBase(row.capacity(),sizeof(Point3d));
             }
             if(!CpuTraceSchedule::ScratchBytes(sizeof(Beam),
-                CpuTraceSchedule::ReserveCount(std::getenv("MBS_TRACE_TREE_RESERVE"),!m_particle->IsConcave() && !m_particle->isAggregated),base,scratchEstimate))
+                m_particle->InitialBeamTreeReserve(),base,scratchEstimate))
                 throw HostMemoryReserve::BudgetExhausted("CPU trace scratch estimate overflow");
             // Hybrid has a second CPU-capable producer. Keep half the available
             // admission budget for it instead of giving both the whole budget.

@@ -75,6 +75,10 @@ int main(){
     assert(!Fine(nullptr)&&!Fine("")&&!Fine("0")&&!Fine("true")&&!Fine("10")&&Fine("1"));
     assert(ReserveCount(nullptr)==65536&&ReserveCount("0")==65536&&ReserveCount("-1")==65536);
     assert(ReserveCount("8x")==65536&&ReserveCount("8")==8);
+    assert(TraceTreeReserve::Count(nullptr,true)==4096);
+    assert(TraceTreeReserve::Count(nullptr,false,true)==8192);
+    assert(TraceTreeReserve::Count("invalid",false,true)==8192);
+    assert(TraceTreeReserve::Count("16384",false,true)==16384);
     size_t scratch=0;assert(ScratchBytes(2248,65536,17*1024*1024,scratch));
     assert(scratch==2ULL*2248*65536+17*1024*1024);
     assert(Threads(false,16,16,0,0)==16);

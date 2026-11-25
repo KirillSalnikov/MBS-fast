@@ -1,4 +1,5 @@
 #include "Particle.h"
+#include "../TraceTreeReserve.h"
 #include <algorithm>
 #include <array>
 #include <cfloat>
@@ -644,6 +645,12 @@ double MaximumPairDistance(std::vector<Point3f> &vertices)
 
 } // namespace
 
+size_t Particle::InitialBeamTreeReserve() const
+{
+    return TraceTreeReserve::Count(std::getenv("MBS_TRACE_TREE_RESERVE"),
+                                   !IsConcave() && !isAggregated, m_joinedBulletRosette);
+}
+
 Particle::Particle()
 {
     isConcave = false;
@@ -652,6 +659,7 @@ Particle::Particle()
 void Particle::SetFromFile(const std::string &filename)
 {
     m_hasConvexComponents = false;
+    m_joinedBulletRosette = false;
     std::ifstream pfile(filename, std::ios::in);
 
     if (!pfile.is_open())
@@ -1039,6 +1047,7 @@ void Particle::SetFromFile(const std::string &filename)
 void Particle::Init(int facetCount, const ::complex &refrIndex)
 {
     m_hasConvexComponents = false;
+    m_joinedBulletRosette = false;
     nFacets = facetCount;
     m_refractiveIndex = refrIndex;
 }
@@ -1306,6 +1315,7 @@ void Particle::FindFlippedFacets(std::vector<unsigned> &facetIndices) const
 void Particle::Concate(const std::vector<Particle> &parts)
 {
     m_hasConvexComponents = false;
+    m_joinedBulletRosette = false;
     int i = 0;
     nFacets = 0;
 
