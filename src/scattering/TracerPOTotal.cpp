@@ -803,15 +803,16 @@ static long long PreparedStorageBudgetBytes()
 class PreparedChunkController
 {
 public:
-    explicit PreparedChunkController(int maximumChunk, int residentChunks = 1,const std::string& profileKey="")
+    explicit PreparedChunkController(int maximumChunk, int residentChunks = 1,const std::string& profileKey="", int pilot=16)
         : m_maximum(std::max(1, maximumChunk)), m_residentChunks(std::max(1,residentChunks)),
-          m_next(std::min(16, m_maximum)),
+          m_next(std::min(pilot, m_maximum)),
           m_safeBytesPerOrientation(0),m_profileKey(profileKey)
     {
         const auto saved=PreparedMemoryProfile::Get(m_profileKey);
         if(saved.observations>=128&&saved.safeBytes>0){
             m_safeBytesPerOrientation=saved.safeBytes;
             m_next=saved.Start(m_maximum,PreparedStorageBudgetBytes()/m_residentChunks);
+            if(pilot==1) m_next=std::min(m_next,std::max(1,saved.largestChunk));
             std::cerr << "Prepared memory reuse: observations=" << saved.observations
                 << " safe_KiB_per_orientation=" << saved.safeBytes/1024.
                 << " initial_chunk=" << m_next << " live_RAM_guard=on" << std::endl;
@@ -6261,7 +6262,10 @@ void TracerPOTotal::TraceWeightedOrientations(
     }
 #endif
     const bool pipeline=m_orientationPipeline && handlerPO->IsGpuEnabled();
-    PreparedChunkController memoryChunks(maximumChunk,(pipeline ? 2:1)*(m_pairedDepth?2:1),m_preparedMemoryKey);
+    // An unmeasured deep, joined rosette can produce hundreds of MiB per orientation.
+    const bool heavyRosette=m_particle->IsJoinedBulletRosette() && m_scattering->GetMaxReflections()>=12;
+    PreparedChunkController memoryChunks(maximumChunk,(pipeline ? 2:1)*(m_pairedDepth?2:1),
+                                         m_preparedMemoryKey,heavyRosette?1:16);
     int nThreads = 1;
 #ifdef _OPENMP
     #pragma omp parallel

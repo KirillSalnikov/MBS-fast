@@ -82,6 +82,7 @@ public:
 
     bool IsConcave() const;
     size_t InitialBeamTreeReserve() const;
+    bool IsJoinedBulletRosette() const { return m_joinedBulletRosette; }
     bool HasConvexComponents() const { return m_hasConvexComponents; }
 
     void Output(const std::string &name) const;
