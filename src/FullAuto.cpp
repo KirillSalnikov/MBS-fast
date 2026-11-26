@@ -825,6 +825,9 @@ struct WorkerService {
     }
 };
 const char* BudgetPolicy();
+struct UnavailableCachedWork : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 struct Engine {
     const ArgPP& args;const RunConfig& config;std::string exe,root,signature,binaryHash,weightFile;
     std::string compatibleBinary,compatibleHash;
@@ -1999,7 +2002,11 @@ struct Engine {
     #include "FullAutoCutoffCorrection.inc"
     void ExecutePrepared(std::vector<Job>& result,std::vector<std::vector<std::string>>& commands,const std::vector<size_t>& todo,const std::function<void(size_t)>& onComplete={}){
         if(balancedCorrection&&!correctionExecuting&&ExecuteCorrected(result,commands,todo,onComplete))return;
-        Require(!forbidNativeWork||todo.empty(),"read-only probe would launch native optical work"+(todo.empty()?std::string():std::string(" N=")+Number(result[todo[0]].count)+" seed="+Number(result[todo[0]].seed)+" depth="+Number(result[todo[0]].depth)+" rows="+Number(result[todo[0]].inputAngles.size())+" execution="+result[todo[0]].executionHash+" folder="+result[todo[0]].folder));
+        if(forbidNativeWork&&!todo.empty()){
+            const auto& job=result[todo.front()];
+            throw UnavailableCachedWork("fullauto: read-only probe would launch native optical work N="+Number(job.count)
+                +" seed="+Number(job.seed)+" depth="+Number(job.depth)+" folder="+job.folder);
+        }
         std::map<size_t,std::string> packetProfiles;
         std::map<std::string,long long> packetOrientations;
         for(size_t index:todo){

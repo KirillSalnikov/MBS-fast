@@ -209,8 +209,9 @@ std::string SaveRoundDiagnostics(Engine& e,const AdaptiveState& state,const Adap
     return folder;
 }
 const char* BudgetPolicy();
+const char* PrefixStabilityPolicy(const Engine&);
 void UpdatePassStreak(Engine& e,AdaptiveState& state,bool passed,const AdaptiveData& data,const std::string& snapshot){
-    const std::string key=Hash(e.ExecutionHash()+data.sources+Number(e.statistical)+" "+Number(e.interpolation)+" "+BudgetPolicy()+" "+OutputDecisionPolicyIdentity(e)+" all-level-paired-prefix-v1 "+Number(passed));
+    const std::string key=Hash(e.ExecutionHash()+data.sources+Number(e.statistical)+" "+Number(e.interpolation)+" "+BudgetPolicy()+" "+OutputDecisionPolicyIdentity(e)+" "+PrefixStabilityPolicy(e)+" "+Number(passed));
     const std::string path=e.root+"/production_validation_receipt.tsv";bool reused=false;int result=std::min(state.streak,e.stablePasses);
     if(Exists(path)){const auto text=Read(path);const auto end=text.find('\n');Require(end!=std::string::npos&&Hash(text.substr(end+1))==text.substr(0,end),"production validation receipt changed");
         std::istringstream in(text.substr(end+1));std::string signature,savedKey,extra;int count;bool savedPass;
