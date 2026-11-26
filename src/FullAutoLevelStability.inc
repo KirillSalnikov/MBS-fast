@@ -23,19 +23,23 @@ long long PrefixMinimumCount(const Engine& e,size_t level,size_t levels){
     // check; this avoids imposing a huge base count on every correction.
     return std::max(2LL*e.minimum,std::min(2LL*e.initial,16LL*e.minimum));
 }
+struct CachedWorkOnly {
+    Engine& engine;bool previous;
+    CachedWorkOnly(Engine& e,bool enable):engine(e),previous(e.forbidNativeWork){if(enable)e.forbidNativeWork=true;}
+    ~CachedWorkOnly(){engine.forbidNativeWork=previous;}
+};
 // Select by sampling metadata alone. An early check may use only complete
 // half-prefixes, including the lower-depth leg of every paired correction.
-std::vector<size_t> CachedHalfRows(Engine& e,int half,const std::vector<int>& legs,
-                                   std::vector<size_t> rows){
+std::vector<size_t> CachedWindowRows(Engine& e,int count,int depth,int offset,std::vector<size_t> rows){
     if(!e.angularCache||(e.controls&&!e.sharedMeans))return {};
-    for(int depth:legs)for(unsigned seed:e.seeds){
+    for(unsigned seed:e.seeds){
         if(rows.empty())return {};
         const auto angles=Angles(e.theta,rows);
         std::vector<bool> covered(rows.size(),false);
         size_t missing=rows.size();
-        for(const auto& entry:e.SamplingCandidates(half,seed,depth,0)){
+        for(const auto& entry:e.SamplingCandidates(count,seed,depth,offset)){
             const Job& job=*entry.second;
-            if(!e.SameSampling(job,half,seed,depth,0))continue;
+            if(!e.SameSampling(job,count,seed,depth,offset))continue;
             Engine::MatchingAngularRows(job.inputAngles,angles,[&](size_t index){
                 const size_t pos=std::lower_bound(angles.begin(),angles.end(),job.inputAngles[index])-angles.begin();
                 if(!covered[pos]){covered[pos]=true;--missing;}
@@ -46,17 +50,44 @@ std::vector<size_t> CachedHalfRows(Engine& e,int half,const std::vector<int>& le
         for(size_t i=0;i<rows.size();++i)if(covered[i])rows[kept++]=rows[i];
         rows.resize(kept);
     }
+    return rows;
+}
+std::vector<size_t> CachedHalfRows(Engine& e,int half,const std::vector<int>& legs,std::vector<size_t> rows){
+    CachedWorkOnly guard(e,true);
+    for(int depth:legs){
+        auto ready=CachedWindowRows(e,half,depth,0,rows);
+        if(ready.size()<rows.size()&&e.incremental&&half>e.orientationBlock){
+            std::vector<size_t> blocks;
+            std::set_difference(rows.begin(),rows.end(),ready.begin(),ready.end(),std::back_inserter(blocks));
+            for(int offset=0;offset<half&&!blocks.empty();offset+=e.orientationBlock)
+                blocks=CachedWindowRows(e,std::min(e.orientationBlock,half-offset),depth,offset,std::move(blocks));
+            // The native grid requires two angles. A singleton can share the
+            // exact same block windows at a second requested angle.
+            auto grid=blocks;
+            if(grid.size()==1){
+                const size_t pad=grid.front()==0?e.theta.size()-1:0;
+                std::vector<size_t> padding{pad};
+                for(int offset=0;offset<half&&!padding.empty();offset+=e.orientationBlock)
+                    padding=CachedWindowRows(e,std::min(e.orientationBlock,half-offset),depth,offset,std::move(padding));
+                if(!padding.empty()&&pad!=grid.front()){grid.push_back(pad);std::sort(grid.begin(),grid.end());}
+            }
+            if(grid.size()>=2){
+                try{
+                    e.PrefixStage(half,e.seeds.data(),8,depth,Angles(e.theta,grid));
+                    ready.insert(ready.end(),blocks.begin(),blocks.end());
+                    std::sort(ready.begin(),ready.end());
+                }catch(const UnavailableCachedWork&){/* keep only previously assembled rows */}
+            }
+        }
+        rows=std::move(ready);
+        if(rows.empty())break;
+    }
     if(rows.size()==1){
         double padding;
         if(!CachedPrefixPadding(e,half,legs.back(),legs.size()>1?legs.front():0,e.theta[rows.front()],e.seeds.data(),padding))return {};
     }
     return rows;
 }
-struct CachedWorkOnly {
-    Engine& engine;bool previous;
-    CachedWorkOnly(Engine& e,bool enable):engine(e),previous(e.forbidNativeWork){if(enable)e.forbidNativeWork=true;}
-    ~CachedWorkOnly(){engine.forbidNativeWork=previous;}
-};
 struct LevelPrefixDecision {
     Budgets required;std::vector<std::vector<double>> errors;bool passed=true;
     size_t failed=0,failedJoint=0;std::string sources,table,jointTable;
