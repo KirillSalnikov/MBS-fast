@@ -82,7 +82,11 @@ bool RestoreTuning(){
     // override must retain the freshly divided host budget, not multiply the
     // old per-worker allocation by the new number of slots.
     if(!dispatchGpus.empty()){hostBudgetMb=std::min(hostBudgetMb,dispatchHostBudget);ValidateDispatchResources();}
-    const auto backend=std::find(base.begin(),base.end(),"--po-trace-backend");if(backend!=base.end()&&std::next(backend)!=base.end()&&*std::next(backend)=="hybrid")kernel.pipeline=true;
+    const auto backend=std::find(base.begin(),base.end(),"--po-trace-backend");
+    if(backend!=base.end()&&std::next(backend)!=base.end()){
+        const auto& mode=*std::next(backend);
+        if(mode=="hybrid"||mode=="packet-hybrid")kernel.pipeline=true;
+    }
     SetMirror(false);return true;
 }
 void TuneResources(const std::vector<double>& x){
@@ -240,10 +244,22 @@ void TuneTracing(const std::vector<double>& x){
     double best=cpuSeconds;std::string chosen="cpu";std::ostringstream report;
     report<<"{\"count_per_seed\":"<<n<<",\"theta_rows\":"<<x.size()<<",\"phi\":"<<phi<<",\"depth\":"<<target
           <<",\"tolerance\":"<<Number(traceTolerance)<<",\"candidates\":[{\"backend\":\"cpu\",\"wall_seconds\":"<<Number(cpuSeconds)<<",\"error\":0}";
-    for(const char* mode:{"resident","hybrid"}){
+    // On transparent coherent bullets and droxtals test the packet hybrid
+    // in the existing hybrid trial. Its bounded device queue also handles
+    // deep rays that overflow the legacy resident queue.
+    const bool packetHybrid=!args.IsCatched("incoh")&&args.IsCatched("p")
+        &&(args.GetIntValue("p")==2||args.GetIntValue("p")==4)
+        &&WorkerGpus().size()==1&&workerThreads>=2&&dispatchThreads!=1;
+    for(const char* mode:{"resident",packetHybrid?"packet-hybrid":"hybrid"}){
         select(mode);const double begin=Seconds();auto candidate=DirectStage(n,seeds,8,target,x,false);const double wall=Seconds()-begin;
         double error=0;bool acceptedGpu=false;
         for(size_t i=0;i<candidate.size();++i){error=std::max(error,Difference(candidate[i].matrix,reference[i].matrix,reference[i].matrix));
+            if(std::string(mode)=="packet-hybrid"){
+                const std::string suffix="/result/result_integrals.tsv";
+                const auto baseline=reference[i].folder+suffix,trial=candidate[i].folder+suffix;
+                error=std::max(error,Exists(baseline)&&Exists(trial)
+                    ?PacketIntegralDifference(Read(baseline),Read(trial)):1e100);
+            }
             for(size_t t=0;t<reference[i].matrix.size();++t){
                 const auto& a=candidate[i].matrix[t];const auto& b=reference[i].matrix[t];
                 if(!(a[0]>0)){error=std::numeric_limits<double>::infinity();continue;}
