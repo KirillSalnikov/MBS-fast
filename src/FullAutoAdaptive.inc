@@ -877,17 +877,20 @@ int RunAdaptive(Engine& e){
             e.Record(e.root+"/interpolation_production_mode.json","{\"common_prefix\":"+std::string(common?"true":"false")+",\"output_cache_policy\":\"complete-compatible-prefixes-v1\",\"geometry_counts_frozen_before_output_promotion\":true,\"geometry_sources_saved\":true,\"output_statistics_recomputed\":true}");
             common=true;
         }
-        e.SetExecutionPhase("level_prefix_validation",state.round);
-        const auto prefixCheck=CheckLevelPrefixes(e,depths,state,stage,ids);
         bool positive=true;for(const auto& m:Mean(interp.output))positive=positive&&m[0]>0;
 
         Statistics output;if(positive)output=Estimate(interp.output);double outputCI=positive?StatisticalError(e,output):1e100;
-        double change=0;bool previous=true,coarse=true;for(size_t r=0;r<ids.size();++r){const size_t id=ids[r];previous=previous&&state.valid[id];coarse=coarse&&state.coarse[id];if(state.valid[id])for(int j=0;j<16;++j)change=std::max(change,std::fabs(stats.mean[r][j]-state.previous[id][j])/stats.mean[r][0]);}
+        double change=0;bool previous=true;for(size_t r=0;r<ids.size();++r){const size_t id=ids[r];previous=previous&&state.valid[id];if(state.valid[id])for(int j=0;j<16;++j)change=std::max(change,std::fabs(stats.mean[r][j]-state.previous[id][j])/stats.mean[r][0]);}
         if(!previous)change=1e100;
         PointwiseDecision budget;if(positive)budget=CheckPointwiseBudget(e,stats,output,interp,ids,"production");
         const auto angularSampling=CheckAngularSampling(e,state,stage,ids,data,stats);
         e.angularSamplingStatus=",\"angular_sampling_checked\":true"+AngularSamplingFields(angularSampling)+",\"angular_sampling_round\":"+Number(state.round);
-        const bool pass=positive&&budget.directPass&&budget.outputPass&&interp.maximum<=e.interpolation&&change<=NumericalBudget(e)&&coarse&&angularSampling.passed;
+        const bool otherChecksPassed=positive&&budget.directPass&&budget.outputPass
+            &&interp.maximum<=e.interpolation&&previous&&change<=NumericalBudget(e)&&angularSampling.passed;
+        e.SetExecutionPhase("level_prefix_validation",state.round);
+        const auto prefixCheck=CheckLevelPrefixes(e,depths,state,stage,ids,otherChecksPassed);
+        const bool coarse=prefixCheck.passed;
+        const bool pass=otherChecksPassed&&coarse;
         e.SetExecutionPhase("publishing_matrix",state.round);
         const std::string roundSnapshot=SaveRoundDiagnostics(e,state,stage,stats,ids,interp.errors,x);
         SaveAngularSampling(e,angularSampling,roundSnapshot);

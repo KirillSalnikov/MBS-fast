@@ -178,12 +178,12 @@ void PrefixPolicyMigration(const std::string& root){
     e.forbidNativeWork=true;e.seeds.assign(production,production+8);
     AdaptiveData quiet;quiet.levels.assign(3,Samples(8,Matrix(3)));
     for(auto& sample:quiet.levels[0])for(auto& row:sample)row[0]=100;
-    const auto gate=CheckLevelPrefixes(e,{8,10,12},state,quiet,{0,1,2});
+    const auto gate=CheckLevelPrefixes(e,{8,10,12},state,quiet,{0,1,2},false);
     Require(!gate.passed&&gate.failed>=9&&state.coarse==std::vector<bool>(3,false),
             "quiet under-sampled levels inherited a stale accepted flag");
     for(const auto& level:gate.required)for(int count:level)Require(count==1024,
             "quiet first-pilot correction was not scheduled for growth");
-    e.maxCount=512;const auto capped=CheckLevelPrefixes(e,{8,10,12},state,quiet,{0,1,2});
+    e.maxCount=512;const auto capped=CheckLevelPrefixes(e,{8,10,12},state,quiet,{0,1,2},false);
     Require(!capped.passed&&capped.required==state.counts,
             "exhausted orientation cap accepted a quiet pilot or exceeded the explicit cap");
 }
@@ -270,7 +270,7 @@ void JointPrefixGate(const std::string& root){
         state.coarse.assign(2,true);AdaptiveData stage;stage.levels.assign(3,Samples(8,Matrix(2)));
         for(auto& sample:stage.levels[0])for(auto& row:sample)row[0]=100;
         stage.costs.assign(3,std::vector<double>(2,1));stage.analytic.assign(2,0);
-        const size_t jobs=e.cache.size();const auto decision=CheckLevelPrefixes(e,depths,state,stage,{0,1});
+        const size_t jobs=e.cache.size();const auto decision=CheckLevelPrefixes(e,depths,state,stage,{0,1},false);
         Require(!decision.passed&&state.coarse==std::vector<bool>(2,false),
                 scenario?"opposite failing levels canceled the prefix gate":"aligned small corrections escaped the joint prefix gate");
         bool growth=false;for(const auto& level:decision.required)for(int n:level)growth=growth||n>1024;
