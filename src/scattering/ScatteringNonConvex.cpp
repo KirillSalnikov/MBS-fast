@@ -351,7 +351,7 @@ double ProjectedSignedArea(const ProjectedPolygon &polygon)
     for (size_t i = 0; i < polygon.size; ++i)
     {
         const Point2f &a = polygon.vertices[i];
-        const Point2f &b = polygon.vertices[(i + 1) % polygon.size];
+        const Point2f &b = polygon.vertices[i + 1 == polygon.size ? 0 : i + 1];
         twiceArea += a.x*b.y - a.y*b.x;
     }
     return 0.5*twiceArea;
@@ -369,7 +369,7 @@ const ProjectedPolygon &IntersectProjectedFacets(const ProjectedPolygon &subject
     for (size_t edge = 0; edge < clip.size; ++edge)
     {
         const Point2f &a = clip.vertices[edge];
-        const Point2f &b = clip.vertices[(edge + 1) % clip.size];
+        const Point2f &b = clip.vertices[edge + 1 == clip.size ? 0 : edge + 1];
         size_t insideCount = 0;
         for (size_t i = 0; i < input->size; ++i)
         {
@@ -417,7 +417,7 @@ const ProjectedPolygon &IntersectProjectedFacets(const ProjectedPolygon &subject
 }
 
 bool ProjectedOverlapPoint(const ProjectedPolygon &first,
-                           const ProjectedPolygon &second,
+                           ProjectedPolygon &second,
                            double areaTolerance,
                            Point2f &point)
 {
@@ -425,6 +425,9 @@ bool ProjectedOverlapPoint(const ProjectedPolygon &first,
         || first.maxY < second.minY || second.maxY < first.minY)
         return false;
 
+    // Only a bounding-box hit needs the winding of the clipping polygon.
+    if (second.orientation == 0.0)
+        second.orientation = ProjectedSignedArea(second) >= 0.0 ? 1.0 : -1.0;
     const ProjectedPolygon &overlap = IntersectProjectedFacets(first, second, areaTolerance);
     if (overlap.size < 3
         || std::fabs(ProjectedSignedArea(overlap)) <= areaTolerance)
@@ -1179,16 +1182,25 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
     static thread_local std::vector<ProjectedPolygon> projected;
     if (projected.size() < count)
         projected.resize(count);
-    for (size_t index = 0; index < count; ++index)
+    // A beam defines its own projection axes. Reuse a facet only within
+    // this sort, after the first pair that needs its projected outline.
+    unsigned char projectionReady[MAX_FACET_NUM];
+    std::memset(projectionReady, 0, count);
+    const auto projection = [&](size_t index) -> ProjectedPolygon&
     {
-        projected[index].Clear();
+        ProjectedPolygon &polygon = projected[index];
+        if (projectionReady[index])
+            return polygon;
+        polygon.Clear();
         const Polygon &facet = m_facets[ordered[index].facetId];
         for (int vertex = 0; vertex < facet.nVertices; ++vertex)
-            projected[index].PushWithBounds(Point2f(
+            polygon.PushWithBounds(Point2f(
                 DotProduct(facet.arr[vertex], axisU),
                 DotProduct(facet.arr[vertex], axisV)));
-        projected[index].orientation = ProjectedSignedArea(projected[index]) >= 0.0 ? 1.0 : -1.0;
-    }
+        polygon.orientation = 0.0;
+        projectionReady[index] = 1;
+        return polygon;
+    };
 
     // The relation graph is sparse and contains at most 256 vertices. Keep it
     // as a compact fixed bit matrix: this avoids four heap allocations and
@@ -1202,6 +1214,7 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
     std::memset(indegree, 0, count*sizeof(indegree[0]));
     const double areaTolerance = geometry_area_tolerance(
         m_geometryScale);
+    bool needsReordering = false;
     for (size_t first = 0; first < count; ++first)
     {
         for (size_t second = first + 1; second < count; ++second)
@@ -1212,7 +1225,7 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
             if (facetsPerPart > 0 && facingPart[first] != 0 && facingPart[first] == facingPart[second])
                 continue;
             Point2f overlapPoint;
-            if (!ProjectedOverlapPoint(projected[first], projected[second],
+            if (!ProjectedOverlapPoint(projection(first), projection(second),
                                        areaTolerance, overlapPoint))
                 continue;
 
@@ -1238,6 +1251,7 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
 
             const size_t before = firstDepth < secondDepth ? first : second;
             const size_t after = firstDepth < secondDepth ? second : first;
+            needsReordering |= before > after;
             const size_t word = after >> 6;
             const uint64_t mask = uint64_t(1) << (after & 63);
             if (!(precedes[before][word] & mask))
@@ -1246,6 +1260,15 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
                 ++indegree[after];
             }
         }
+    }
+
+    // With only forward edges, the stable topological pass emits the input
+    // order: once indices below i are emitted, i has no remaining predecessor.
+    if (!needsReordering)
+    {
+        for (size_t i = 0; i < count; ++i)
+            facetIDs.arr[i] = ordered[i].facetId;
+        return;
     }
 
     unsigned char emitted[MAX_FACET_NUM];
