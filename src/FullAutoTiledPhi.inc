@@ -17,19 +17,23 @@ bool CanTilePhi(const std::vector<int>& rules) const {
     return coherent && !go && config.useGpu && !phiCutoffPilot
         && args.IsCatched("rosette_joined") && rules.size()>=3 && !fixedPhi && pilot>=16
         && WorkerGpus().size()==1 && workerPolicy=="persistent" && memoryMode && checkpointInterval==0
-        && !args.IsCatched("trace_cache_mb") && !args.IsCatched("chunk") && workerChunk==0 && !mirror && (!controls||sharedMeans);
+        && !args.IsCatched("trace_cache_mb") && !args.IsCatched("chunk") && workerChunk==0 && (!controls||sharedMeans);
 }
 
 bool FillTiledPhi(std::map<int,std::vector<Job>>& table,const unsigned* seedSet,int first,int end,
                   const std::vector<int>& rules,int depth,const std::vector<double>& x,
-                  const std::function<bool()>& stopReplay={}) {
+                  int& tileSize,const std::function<bool()>& stopReplay={}) {
     // Restrict the temporary cache to the existing host memory allowance. The worker
     // also clamps the actual cache to the live per-process budget and available RAM.
     const char* cap=std::getenv("MBS_HOST_MEM_BUDGET_MB");
     const long long allowance=cap?std::min(hostBudgetMb,std::atoll(cap)):hostBudgetMb;
     const auto limits=TraceCachePolicy::Resolve(true,true,512,QueryRuntimeMemorySnapshot().ramAvailableKb,true,allowance,false);
-    const int initialTile=phiPeakKiB>0?FullAutoPhiTileMemory::Fit(limits.hostMiB,phiPeakKiB,16):4;
-    int tileSize=initialTile;
+    const int fit=phiPeakKiB>0?FullAutoPhiTileMemory::Fit(limits.hostMiB,phiPeakKiB,16):(mirror?1:4);
+    // Keep a smaller tile learned during replay on subsequent scrambles. Recheck
+    // the memory limit in case other workers have since consumed host RAM.
+    tileSize=tileSize>0?std::min(tileSize,fit):fit;
+    const int initialTile=tileSize;
+    int uncachedSingles=0;
     unsigned long long hitCount=0,missCount=0;
     const int savedPhi=phi;
     struct RestorePhi {int& phi;int old;~RestorePhi(){phi=old;}} restorePhi{phi,savedPhi};
@@ -78,6 +82,16 @@ bool FillTiledPhi(std::map<int,std::vector<Job>>& table,const unsigned* seedSet,
                 out.controlRefinement=std::max(out.controlRefinement,part.controlRefinement);
             }
             hitCount+=tileHits;missCount+=tileMisses;
+            if(mirror && stopReplay && length==1){
+                // A sequence of complete cache misses at the smallest tile
+                // offers no traced beams to share. Use normal validation.
+                uncachedSingles=(tileHits==0 && tileMisses>=rules.size()-1)?uncachedSingles+1:0;
+                if(uncachedSingles>=8){
+                    Log("phi_tile_cache_misses","{\"consecutive_orientations\":"+Number(uncachedSingles)
+                        +",\"cache_mib\":"+Number(limits.hostMiB)+"}");
+                    return false;
+                }
+            }
             if(tileHits<3*tileMisses && tileSize>1)tileSize/=2;
             offset+=length;
         }
@@ -126,13 +140,14 @@ bool BuildTiledPhi(const std::vector<int>& rules,int depth,const std::vector<dou
     // Once elapsed time alone fails the final cost test, further tiles cannot
     // change the decision. All standalone validation samples remain available.
     const auto replaySubmitted=nativeSubmitted;
-    if(!FillTiledPhi(replay,validation,1,2,rules,depth,x,[&]{
+    int tileSize=0;
+    if(!FillTiledPhi(replay,validation,1,2,rules,depth,x,tileSize,[&]{
         return 7*(Seconds()-replayStart)>=6*baselineSeconds;
     })){
         Log("phi_reuse_decision","{\"depth\":"+Number(depth)+",\"orientations\":"+Number(pilot)
             +",\"baseline_seconds\":"+Number(baselineSeconds)+",\"replay_seconds\":"+Number(Seconds()-replayStart)
             +",\"replay_requests\":"+Number(nativeSubmitted-replaySubmitted)
-            +",\"reason\":\"replay exceeded cost limit\",\"use_tiled_phi\":false}");
+            +",\"reason\":\"replay exceeded cost limit or repeatedly missed at minimum tile\",\"use_tiled_phi\":false}");
         return false;
     }
     const double replaySeconds=Seconds()-replayStart;
@@ -166,9 +181,9 @@ bool BuildTiledPhi(const std::vector<int>& rules,int depth,const std::vector<dou
         +",\"finite\":"+(consistent?"true":"false")+",\"max_difference_over_M11\":"+Number(difference)
         +",\"max_normalized_difference\":"+Number(ratioDifference)+",\"use_tiled_phi\":"+(use?"true":"false")+"}");
     if(!use)return false;
-    FillTiledPhi(t.validation,validation,2,8,rules,depth,x);
+    FillTiledPhi(t.validation,validation,2,8,rules,depth,x,tileSize);
     // With score-floor screening, fit only rules that survive the screen.
-    if(controls&&!phiScoreFloor)FillTiledPhi(t.fit,training,0,8,rules,depth,x);
+    if(controls&&!phiScoreFloor)FillTiledPhi(t.fit,training,0,8,rules,depth,x,tileSize);
     Log("tiled_phi_calibration","{\"rules\":"+Number(rules.size())+",\"depth\":"+Number(depth)
         +",\"count_per_seed\":"+Number(pilot)+",\"standalone_timing_seeds\":2,\"validation_seeds\":8"
         +",\"training_seeds\":"+Number(t.fit.empty()?0:8)+",\"wall_seconds\":"+Number(Seconds()-start)
