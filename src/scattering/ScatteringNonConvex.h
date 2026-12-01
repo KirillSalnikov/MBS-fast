@@ -11,6 +11,7 @@ class ReturnedBeams;
 class ScatteringNonConvex : public Scattering
 {
     ReturnedBeams *returnedSink = nullptr;
+    bool TraceRootGroups();
     void AppendOutgoingBeam(std::vector<Beam> &beams, const Beam &beam);
 public:
     bool ScatterLightPacked(std::vector<Beam> &shadow, ReturnedBeams &destination);

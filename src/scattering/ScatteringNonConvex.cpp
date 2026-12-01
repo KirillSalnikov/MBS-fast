@@ -6,6 +6,9 @@
 #include <assert.h>
 #include <iostream>
 #include <cstdlib>
+#include <future>
+#include <atomic>
+#include "../CpuTraceSchedule.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -543,7 +546,13 @@ bool ScatteringNonConvex::ScatterLight(double /*beta*/, double /*gamma*/,
     if (!SplitLightToBeams())
         return false;
     const auto splitStarted = std::chrono::high_resolution_clock::now();
-    const bool ok = SplitBeams(scaterredBeams);
+    bool ok;
+    if(returnedSink && returnedSink->traceLanes>1 && !m_gpuTracePrefilter &&
+       !m_tracePrefilterStats && m_traceMaxBeams==0 && m_treeSize>=4){
+        ok=TraceRootGroups();
+    }else{
+        ok=SplitBeams(scaterredBeams);
+    }
     if (m_tracePrefilterStats)
     {
         const auto finished = std::chrono::high_resolution_clock::now();
@@ -566,6 +575,65 @@ bool ScatteringNonConvex::ScatterLight(double /*beta*/, double /*gamma*/,
         std::cout.flags(savedFlags);
         std::cout.precision(savedPrecision);
     }
+    return ok;
+}
+
+bool ScatteringNonConvex::TraceRootGroups()
+{
+    // Keep the global initial-ray reference. Every stack subsequently grows
+    // only descendants of its assigned roots. Terminal rays refer to their
+    // worker's buffer but are visited in the original depth-first order.
+    const std::vector<Beam> roots(m_beamTree);
+    const size_t groupSize=2, groups=(roots.size()+groupSize-1)/groupSize;
+    const unsigned lanes=std::min<size_t>(returnedSink->traceLanes,groups);
+    ReturnedBeams &output=*returnedSink;
+    output.OpenLanes(lanes,groups);
+    std::atomic<size_t> next(0);
+    const auto trace=[&](ScatteringNonConvex &scatter,unsigned lane){
+        ReturnedBeams &rays=output.Lane(lane);
+        struct RestoreSink {
+            ReturnedBeams *&slot; ReturnedBeams *previous;
+            ~RestoreSink(){slot=previous;}
+        } restore{scatter.returnedSink,scatter.returnedSink};
+        scatter.returnedSink=&rays;
+        std::vector<Beam> scratch;
+        for(size_t group=next.fetch_add(1);group<groups;group=next.fetch_add(1)){
+            const size_t end=roots.size()-group*groupSize;
+            const size_t begin=end>groupSize?end-groupSize:0;
+            scatter.m_beamTree.assign(roots.begin()+begin,roots.begin()+end);
+            scatter.m_treeSize=int(end-begin);
+            const size_t first=rays.size();
+            if(!scatter.SplitBeams(scratch))return false;
+            output.RecordSpan(group,lane,first);
+        }
+        return true;
+    };
+    std::vector<double> helperCpu(lanes,0);
+    std::vector<std::future<bool>> workers;
+    for(unsigned lane=1;lane<lanes;++lane){
+        workers.emplace_back(std::async(std::launch::async,[&,lane](){
+            const double start=output.profileRoots?CpuTraceSchedule::ThreadCpuSeconds():-1;
+            std::unique_ptr<Particle> copy(new Particle(*m_particle));
+            std::unique_ptr<ScatteringNonConvex> worker(new ScatteringNonConvex(copy.get(),m_incidentLight,true,m_nActs));
+            worker->CopyRuntimeOptionsFrom(*this);
+            worker->BufferTraceStatistics();
+            worker->m_visibilityCacheOwner=m_visibilityCacheOwner?m_visibilityCacheOwner:this;
+            worker->m_visibilityCacheBuilt=true;
+            worker->BuildFacetNormalCache();
+            if(m_traceCpuProjectedPrefilter)worker->BuildFacetProjectionCache();
+            worker->m_clippingEdges=m_clippingEdges;
+            worker->m_traceRefJNorm=m_traceRefJNorm;
+            worker->m_traceRefArea=m_traceRefArea;
+            worker->m_traceRefImportance=m_traceRefImportance;
+            const bool ok=trace(*worker,lane);
+            if(start>=0) helperCpu[lane]=std::max(0.,CpuTraceSchedule::ThreadCpuSeconds()-start);
+            return ok;
+        }));
+    }
+    bool ok=trace(*this,0);
+    for(auto &worker:workers){const bool success=worker.get();ok=ok && success;}
+    output.FinishLanes();
+    for(double seconds:helperCpu) output.helperCpuSeconds+=seconds;
     return ok;
 }
 

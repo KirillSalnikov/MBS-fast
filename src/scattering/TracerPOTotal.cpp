@@ -6510,6 +6510,18 @@ void TracerPOTotal::TraceWeightedOrientations(
         }
         const auto cpuPreparationStarted=profileOrientation?CpuTraceSchedule::Clock::now():CpuTraceSchedule::Clock::time_point();
         const long long rssBefore=profileOrientation?ReadProcessRssKb():0;
+        size_t traceLanes = 1;
+        if (compactRosette && heavyRosette && fineSchedule && EnvEnabled("MBS_ROSETTE_ROOT_SPLIT")) {
+            int threadBudget = prepareThreads;
+#ifdef _OPENMP
+            threadBudget = std::min(threadBudget, omp_get_thread_limit());
+#endif
+            const size_t memoryLanes = scratchBudget / scratchEstimate / cpuPrepareThreads;
+            const size_t cpuLanes = std::max(1, threadBudget / cpuPrepareThreads);
+            traceLanes = std::max<size_t>(1, std::min({size_t(4), memoryLanes, cpuLanes}));
+        }
+        size_t traceGroups=0;
+        double helperCpuSeconds=0;
         std::vector<CpuTraceSchedule::ThreadProfile> cpuProfiles(profileOrientation?size_t(cpuPrepareThreads):0);
         // std::async workers do not inherit the calling thread's OpenMP ICV.
         // Keep four concurrent GPU jobs within the requested CPU budget.
@@ -6539,6 +6551,8 @@ void TracerPOTotal::TraceWeightedOrientations(
 
             std::vector<Beam> localBeams;
             ReturnedBeams packed;
+            packed.profileRoots=profileOrientation;
+            packed.traceLanes = traceLanes;
             ScatteringNonConvex *nonconvex = compactRosette
                 ? dynamic_cast<ScatteringNonConvex *>(localScatter) : nullptr;
             double localRotationSeconds = 0.0;
@@ -6661,6 +6675,12 @@ void TracerPOTotal::TraceWeightedOrientations(
                     packedOutput = nonconvex != nullptr;
                     ok = packedOutput ? nonconvex->ScatterLightPacked(localBeams, packed)
                                    : localScatter->ScatterLight(0, 0, localBeams);
+                    if(profileOrientation && packed.TraceGroupCount()){
+                        #pragma omp atomic update
+                        traceGroups+=packed.TraceGroupCount();
+                        #pragma omp atomic update
+                        helperCpuSeconds+=packed.helperCpuSeconds;
+                    }
                 }
                 if (profileOrientation)
                 {
@@ -6765,7 +6785,8 @@ void TracerPOTotal::TraceWeightedOrientations(
                 <<" loop_sum_wall_s="<<s.loop<<" loop_max_wall_s="<<s.maxLoop
                 <<" barrier_sum_wall_s="<<s.barrier<<" barrier_max_wall_s="<<s.maxBarrier
                 <<" teardown_sum_wall_s="<<s.teardown<<" thread_cpu_available="<<(s.cpuAvailable?1:0)
-                <<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu:-1)
+                <<" root_trace_groups="<<traceGroups<<" root_helper_cpu_s="<<helperCpuSeconds
+                <<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu+helperCpuSeconds:-1)
                 <<" rss_before_MiB="<<rssBefore/1024.<<" rss_after_MiB="<<ReadProcessRssKb()/1024.
                 <<" hwm_MiB="<<ReadProcessStatusKb("VmHWM:")/1024.
                 <<" compact_returned_beams="<<(compactRosette?1:0)

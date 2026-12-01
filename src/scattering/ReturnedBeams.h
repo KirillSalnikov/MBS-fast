@@ -2,6 +2,7 @@
 
 #include "../Beam.h"
 #include <cstring>
+#include <memory>
 #include <vector>
 
 // A traced aperture can contain up to MAX_VERTEX_NUM vertices, but usually
@@ -24,24 +25,67 @@ class ReturnedBeams
         std::vector<double> ops;
 #endif
     };
-    std::vector<Ray> rays;
-    std::vector<Point3f> vertices;
-
+    // A deep trace can emit hundreds of thousands of rays before diffraction.
+    // Append fixed-size blocks without relocating the entire orientation.
+    static constexpr size_t rayBlockSize=1024, vertexBlockSize=8192;
+    static_assert(MAX_VERTEX_NUM <= vertexBlockSize, "aperture must fit in a vertex block");
+    std::vector<std::vector<Ray>> rays;
+    std::vector<std::vector<Point3f>> vertices;
+    size_t rayCount=0, vertexBlock=0;
+    struct Span { size_t lane=0, first=0, count=0; };
+    std::vector<std::unique_ptr<ReturnedBeams>> buffers;
+    std::vector<Span> spans;
+    size_t gathered=0;
 public:
+    unsigned traceLanes=1;
+    bool profileRoots=false;
+    double helperCpuSeconds=0;
+    size_t TraceGroupCount() const { return spans.size(); }
+    void OpenLanes(unsigned count, size_t groups)
+    {
+        for(unsigned n=0;n<count;++n) buffers.emplace_back(new ReturnedBeams);
+        spans.resize(groups);
+    }
+    ReturnedBeams &Lane(size_t n) { return *buffers[n]; }
+    void RecordSpan(size_t group,size_t lane,size_t start)
+    {
+        auto &span=spans[group];span.lane=lane;span.first=start;
+        span.count=buffers[lane]->rayCount-start;
+    }
+    void FinishLanes()
+    {
+        for(const auto &span:spans) gathered+=span.count;
+    }
     void Clear()
     {
-        rays.clear();
-        vertices.clear();
+        for(auto &block:rays) block.clear();
+        for(auto &block:vertices) block.clear();
+        buffers.clear();spans.clear();gathered=0;helperCpuSeconds=0;
+        rayCount=0;
+        vertexBlock=0;
     }
 
-    size_t size() const { return rays.size(); }
+    size_t size() const { return rayCount+gathered; }
 
     void Append(const Beam &beam)
     {
         if (beam.nVertices < 0 || beam.nVertices > MAX_VERTEX_NUM)
             throw std::runtime_error("invalid returned aperture vertex count");
-        rays.emplace_back();
-        Ray &ray = rays.back();
+        const size_t block=rayCount/rayBlockSize;
+        if(block==rays.size()){
+            rays.emplace_back();
+            rays.back().reserve(rayBlockSize);
+        }
+        if(!vertices.empty() && vertices[vertexBlock].size()+beam.nVertices>vertexBlockSize)
+            ++vertexBlock;
+        if(vertexBlock==vertices.size()){
+            vertices.emplace_back();
+            vertices.back().reserve(vertexBlockSize);
+        }
+        auto &points=vertices[vertexBlock];
+        rays[block].emplace_back();
+        Ray &ray=rays[block].back();
+        ++rayCount;
         ray.light = static_cast<const Light &>(beam);
         ray.track.locations = beam.locations;
 #ifdef _TRACK_ALLOW
@@ -54,8 +98,8 @@ public:
         ray.facet = beam.lastFacetId;
         ray.location = beam.location;
         ray.vertexCount = beam.nVertices;
-        ray.firstVertex = vertices.size();
-        vertices.insert(vertices.end(), beam.arr, beam.arr + beam.nVertices);
+        ray.firstVertex = vertexBlock*vertexBlockSize+points.size();
+        points.insert(points.end(), beam.arr, beam.arr + beam.nVertices);
 #ifdef _DEBUG
         ray.pols = beam.pols;
         ray.dirs = beam.dirs;
@@ -69,15 +113,26 @@ public:
     {
         const ReturnedBeams &storage;
         size_t index;
+        size_t local, endIndex, nextSpan=0;
+        const ReturnedBeams *part;
         Beam beam;
+        void SetSpan()
+        {
+            while(index==endIndex && nextSpan<storage.spans.size()){
+                const Span &span=storage.spans[nextSpan++];
+                part=storage.buffers[span.lane].get();local=span.first;endIndex+=span.count;
+            }
+        }
     public:
-        Iterator(const ReturnedBeams &s, size_t i) : storage(s), index(i) {}
-        Iterator(const Iterator &other) : storage(other.storage), index(other.index) {}
+        Iterator(const ReturnedBeams &s, size_t i) : storage(s), index(i), local(i),
+            endIndex(s.rayCount), part(&s) { if(i<s.size()) SetSpan(); }
+        Iterator(const Iterator &o) : storage(o.storage),index(o.index),local(o.local),
+            endIndex(o.endIndex),nextSpan(o.nextSpan),part(o.part) {}
         bool operator!=(const Iterator &other) const { return index != other.index; }
-        void operator++() { ++index; }
+        void operator++() { ++index; ++local; if(index==endIndex) SetSpan(); }
         Beam &operator*()
         {
-            const Ray &ray = storage.rays[index];
+            const Ray &ray=part->rays[local/rayBlockSize][local%rayBlockSize];
             static_cast<Light &>(beam) = ray.light;
             beam.locations = ray.track.locations;
 #ifdef _TRACK_ALLOW
@@ -91,7 +146,7 @@ public:
             beam.location = ray.location;
             beam.nVertices = ray.vertexCount;
             if (ray.vertexCount)
-                std::memcpy(beam.arr, storage.vertices.data() + ray.firstVertex,
+                std::memcpy(beam.arr, part->vertices[ray.firstVertex/vertexBlockSize].data() + ray.firstVertex%vertexBlockSize,
                             ray.vertexCount * sizeof(Point3f));
 #ifdef _DEBUG
             beam.pols = ray.pols;

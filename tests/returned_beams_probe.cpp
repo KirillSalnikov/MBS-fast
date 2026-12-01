@@ -47,4 +47,43 @@ int main()
     }
     storage.Clear();
     assert(storage.size() == 0);
+    // Crossing both arena boundaries, out-of-order task completion, empty
+    // spans, and a shadow prefix must all preserve depth-first iteration.
+    Beam ray;
+    ray.direction = Point3f(0, 0, 1);
+    ray.polarizationBasis = Point3f(0, 1, 0);
+    ray.J.Fill(complex(1, 0));
+    ray.locations = 0;
+    ray.nActs = 1;
+    ray.location = Location::Out;
+    ray.opticalPath = 1;
+    ray.front = 0;
+    ray.nVertices=9;
+    for(int v=0;v<9;++v) ray.arr[v]=Point3f(v,0,0);
+    ray.lastFacetId=-1;
+    storage.Append(ray);
+    storage.OpenLanes(2,4);
+    for(int group:{2,0,3,1}){
+        const int lane=group%2;
+        auto &target=storage.Lane(lane);
+        const size_t first=target.size();
+        for(int i=0;i<(group==1?0:1100);++i){
+            ray.lastFacetId=group*1100+i;
+            target.Append(ray);
+        }
+        storage.RecordSpan(group,lane,first);
+    }
+    storage.FinishLanes();
+    assert(storage.size()==3301);
+    auto it=storage.begin();
+    assert((*it).lastFacetId==-1);
+    ++it;
+    for(int group:{0,2,3})
+        for(int n=0;n<1100;++n,++it){
+            assert(it!=storage.end());
+            assert((*it).lastFacetId==group*1100+n && (*it).arr[8].cx==8);
+        }
+    assert(!(it!=storage.end()));
+    storage.Clear();
+    assert(storage.size()==0);
 }
