@@ -3,6 +3,12 @@
 #include <iostream>
 int main(){
     using namespace PreparedMemoryProfile;
+    assert(PacketBudget(600,2,0)==300);
+    assert(PacketBudget(600,2,160)==380);
+    assert(PacketBudget(600,2,800)==450);  // leave at least one quarter free
+    assert(PacketBudget(601,2,161)==381);
+    assert(PacketBudget(600,4,160)==150);  // paired/hybrid admission
+    assert(PacketBudget(600,1,160)==600);
     assert(Get("fresh").Start(512,1LL<<30)==16);
     Observe("droxtal-depth14",4096,64);
     assert(Get("droxtal-depth14").Start(512,1LL<<30)==16);

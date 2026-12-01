@@ -819,19 +819,20 @@ public:
         }
     }
 
-    int Next(int remaining) const
+    int Next(int remaining, long long occupiedBytes = 0) const
     {
-        int next=std::min(remaining,m_next);
-        if(m_safeBytesPerOrientation>0)next=int(std::min((long long)next,
-            PreparedStorageBudgetBytes()/m_residentChunks/m_safeBytesPerOrientation));
-        return std::max(1,next);
+        int next = std::min(remaining, m_next);
+        if (m_safeBytesPerOrientation > 0) {
+            next = int(std::min<long long>(next, PacketBudget(occupiedBytes) / m_safeBytesPerOrientation));
+        }
+        return std::max(1, next);
     }
 
-    void Update(const std::vector<PreparedOrientation> &prepared,
-                const char *label, int mpiRank)
+    long long Update(const std::vector<PreparedOrientation> &prepared,
+                     const char *label, int mpiRank, bool creditOccupied = false)
     {
         if (prepared.empty())
-            return;
+            return 0;
 
         long long maximumBytes = 0;
         const long long totalBytes = PreparedStorageBytes(
@@ -848,7 +849,15 @@ public:
         if(maximumBytes>static_cast<long long>(sizeof(PreparedOrientation)))
             PreparedMemoryProfile::Observe(m_profileKey,observedSafe,prepared.size());
 
-        const long long budgetBytes = PreparedStorageBudgetBytes() / m_residentChunks;
+        // Only count initialized beam descriptors in the packet currently held
+        // by the CUDA consumer. Reserve capacity and pointed-to allocations
+        // are deliberately excluded from this lower estimate.
+        long long occupiedBytes = 0;
+        if (creditOccupied) {
+            for (const auto &orientation : prepared)
+                occupiedBytes += static_cast<long long>(orientation.beams.size()) * sizeof(PreparedBeam);
+        }
+        const long long budgetBytes = PacketBudget(occupiedBytes);
         const long long byMemory = budgetBytes
             / std::max(1LL, m_safeBytesPerOrientation);
         int target = (int)std::max(
@@ -866,13 +875,19 @@ public:
                 << " KiB/orientation, budget "
                 << (double)budgetBytes / (1024.0 * 1024.0)
                 << " MiB, next chunk " << target;
+            if (creditOccupied) log << ", occupied_packet_MiB=" << occupiedBytes / 1048576.0;
             std::cerr << log.str() << std::endl;
         }
         m_reported = true;
         m_next = target;
+        return occupiedBytes;
     }
 
 private:
+    long long PacketBudget(long long occupiedBytes) const
+    {
+        return PreparedMemoryProfile::PacketBudget(PreparedStorageBudgetBytes(), m_residentChunks, occupiedBytes);
+    }
     int m_maximum;
     int m_residentChunks;
     int m_next;
@@ -6806,13 +6821,16 @@ void TracerPOTotal::TraceWeightedOrientations(
         return block;
     };
     int chunkNumber=0;
-    const auto accountPreparedBlock = [&](PreparedBlock& block){
-        if(block.memoryAccounted)return;
+    const bool creditLivePacket = heavyRosette && compactRosette &&
+        EnvEnabled("MBS_ROSETTE_ROOT_SPLIT") && EnvEnabled("MBS_ROSETTE_LIVE_PACKET");
+    const auto accountPreparedBlock = [&](PreparedBlock& block, bool credit) -> long long {
+        if(block.memoryAccounted)return 0;
         const auto started=std::chrono::steady_clock::now();
         if(m_pairedDepth)memoryChunks.Update(block.lower,"Paired depth",m_mpiRank);
-        memoryChunks.Update(block.prepared,"Orientation average",m_mpiRank);
+        const auto occupied = memoryChunks.Update(block.prepared,"Orientation average",m_mpiRank,credit);
         block.memoryAccounted=true;
         memoryAccountingSeconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+        return occupied;
     };
     auto processBlock = [&](PreparedBlock &block)
     {
@@ -7191,7 +7209,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         }
         phase2_total += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tp2).count();
 
-        accountPreparedBlock(block);
+        accountPreparedBlock(block,false);
 
         const auto reportingStarted=std::chrono::steady_clock::now();
         if (m_mpiRank == 0)
@@ -7407,10 +7425,10 @@ void TracerPOTotal::TraceWeightedOrientations(
                 }
                 // Learn the actual footprint before ordering a second live chunk.
                 // Otherwise both startup chunks use the unmeasured pilot size.
-                accountPreparedBlock(*block);
+                const long long occupied = accountPreparedBlock(*block,creditLivePacket);
                 const bool more=nextStart<myEnd;
                 const bool orderedFacet = more && orderedResidentFacet;
-                const int nextSize = more ? prefixBoundedChunk(nextStart,memoryChunks.Next(myEnd-nextStart)) : 0;
+                const int nextSize = more ? prefixBoundedChunk(nextStart,memoryChunks.Next(myEnd-nextStart,occupied)) : 0;
                 if(more && !orderedFacet)
                 {
                     request(nextStart,nextSize);nextStart+=nextSize;
