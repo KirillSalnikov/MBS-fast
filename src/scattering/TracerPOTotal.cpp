@@ -7412,6 +7412,8 @@ void TracerPOTotal::TraceWeightedOrientations(
         {
             int nextStart=myStart;const int initial=prefixBoundedChunk(nextStart,memoryChunks.Next(myEnd-nextStart));
             request(nextStart,initial);nextStart+=initial;
+            double initialWait = 0.0, consumerSeconds = 0.0;
+            size_t consumerPackets = 0;
             for(;;)
             {
                 std::unique_ptr<PreparedBlock> block;
@@ -7425,7 +7427,11 @@ void TracerPOTotal::TraceWeightedOrientations(
                 }
                 // Learn the actual footprint before ordering a second live chunk.
                 // Otherwise both startup chunks use the unmeasured pilot size.
-                const long long occupied = accountPreparedBlock(*block,creditLivePacket);
+                // Exclude the startup pilot: every consumer waits for packet one.
+                if (consumerPackets == 0) initialWait = preparedWaitSeconds;
+                const bool waitingForTrace = creditLivePacket && consumerPackets > 0 &&
+                    3.0 * (preparedWaitSeconds - initialWait) > consumerSeconds;
+                const long long occupied = accountPreparedBlock(*block, waitingForTrace);
                 const bool more=nextStart<myEnd;
                 const bool orderedFacet = more && orderedResidentFacet;
                 const int nextSize = more ? prefixBoundedChunk(nextStart,memoryChunks.Next(myEnd-nextStart,occupied)) : 0;
@@ -7433,7 +7439,13 @@ void TracerPOTotal::TraceWeightedOrientations(
                 {
                     request(nextStart,nextSize);nextStart+=nextSize;
                 }
+                const auto consumerStart = creditLivePacket ? std::chrono::steady_clock::now()
+                                                           : std::chrono::steady_clock::time_point();
                 processBlock(*block);
+                if (creditLivePacket) {
+                    consumerSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - consumerStart).count();
+                    ++consumerPackets;
+                }
                 // The eligible route stays ordered even if this packet fell
                 // back to CPU preparation: the next packet may use the GPU.
                 // Finish its controls/diffraction before new trace allocations.
