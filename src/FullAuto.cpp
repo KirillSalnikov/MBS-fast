@@ -1520,7 +1520,8 @@ struct Engine {
         const bool explicitTraceEnvironment = std::any_of(environment.active.begin(), environment.active.end(),
             [](const std::pair<std::string,std::string>& entry) {return entry.first.find("MBS_GPU_TRACE_")==0;});
         joinedRosetteCpuFacets = coherent && config.useGpu && args.IsCatched("rosette_joined")
-            && tracePolicy=="auto" && !args.IsCatched("gpu_trace") && !args.IsCatched("no_gpu_trace")
+            && (tracePolicy=="auto" || tracePolicy=="cpu")
+            && !args.IsCatched("gpu_trace") && !args.IsCatched("no_gpu_trace")
             && !args.IsCatched("no_trace_prefilter") && !args.IsCatched("trace_prefilter_stats")
             && !explicitTraceEnvironment && !restorePreviousRecipe;
         if (joinedRosetteCpuFacets) {
