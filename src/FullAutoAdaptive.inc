@@ -568,7 +568,7 @@ void PublishAuditLowerViews(Engine& e,const std::array<unsigned,8>& seeds){
 }
 std::vector<Engine::WorkRequest> AuditRequests(const Engine& e,const std::vector<int>& depths,const Budgets& counts,const std::vector<size_t>& ids,const std::vector<size_t>& knots){
     auto requests=BudgetRequests(e,depths,counts,ids);
-    if(VaryingBudgets(counts,ids))for(const auto& group:FullAutoAuditPlan::Stencils(knots,counts,ids)){
+    if((e.go||!FullAutoAuditPlan::AllRowsAreKnots(knots,e.theta.size()))&&VaryingBudgets(counts,ids))for(const auto& group:FullAutoAuditPlan::Stencils(knots,counts,ids)){
         const std::vector<size_t> nodes(group.second.rows.begin(),group.second.rows.end());const auto prefix=StencilBudgets(e,counts,group);
         auto extra=BudgetRequests(e,depths,prefix,nodes);requests.insert(requests.end(),extra.begin(),extra.end());
     }return requests;
@@ -633,10 +633,10 @@ bool IndependentAudit(Engine& e,AdaptiveState& state,const std::vector<int>& dep
             validationCounts[l][id]=std::max(validationCounts[l][id],std::min(reservation.legacyFloor,state.counts[l][id]));
         std::vector<int> chosen;for(const auto& level:validationCounts){int n=0;for(size_t id:ids)n=std::max(n,level[id]);chosen.push_back(n);}
         const bool angular=angularPlan.enabled&&attempt==0;
-        const bool common=auditLocal&&VaryingBudgets(validationCounts,ids);
+        const bool common=auditLocal&&(e.go||!FullAutoAuditPlan::AllRowsAreKnots(state.knots,e.theta.size()))&&VaryingBudgets(validationCounts,ids);
         std::ostringstream plan;plan<<"{\"schema\":1,\"audit_serial\":"<<state.auditSerial-1<<",\"allocation_from_production\":true,\"local_orientation_budgets\":"<<(auditLocal?"true":"false")
             <<",\"resumed_pending_audit\":"<<(reservation.resumed?"true":"false")<<",\"legacy_block_floor\":"<<reservation.legacyFloor<<",\"common_prefix_interpolation\":"<<(common?"true":"false")<<",\"fraction\":"<<Number(fraction)<<",\"checked_theta\":"<<ids.size()<<",\"levels\":[";
-        const auto stencils=FullAutoAuditPlan::Stencils(state.knots,validationCounts,ids);
+        const auto stencils=(!e.go&&FullAutoAuditPlan::AllRowsAreKnots(state.knots,e.theta.size()))?FullAutoAuditPlan::StencilGroups{}:FullAutoAuditPlan::Stencils(state.knots,validationCounts,ids);
         for(size_t l=0;l<depths.size();++l){uint64_t work=0,stencilWork=0,nativeWork=0;int lo=chosen[l];std::vector<int> envelope=validationCounts[l];
             for(size_t id:ids){work+=validationCounts[l][id];lo=std::min(lo,validationCounts[l][id]);}
             for(const auto& group:stencils){stencilWork+=uint64_t(group.first[l])*group.second.rows.size();
@@ -848,8 +848,10 @@ int RunAdaptive(Engine& e){
         catch(const std::exception& error){if(!e.RecoverUnsupportedControls(error,WorkingGrid(e,ids),true))throw;std::fill(state.coarse.begin(),state.coarse.end(),false);std::fill(state.valid.begin(),state.valid.end(),false);state.streak=0;SaveAdaptive(e,state);--state.round;continue;}
         e.SetExecutionPhase("interpolation_validation",state.round);
         auto interp=InterpolateBudget(e,state.knots,ids,data,&stage,&state.counts);
-        bool common=!state.interpolationCounts.empty()||(e.local&&VaryingBudgets(state.counts,ids));
-        e.Record(e.root+"/interpolation_production_mode.json","{\"common_prefix\":"+std::string(common?"true":"false")+"}");
+        const bool allDirect=!e.go&&FullAutoAuditPlan::AllRowsAreKnots(state.knots,e.theta.size());
+        bool common=!allDirect&&(!state.interpolationCounts.empty()||(e.local&&VaryingBudgets(state.counts,ids)));
+        const std::string mode="{\"all_theta_direct\":"+std::string(allDirect?"true":"false")+",\"common_prefix\":"+std::string(common?"true":"false");
+        e.Record(e.root+"/interpolation_production_mode.json",mode+"}");
         if(common){AdaptiveState residualState=state;
             if(!state.interpolationCounts.empty())residualState.counts=state.interpolationCounts;
             auto checked=CommonPrefixInterpolation(e,residualState,depths,ids,e.seeds.data());CopyInterpolationCheck(interp,checked);}
@@ -874,8 +876,8 @@ int RunAdaptive(Engine& e){
             std::ostringstream geometry;geometry<<"theta_deg";for(size_t l=0;l<depths.size();++l)geometry<<",N_level"<<l;geometry<<'\n';
             for(size_t id:ids){geometry<<Number(e.theta[id]);for(const auto& level:geometryCounts)geometry<<','<<level[id];geometry<<'\n';}
             Atomic(e.root+"/interpolation_geometry_budget.csv",geometry.str());Atomic(e.root+"/interpolation_geometry_sources.tsv",geometrySources);
-            e.Record(e.root+"/interpolation_production_mode.json","{\"common_prefix\":"+std::string(common?"true":"false")+",\"output_cache_policy\":\"complete-compatible-prefixes-v1\",\"geometry_counts_frozen_before_output_promotion\":true,\"geometry_sources_saved\":true,\"output_statistics_recomputed\":true}");
-            common=true;
+            e.Record(e.root+"/interpolation_production_mode.json",mode+",\"output_cache_policy\":\"complete-compatible-prefixes-v1\",\"geometry_counts_frozen_before_output_promotion\":true,\"geometry_sources_saved\":true,\"output_statistics_recomputed\":true}");
+            common=!allDirect;
         }
         bool positive=true;for(const auto& m:Mean(interp.output))positive=positive&&m[0]>0;
 

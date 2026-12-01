@@ -3,6 +3,11 @@
 // Counts are frozen before reading the residual, saved with AdaptiveState,
 // and grow only after a failed measured residual. No forecast accepts data.
 void PrepareResidualBudget(Engine& e,AdaptiveState& state){
+    if(!e.go&&FullAutoAuditPlan::AllRowsAreKnots(state.knots,e.theta.size())){
+        state.interpolationCounts.clear(); // Includes old checkpoints with a residual allocation.
+        state.interpolationPhi=0;
+        return;
+    }
     if(!e.local)return;
     const int phi=ResidualPhi(e);
     if(!state.interpolationCounts.empty()){

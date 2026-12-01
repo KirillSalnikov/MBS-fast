@@ -48,6 +48,13 @@ inline Budgets Scale(const Budgets& production,const std::vector<size_t>& ids,do
         }
     }return result;
 }
+// A complete grid has no angular interpolation residual, for each replica
+// separately. Check the indices as well as the size when resuming older runs.
+inline bool AllRowsAreKnots(const std::vector<size_t>& knots,size_t gridSize){
+    if(gridSize<2||knots.size()!=gridSize)return false;
+    for(size_t i=0;i<gridSize;++i)if(knots[i]!=i)return false;
+    return true;
+}
 inline StencilGroups Stencils(const std::vector<size_t>& knots,const Budgets& counts,const std::vector<size_t>& ids){
     if(counts.empty()||knots.size()<2)throw std::invalid_argument("invalid common-prefix audit stencil");
     CheckIds(knots,counts[0].size());CheckIds(ids,counts[0].size());
