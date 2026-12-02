@@ -16,6 +16,14 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#ifdef __linux__
+#include <linux/magic.h>
+#include <linux/btrfs.h>
+#include <linux/btrfs_tree.h>
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -63,6 +71,38 @@ struct Descriptor {
     Descriptor(const Descriptor&)=delete;Descriptor& operator=(const Descriptor&)=delete;
     int Release(){const int result=fd;fd=-1;return result;}
 };
+inline bool BtrfsOutput(const std::string& path){
+#ifdef __linux__
+    struct statfs fs{};
+    return ::statfs(path.c_str(),&fs)==0&&fs.f_type==BTRFS_SUPER_MAGIC;
+#else
+    (void)path;return false;
+#endif
+}
+// The global reserve is part of metadata/total. Leave another reserve of the
+// same size when considering the optional full rewrite of a large checkpoint.
+inline bool MetadataTight(uint64_t freeBytes,uint64_t reserve){
+    return reserve&&(freeBytes<=reserve||freeBytes-reserve<reserve);
+}
+inline bool BtrfsMetadataTight(int fd){
+#ifdef __linux__
+    constexpr size_t slots=64;
+    alignas(btrfs_ioctl_space_args) unsigned char buffer[sizeof(btrfs_ioctl_space_args)+slots*sizeof(btrfs_ioctl_space_info)]{};
+    auto* a=reinterpret_cast<btrfs_ioctl_space_args*>(buffer);a->space_slots=slots;
+    if(ioctl(fd,BTRFS_IOC_SPACE_INFO,a)<0||a->total_spaces>slots)return false;
+    uint64_t freeBytes=0,reserve=0;bool found=false;
+    for(size_t i=0;i<a->total_spaces;++i){
+        const auto& group=a->spaces[i];
+        if(group.flags&BTRFS_SPACE_INFO_GLOBAL_RSV)reserve=group.total_bytes;
+        else if(group.flags&BTRFS_BLOCK_GROUP_METADATA){
+            found=true;freeBytes+=group.total_bytes-std::min(group.used_bytes,group.total_bytes);
+        }
+    }
+    return found&&MetadataTight(freeBytes,reserve);
+#else
+    (void)fd;return false;
+#endif
+}
 struct Statistics {
     size_t residentBytes=0,metadataBytes=0,limitBytes=0,metadataLimitBytes=0,files=0,directories=0;
     uint64_t spillBytes=0,liveSpillBytes=0,spillReadBytes=0,snapshotReadBytes=0,spillWriteBytes=0,evictions=0,snapshots=0,epoch=0;

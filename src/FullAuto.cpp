@@ -921,7 +921,7 @@ struct Engine {
     std::map<std::string,Job> cache;Kernel kernel;int phi=4,target=12,pilot=512,kernelCount=256;
     std::string kernelTrialNonce;size_t kernelTrialSequence=0;
     BoundedCache<Job> payloads{128*1024*1024};
-    bool memoryMode=false;int checkpointInterval=0;double memoryCheckpointAt=0;
+    bool memoryMode=false,btrfsOutput=false;int checkpointInterval=0;double memoryCheckpointAt=0;
     std::unique_ptr<FullAutoMemoryStore::Store> memoryStore;
     std::unique_ptr<FullAutoMemoryStore::Scope> memoryScope;
     std::map<std::string,double> memoryLogTimes;
@@ -3178,13 +3178,13 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
             }catch(const std::exception& saving){std::cerr<<"fullauto: failed-state publication was not completed: "<<saving.what()<<'\n';}
             std::rethrow_exception(failure);
         }
-        const bool wasMemory=e.memoryMode;const int interval=e.checkpointInterval;const double checkpointAt=e.memoryCheckpointAt;
+        const bool wasMemory=e.memoryMode,wasBtrfs=e.btrfsOutput;const int interval=e.checkpointInterval;const double checkpointAt=e.memoryCheckpointAt;
         const size_t checkpointCount=e.memoryCheckpoints;
         auto workingStore=std::move(e.memoryStore);auto workingScope=std::move(e.memoryScope);
         auto workingGpuChunkCaps=std::move(e.gpuChunkRetryCaps);
         controller.reset(new Engine(args,config));controller->Init(argc,argv,maximumEdge,maximumDiameter,volume,nonconvex);
         controller->gpuChunkRetryCaps=std::move(workingGpuChunkCaps);
-        if(wasMemory){controller->memoryMode=true;controller->checkpointInterval=interval;controller->memoryCheckpointAt=checkpointAt;
+        if(wasMemory){controller->memoryMode=true;controller->btrfsOutput=wasBtrfs;controller->checkpointInterval=interval;controller->memoryCheckpointAt=checkpointAt;
             controller->memoryCheckpoints=checkpointCount;controller->memoryStore=std::move(workingStore);controller->memoryScope=std::move(workingScope);
             controller->ConfigureIndex(false);}
         if(controller->refinementWindow)PrepareRefinementWindow(*controller);

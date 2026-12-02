@@ -15,3 +15,8 @@ cat "$task_output/result.log"
 "${CXX:-g++}" -std=c++11 -O2 "$task_root/tests/test_incremental_checkpoint.cpp" \
     -ldl -pthread -o "$task_output/bin/incremental"
 "$task_output/bin/incremental" "$task_output/incremental.bin"
+if [[ $(stat -f -c %T "$task_output") == btrfs ]]; then
+    "${CXX:-g++}" -std=c++11 -O2 "$task_root/tests/test_btrfs_checkpoint_pressure.cpp" \
+        -Wl,--wrap=fstatvfs,--wrap=ioctl -ldl -pthread -o "$task_output/bin/btrfs-pressure"
+    "$task_output/bin/btrfs-pressure" "$task_output/pressure.bin"
+fi

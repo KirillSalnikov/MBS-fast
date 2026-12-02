@@ -50,7 +50,7 @@ uint64_t phaseNativeCommitted=0,phaseAngleOrientationSamples=0;
 
 void WriteExecutionProgress(bool force=false){
     const double now=Seconds();
-    if(!force&&executionProgressWritten>=0&&now-executionProgressWritten<(memoryMode?2:10))return;
+    if(!force&&executionProgressWritten>=0&&now-executionProgressWritten<(memoryMode&&!btrfsOutput?2:10))return;
     const double utc=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     std::ostringstream out;out<<std::setprecision(17)
         <<"{\"schema\":1,\"controller_pid\":"<<getpid()<<",\"unix_seconds\":"<<utc

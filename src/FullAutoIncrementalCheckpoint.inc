@@ -14,7 +14,7 @@ private:
         else for(const auto& item:entries)visit(item.first,Row(item.second));
     }
 public:
-    struct CheckpointBytes {uint64_t written=0,reused=0;bool compacted=false;};
+    struct CheckpointBytes {uint64_t written=0,reused=0;bool compacted=false;const char* deferredReason=nullptr;};
     CheckpointBytes SnapshotIncremental(const std::string& path,const std::string& metadata){
         using namespace FullAutoCheckpointIndex;
         std::lock_guard<std::recursive_mutex> guard(mutex);RequireHealthy();
@@ -32,11 +32,6 @@ public:
         bool append=writable&&st.st_nlink==1&&previous.serial&&previous.serial==checkpointSerial&&
             st.st_dev==checkpointDevice&&st.st_ino==checkpointInode;
         CheckpointBytes cost;
-        // Bound dead payloads and superseded manifests. A compacting save is
-        // made in a separate file so the old generation remains recoverable.
-        if(append&&previous.index-start-previous.live>std::max<uint64_t>(8*1024*1024,previous.live/2)){
-            append=false;cost.compacted=true;
-        }
         if(append&&epoch==checkpointEpoch){
             Reader header(old.fd,previous.end);header.offset=previous.index;
             Require(header.Text(64)=="MBS_FULLAUTO_INDEX_V2"&&header.Text(4096)==root,"previous checkpoint header changed");
@@ -45,6 +40,25 @@ public:
                 cost.reused=previous.live;
                 return cost;
             }
+        }
+        // A compaction temporarily needs both complete generations. Check the
+        // live size, including the new manifest, rather than the old file size:
+        // deleting a large subtree can make the compacted image very small.
+        if(append&&previous.index-start-previous.live>std::max<uint64_t>(8*1024*1024,previous.live/2)){
+            if(BtrfsOutput(path)){
+                struct statvfs space{};
+                if(fstatvfs(old.fd,&space)==0&&space.f_frsize){
+                    uint64_t bytes=start+48+std::strlen("MBS_FULLAUTO_INDEX_V2")+root.size()+metadata.size();
+                    CheckpointRows([&](const std::string& key,const FullAutoMemoryCatalog::Row& r){
+                        bytes+=48+Relative(key).size()+r.size;
+                    });
+                    if(bytes/space.f_frsize+(bytes%space.f_frsize!=0)>space.f_bavail)
+                        cost.deferredReason="available_data";
+                    else if(bytes>8*1024*1024&&BtrfsMetadataTight(old.fd))
+                        cost.deferredReason="metadata_reserve";
+                }
+            }
+            if(!cost.deferredReason){append=false;cost.compacted=true;}
         }
         std::string name=path+".tmp.XXXXXX";std::vector<char> temp(name.begin(),name.end());temp.push_back(0);
         Descriptor fresh(append?-1:mkstemp(temp.data()));Require(append||fresh.fd>=0,"cannot create checkpoint");

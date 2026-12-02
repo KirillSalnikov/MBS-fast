@@ -34,7 +34,9 @@ int main(int argc,char** argv){
     Store last(root,1024*1024);assert(last.Restore(file)=="renamed");
     assert(!last.Exists(root+"/seed1")&&last.Read(root+"/sub/renamed")=="B"&&last.Read(root+"/sub/empty").empty());
     last.Remove(root+"/seed0");last.Remove(root+"/sub",true);last.Write(root+"/new","C");
-    last.SnapshotIncremental(file,"drop");auto compact=last.SnapshotIncremental(file,"compacted");assert(compact.compacted);
+    last.SnapshotIncremental(file,"drop");
+    assert(last.SnapshotIncremental(file,"drop").written==0);
+    auto compact=last.SnapshotIncremental(file,"compacted");assert(compact.compacted);
     Store final(root,1024*1024);assert(final.Restore(file)=="compacted"&&final.Read(root+"/new")=="C"&&!final.Exists(root+"/seed0")&&!final.Exists(root+"/sub"));
     // A changed member invalidates recovery without replacing the live store.
     int fd=open(file.c_str(),O_RDWR);assert(fd>=0);

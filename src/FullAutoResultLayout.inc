@@ -86,7 +86,15 @@ void ExportCompactResults(bool force=false){
             }else{
                 const auto pattern=publicRoot+"/results/.pending-XXXXXX";std::vector<char> tmp(pattern.begin(),pattern.end());tmp.push_back(0);
                 char* made=mkdtemp(tmp.data());Require(made,"cannot stage compact result");const std::string stage=made;
-                try{for(const auto& item:members)Atomic(stage+"/"+item.first,item.second);Atomic(stage+"/manifest.fnv",manifest.str());
+                try{
+                    // The private directory becomes visible in a single rename.
+                    // Queue all writes before flushing file data and its directory.
+                    members["manifest.fnv"]=manifest.str();
+                    for(const auto& item:members){
+                        std::ofstream file(stage+"/"+item.first,std::ios::binary);
+                        file<<item.second;file.close();Require(bool(file),"cannot stage compact result "+item.first);
+                    }
+                    for(const auto& item:members)AtomicFileBatch::FlushPath(stage+"/"+item.first,false);
                     AtomicFileBatch::FlushPath(stage,true);Require(rename(stage.c_str(),destination.c_str())==0,"cannot publish compact generation");
                     AtomicFileBatch::FlushPath(publicRoot+"/results",true);
                 }catch(...){WorkerMemoryStage::RemoveTree(stage);throw;}

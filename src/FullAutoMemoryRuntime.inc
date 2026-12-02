@@ -14,6 +14,7 @@ void ConfigureMemoryStorage(){
     Require(!(memoryMode&&legacy),"memory storage requires a new output directory; existing legacy checkpoints are preserved");
     Require(!(memoryMode&&refinementWindow),"memory refinement import is not supported; use legacy storage for an existing refinement window");
     if(!memoryMode){Require(!args.IsCatched("fullauto_checkpoint_seconds")&&!args.IsCatched("fullauto_memory_mib"),"memory checkpoint/budget options cannot apply to an existing legacy output");return;}
+    btrfsOutput=FullAutoMemoryStore::BtrfsOutput(root);
     WorkerMemoryStage::CleanupDeadWorkers(root);
     CleanupMemoryAbandonedPublications();
     checkpointInterval=Int("fullauto_checkpoint_seconds",args.IsCatched("checkpoint")?300:0);
@@ -50,6 +51,7 @@ std::string MemoryStorageReport()const{
     if(!memoryMode)return "{\"storage\":\"legacy\"}";
     const auto s=memoryStore->Stats();
     return "{\"storage\":\"memory\",\"schema\":1,\"checkpoint_interval_seconds\":"+Number(checkpointInterval)
+        +",\"observation_interval_seconds\":"+Number(btrfsOutput?10:2)
         +",\"resume_enabled\":"+(checkpointInterval>0?"true":"false")+",\"memory_limit_bytes\":"+Number(s.limitBytes)
         +",\"metadata_catalog_trigger_bytes\":"+Number(s.metadataLimitBytes)
         +",\"resident_bytes\":"+Number(s.residentBytes)+",\"metadata_bytes\":"+Number(s.metadataBytes)
@@ -85,6 +87,7 @@ void ExportMemoryObservation(const std::string& path,const std::string& bytes){
     std::ofstream file(temporary,std::ios::binary);Require(bool(file),"cannot write live execution progress");
     file<<bytes;file.close();Require(bool(file),"cannot finish live execution progress");
     Require(rename(temporary.c_str(),path.c_str())==0,"cannot publish live execution progress");
+    if(memoryStore&&memoryStore->Exists(path))memoryExportedGenerations[path]=memoryStore->Generation(path);
 }
 std::vector<std::string> MemorySavedGeometryPaths()const{
     if(!args.IsCatched("save_geometry"))return {};
@@ -256,7 +259,7 @@ void MaybeMemoryCheckpoint(bool force=false){
     memoryCheckpointAt=Seconds();
     if(cost.written==0)return;
     ++memoryCheckpoints;
-    Log("memory_checkpoint_timing","{\"seconds\":"+Number(memoryCheckpointAt-checkpointStarted)+",\"written_bytes\":"+Number(cost.written)+",\"reused_payload_bytes\":"+Number(cost.reused)+",\"compacted\":"+std::string(cost.compacted?"true":"false")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
+    Log("memory_checkpoint_timing","{\"seconds\":"+Number(memoryCheckpointAt-checkpointStarted)+",\"written_bytes\":"+Number(cost.written)+",\"reused_payload_bytes\":"+Number(cost.reused)+",\"compaction_deferred_reason\":"+(cost.deferredReason?Quoted(cost.deferredReason):"null")+",\"compacted\":"+std::string(cost.compacted?"true":"false")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
     Log("memory_checkpoint","{\"file\":"+Quoted(root+"/fullauto_checkpoint.bin")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
     ExportMemoryPublic(true);
 }
