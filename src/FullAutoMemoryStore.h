@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include "FullAutoMemoryCatalog.h"
+#include "FullAutoCheckpointIndex.h"
 
 #ifndef MBS_MEMORY_STORE_EVENT
 #define MBS_MEMORY_STORE_EVENT(name,path) ((void)0)
@@ -477,22 +478,32 @@ public:
             Descriptor directory(::open(Parent(Canonical(path)).c_str(),O_RDONLY|O_DIRECTORY));Require(directory.fd>=0,"cannot open checkpoint directory");Sync(directory.fd);++snapshots;
         }catch(...){::unlink(temp.data());throw;}
     }
+#include "FullAutoIncrementalCheckpoint.inc"
     std::string Restore(const std::string& path){
         std::lock_guard<std::recursive_mutex> guard(mutex);Require(!streamCallbackActive,"stream callbacks cannot reenter this store");Descriptor fd(::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW));Require(fd.fd>=0,"cannot open checkpoint");struct stat st{};
         Require(::fstat(fd.fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>=8,"invalid checkpoint file");Reader reader(fd.fd,uint64_t(st.st_size));
-        Require(reader.Text(64)=="MBS_FULLAUTO_MEMORY_STORE_V1","unsupported checkpoint schema");Require(reader.Text(4096)==root,"checkpoint root differs");const auto metadata=reader.Text(16*1024*1024);const auto savedEpoch=reader.Number(),count=reader.Number();
+        const auto head=FullAutoCheckpointIndex::read(fd.fd,st.st_size);
+        if(head.serial){reader.offset=head.index;reader.length=head.end;}
+        Require(reader.Text(64)==(head.serial?"MBS_FULLAUTO_INDEX_V2":"MBS_FULLAUTO_MEMORY_STORE_V1"),"unsupported checkpoint schema");Require(reader.Text(4096)==root,"checkpoint root differs");const auto metadata=reader.Text(16*1024*1024);const auto savedEpoch=reader.Number(),count=reader.Number();
         Require(count>=1&&count<=uint64_t(st.st_size)/40,"invalid checkpoint record count");
         Store staged(root,limit,spillDirectory,metadataLimit);staged.entries.clear();staged.metadataBytes=0;staged.epoch=0;staged.directoryCount=staged.fileCount=0;std::string previous;char buffer[65536];
         for(uint64_t i=0;i<count;++i){const auto relative=reader.Text(4096);Require(relative.empty()||relative[0]=='/',"invalid checkpoint relative path");const auto absolute=staged.Absolute(relative);const auto key=staged.Key(absolute);Require(key==absolute&&(i==0?key==root:key>previous),"checkpoint path order or spelling changed");previous=key;
             const auto directory=reader.Number();Entry e;e.generation=reader.Number();e.size=reader.Number();e.digest=reader.Number();e.directory=directory==1;e.metadata=Charge(key);
-            Require(directory<=1&&e.generation>0&&e.generation<=savedEpoch,"invalid checkpoint generation");Require(e.size<=uint64_t(st.st_size)-std::min(reader.offset,uint64_t(st.st_size)),"invalid checkpoint payload length");
+            Require(directory<=1&&e.generation>0&&e.generation<=savedEpoch,"invalid checkpoint generation");uint64_t payload=0;
+            if(head.serial){
+                payload=reader.Number();
+                Require(e.directory?payload==0:(payload>=FullAutoCheckpointIndex::start&&payload<=head.index&&e.size<=head.index-payload),"invalid indexed payload");
+            }else Require(e.size<=reader.length-reader.offset,"invalid checkpoint payload length");
+            auto readPayload=[&](char* bytes,size_t n){
+                if(head.serial){ReadAt(fd.fd,payload,bytes,n);payload+=n;}else reader.Bytes(bytes,n);
+            };
             if(i==0)Require(e.directory,"checkpoint root is not a directory");else{FullAutoMemoryCatalog::Row parent;Require(staged.Lookup(Parent(key),parent)&&parent.directory,"checkpoint parent missing");}
             staged.Preflight(key,{});if(!staged.catalog)staged.metadataBytes+=e.metadata;
             if(e.directory){Require(e.size==0&&e.digest==Hash(""),"invalid checkpoint directory data");++staged.directoryCount;}
-            else if(!staged.catalog&&e.size+1<=staged.limit-staged.metadataBytes){e.bytes.resize(size_t(e.size));if(e.size)reader.Bytes(&e.bytes[0],e.bytes.size());Require(Hash(e.bytes)==e.digest,"checkpoint member checksum mismatch");e.resident=true;
+            else if(!staged.catalog&&e.size+1<=staged.limit-staged.metadataBytes){e.bytes.resize(size_t(e.size));if(e.size)readPayload(&e.bytes[0],e.bytes.size());Require(Hash(e.bytes)==e.digest,"checkpoint member checksum mismatch");e.resident=true;
                 staged.Room(ResidentCharge(e.bytes));staged.recent.push_front(key);e.recent=staged.recent.begin();staged.residentBytes+=ResidentCharge(e.bytes);}
             else{staged.OpenSpill();Require(::lseek(staged.spill,off_t(staged.spillEnd),SEEK_SET)==off_t(staged.spillEnd),"cannot seek restored spill");e.offset=staged.spillEnd;e.spilled=true;uint64_t done=0,digest=UINT64_C(14695981039346656037);
-                while(done<e.size){const auto n=size_t(std::min<uint64_t>(sizeof(buffer),e.size-done));reader.Bytes(buffer,n);digest=HashBytes(buffer,n,digest);WriteAll(staged.spill,buffer,n);done+=n;}
+                while(done<e.size){const auto n=size_t(std::min<uint64_t>(sizeof(buffer),e.size-done));readPayload(buffer,n);digest=HashBytes(buffer,n,digest);WriteAll(staged.spill,buffer,n);done+=n;}
                 Require(digest==e.digest,"checkpoint member checksum mismatch");staged.spillEnd+=e.size;staged.liveSpill+=e.size;staged.spillWrites+=e.size;
             }
             if(!e.directory)++staged.fileCount;
@@ -505,7 +516,7 @@ public:
         std::swap(residentBytes,staged.residentBytes);std::swap(metadataBytes,staged.metadataBytes);std::swap(epoch,staged.epoch);spillReads=0;snapshotReads=0;spillWrites=staged.spillWrites;evictions=0;
         std::swap(fileCount,staged.fileCount);std::swap(directoryCount,staged.directoryCount);
         std::swap(poisoned,staged.poisoned);
-        return metadata;
+        RememberCheckpoint(st,head);return metadata;
     }
 };
 inline Store*& Active(){static Store* value=nullptr;return value;}

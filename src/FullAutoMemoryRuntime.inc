@@ -252,9 +252,11 @@ void MaybeMemoryCheckpoint(bool force=false){
     // completion marker and will be recomputed after a restart.
     if(activeAtomicFileBatch)return;
     const double checkpointStarted=Seconds();
-    memoryStore->Snapshot(root+"/fullauto_checkpoint.bin",signature+"\n");
-    memoryCheckpointAt=Seconds();++memoryCheckpoints;
-    Log("memory_checkpoint_timing","{\"seconds\":"+Number(memoryCheckpointAt-checkpointStarted)+",\"generation\":"+Number(memoryStore->Epoch())+"}");
+    const auto cost=memoryStore->SnapshotIncremental(root+"/fullauto_checkpoint.bin",signature+"\n");
+    memoryCheckpointAt=Seconds();
+    if(cost.written==0)return;
+    ++memoryCheckpoints;
+    Log("memory_checkpoint_timing","{\"seconds\":"+Number(memoryCheckpointAt-checkpointStarted)+",\"written_bytes\":"+Number(cost.written)+",\"reused_payload_bytes\":"+Number(cost.reused)+",\"compacted\":"+std::string(cost.compacted?"true":"false")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
     Log("memory_checkpoint","{\"file\":"+Quoted(root+"/fullauto_checkpoint.bin")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
     ExportMemoryPublic(true);
 }

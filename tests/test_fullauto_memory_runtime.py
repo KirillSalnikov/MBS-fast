@@ -26,7 +26,7 @@ def arguments():
     parser.add_argument('--rounds', type=int, choices=[1, 2], default=2)
     parser.add_argument('--cases', default='po_coherent,po_incoherent,go')
     parser.add_argument('--tolerance', type=float, default=1e-11)
-    parser.add_argument('--crash', action='store_true', help='also SIGKILL an isolated larger run after its first periodic checkpoint')
+    parser.add_argument('--crash', action='store_true', help='also SIGKILL an isolated larger run after an incremental checkpoint that reuses prior payloads')
     return parser.parse_args()
 
 
@@ -208,7 +208,15 @@ class Suite:
                     if time.monotonic() - started > self.args.timeout:
                         raise TimeoutError(f'{name}: exceeded {self.args.timeout} seconds')
                     if kill_after_snapshot is not None and kill_after_snapshot.exists():
+                        # Wait for the second durable generation: the first is always a full write.
+                        history = kill_after_snapshot.parent / 'fullauto_history.jsonl'
+                        lines = history.read_bytes().split(b'\n')[:-1] if history.exists() else []
+                        commits = [json.loads(line)['data'] for line in lines if b'"event":"memory_checkpoint_timing"' in line]
+                        if not any(row['reused_payload_bytes'] for row in commits):
+                            time.sleep(.025)
+                            continue
                         assert kill_after_snapshot.stat().st_size > 0
+                        self.receipt['recovery']['committed_before_kill'] = commits
                         os.killpg(process.pid, signal.SIGKILL)
                         killed = True
                         process.wait(timeout=10)
@@ -280,8 +288,11 @@ class Suite:
             command = self.command('po_coherent', output, mode, checkpoint=True)
             index = command.index('--max-reflections')
             del command[index:index + 2]
-            for option, value in [('--fullauto-initial', '8'), ('--max-orientations', '128'),
-                                  ('--fullauto-min-correction', '8'), ('--fullauto-pilot', '8')]:
+            # Keep the depth pilot adaptive. Hold the subsequent production
+            # sample sizes fixed across storage modes. Otherwise wall-clock
+            # level costs can select different N and invalidate a matrix comparison.
+            for option, value in [('--fullauto-initial', '128'), ('--max-orientations', '128'),
+                                  ('--fullauto-min-correction', '128'), ('--fullauto-pilot', '8')]:
                 command[command.index(option) + 1] = value
             command += ['--fullauto-depth-start', '6', '--fullauto-depth-max', '8', '--fullauto-depth-pilot', '8']
             record = self.run('automatic_depth_' + mode, command, expected=(0, 3, 4))

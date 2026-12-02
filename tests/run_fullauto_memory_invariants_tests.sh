@@ -12,3 +12,6 @@ test ! -e "$task_output/fixture" || { echo "Use a new output directory" >&2; exi
     -Wl,--gc-sections -ldl -pthread -o "$task_output/bin/probe"
 "$task_output/bin/probe" "$task_output/fixture" > "$task_output/result.log" 2>&1
 cat "$task_output/result.log"
+"${CXX:-g++}" -std=c++11 -O2 "$task_root/tests/test_incremental_checkpoint.cpp" \
+    -ldl -pthread -o "$task_output/bin/incremental"
+"$task_output/bin/incremental" "$task_output/incremental.bin"
