@@ -494,6 +494,19 @@ struct Job {
             ?std::max(0.,std::min(1.,(traceSeconds+diffractionSeconds-processingSeconds)/smaller)):0.;
     }
 };
+// Production charges the maximum weighted facet/shadow refinement over all
+// Mueller elements. Use the same numerator when screening optional controls.
+double WeightedControlRefinement(const Job& job,size_t row,const std::array<double,2>& scalar,
+                                 const std::array<Mueller,2>& polar){
+    const auto& c=job.controls.at(row);
+    double bound=0;
+    for(int j=0;j<16;++j){
+        const double wr=j?polar[0][j]:scalar[0],ws=j?polar[1][j]:scalar[1];
+        bound=std::max(bound,job.controlRefinement*(std::fabs(wr*c[1])+std::fabs(ws*c[2])));
+    }
+    return bound;
+}
+
 // Kernel timing is an execution experiment, not an orientation estimator.
 // Its requests must be fresh, bounded, and checked on identical orientations.
 namespace KernelCalibration {
@@ -2622,9 +2635,9 @@ struct Engine {
             +",\"mirror_recheck_required\":"+(mirrorPolicy=="off"?"false":"true")+"}\n");
         std::cout<<"fullauto: analytic mean unavailable; retaining complete sampled PO without facet controls"<<std::endl;return true;
     }
-    void CalibrateWithMirror(const std::vector<double>& x,bool retune=false){
-        PrepareMirror(x);Calibrate(x,retune);
-        if(!VerifyMirror(x)){SetMirror(false);Calibrate(x,retune);}
+    void CalibrateWithMirror(const std::vector<double>& x,bool retune=false,bool screenMean=false){
+        PrepareMirror(x);Calibrate(x,retune,false,screenMean);
+        if(!VerifyMirror(x)){SetMirror(false);Calibrate(x,retune,false,screenMean);}
     }
     bool RecoverUnsupportedControls(const std::exception& error,const std::vector<double>& x,bool retune=false){
         if(!DisableUnsupportedControls(error))return false;
@@ -2733,6 +2746,32 @@ struct Engine {
         else if(mirrorPolicy=="on")throw std::runtime_error("fullauto: paired Haar mirror verification failed; use --fullauto-mirror off");
         return pass;
     }
+    // A pilot can reject a variance-reduction option, never certify accuracy.
+    // Use native M11 and its upper pointwise t estimate so an unusually dim
+    // pilot is less likely to discard a useful model. Keep the final test on
+    // the assembled production M11, including when a pilot was inconclusive.
+    bool PilotControlBudget(const std::vector<Job>& jobs,const std::vector<double>& x,
+            const std::vector<std::array<double,2>>& scalar,const std::vector<std::array<Mueller,2>>& polar,
+            const char* stage){
+        Require(jobs.size()==8 && x.size()==scalar.size() && x.size()==polar.size(),"invalid analytic pilot layout");
+        double worst=0;size_t worstRow=0;
+        for(size_t r=0;r<x.size();++r){
+            double mean=0,ss=0,bound=0;
+            for(const auto& job:jobs){
+                mean+=job.controls.at(r)[0]/8;
+                bound=std::max(bound,WeightedControlRefinement(job,r,scalar[r],polar[r]));
+            }
+            for(const auto& job:jobs){const double delta=job.controls[r][0]-mean;ss+=delta*delta;}
+            const double upper=mean+t95*std::sqrt(ss/56);
+            if(mean>0 && std::isfinite(upper) && bound/upper>worst){worst=bound/upper;worstRow=r;}
+        }
+        const bool keep=worst<=eps/64;
+        Log("analytic_mean_pilot","{\"stage\":"+Quoted(stage)+",\"phi\":"+Number(phi)+",\"depth\":"+Number(jobs.front().depth)
+            +",\"theta_rows\":"+Number(x.size())+",\"worst_theta_deg\":"+Number(x.at(worstRow))
+            +",\"weighted_error_over_upper_M11\":"+Number(worst)+",\"budget\":"+Number(eps/64)
+            +",\"keep_candidate\":"+(keep?"true":"false")+",\"additional_jobs\":0,\"production_accuracy_accepted\":false}");
+        return keep;
+    }
     std::vector<size_t> AuditThetaSupport(std::vector<size_t> knots){
         if(!thetaAuditCount)return knots;
         if(theta.size()>size_t(maxTheta)){
@@ -2756,6 +2795,13 @@ struct Engine {
             if(positive)break;
             if(actualCount>=thetaAuditCount)throw std::runtime_error("mean M11 must be positive in theta pilot");
             actualCount=std::min(thetaAuditCount,actualCount*2);
+        }
+        if(controls&&controlPolicy=="auto"){
+            std::vector<std::array<double,2>> scalar;std::vector<std::array<Mueller,2>> polar;
+            scalar.reserve(theta.size());polar.reserve(theta.size());
+            for(double angle:theta){scalar.push_back(ScalarWeights(angle));polar.push_back(Polar(angle));}
+            Require(PilotControlBudget(jobs,theta,scalar,polar,"dense_theta"),
+                    "analytic mean numerical budget exceeded in independent dense theta pilot");
         }
         Log("dense_theta_pilot_work_budget","{\"requested_count_per_seed\":"+Number(thetaAuditCount)+",\"planned_count_per_seed\":"+Number(plannedCount)+",\"actual_count_per_seed\":"+Number(actualCount)+",\"theta_rows\":"+Number(theta.size())+",\"phi\":"+Number(phi)+",\"all_requested_angles_retained\":true,\"production_accuracy_accepted\":false}");
         double maximum=0;int refinements=0;
@@ -2845,7 +2891,7 @@ struct Engine {
     }
 #include "FullAutoPhiScoreFloor.inc"
 #include "FullAutoTiledPhi.inc"
-    void Calibrate(const std::vector<double>& x,bool working=false,bool kernelOnly=false) {
+    void Calibrate(const std::vector<double>& x,bool working=false,bool kernelOnly=false,bool screenMean=false) {
         const int previousPhi=phi;weightTheta=x;weights.clear();polarWeights.clear();phi=fixedPhi?fixedPhi:std::max(minPhi,std::min(maxPhi,4));
         if(config.useGpu&&!working&&!startupKernel)CalibrateKernel(x);
         if(kernelOnly){Log("startup_kernel_only","{\"phi\":"+Number(phi)+",\"full_phi_search_deferred\":true}");return;}
@@ -2857,6 +2903,7 @@ struct Engine {
             if(!nearby.empty())phiCandidates=nearby;
         }
         const bool scoreFloor=phiScoreFloor&&controls;
+        size_t meanRejected=0;
         if(scoreFloor&&working){
             const auto prior=std::find(phiCandidates.begin(),phiCandidates.end(),previousPhi);
             if(prior!=phiCandidates.end())std::rotate(phiCandidates.begin(),prior,prior+1);
@@ -2923,6 +2970,11 @@ struct Engine {
                     for(int seed=0;seed<8;++seed)adjusted[seed][r][element]=accept?prop[seed]:(useDefault?def[seed]:rawValues[seed]);
                 }
             }
+            if(screenMean&&controls&&controlPolicy=="auto"&&!PilotControlBudget(valid,x,fitted,fittedPolar,"phi_validation")){
+                candidatesJson<<(first?"":",")<<"{\"phi\":"<<phi<<",\"analytic_mean_pilot_rejected\":true}";
+                first=false;++meanRejected;
+                break;
+            }
             Statistics stats=Estimate(adjusted);double seconds=0,setup=0;
             for(const auto& job:valid){seconds+=std::max(1e-6,job.seconds-job.controlSetup);setup=std::max(setup,job.controlSetup);}
             if(prepared)seconds=tiled.standaloneSeconds.at(candidate);
@@ -2985,6 +3037,8 @@ struct Engine {
             break;
             }
         }
+        if(meanRejected==phiCandidates.size())
+            throw std::runtime_error("fullauto: analytic mean numerical budget exceeded for all calibration candidates");
         phi=chosen;if(controls){weights=selected;polarWeights=selectedPolar;}candidatesJson<<']';
         std::ostringstream polar;polar<<"theta_deg";for(int j=0;j<16;++j)polar<<" R_M"<<j/4+1<<j%4+1<<" S_M"<<j/4+1<<j%4+1;polar<<'\n'<<std::setprecision(17);
         for(size_t r=0;r<x.size();++r){polar<<x[r];for(int j=0;j<16;++j)polar<<' '<<(j?selectedPolar[r][0][j]:selected[r][0])<<' '<<(j?selectedPolar[r][1][j]:selected[r][1]);polar<<'\n';}

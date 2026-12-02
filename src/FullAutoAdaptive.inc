@@ -150,7 +150,7 @@ AdaptiveData EvaluateUniformBudget(Engine& e,const std::vector<int>& depths,cons
             if(level){if(lower.empty())lower=e.Stage(group.first,seeds,8,depths[level-1],subset);value=Subtract(value,e.Data(lower));seconds+=e.Cost(lower,group.first);
                 for(size_t s=0;s<8;++s)sources[level]<<level<<" -1 "<<group.first<<' '<<seeds[s]<<' '<<lower[s].folder<<'\n';}
             for(size_t r:group.second){const size_t row=std::lower_bound(subset.begin(),subset.end(),x[r])-subset.begin();cost[r]=seconds;for(int s=0;s<8;++s)data[s][r]=value[s][row];
-                if(!level&&e.controls){const auto polar=e.Polar(x[r]);const auto scalar=e.ScalarWeights(x[r]);for(const auto& job:upper)for(int j=0;j<16;++j){const double wr=j?polar[0][j]:scalar[0],ws=j?polar[1][j]:scalar[1];const auto& c=job.controls[row];result.analytic[r]=std::max(result.analytic[r],job.controlRefinement*(std::fabs(wr*c[1])+std::fabs(ws*c[2])));}}
+                if(!level&&e.controls){const auto polar=e.Polar(x[r]);const auto scalar=e.ScalarWeights(x[r]);for(const auto& job:upper)result.analytic[r]=std::max(result.analytic[r],WeightedControlRefinement(job,row,scalar,polar));}
             }
         }
         result.levels[level]=std::move(data);result.costs[level]=std::move(cost);
@@ -809,11 +809,11 @@ int RunAdaptive(Engine& e){
     e.Record(e.root+"/allocation_policy.json","{\"model\":\"centered joint eight-scramble covariance and Fieller forecast\",\"max_growth_per_round\":4,\"correction_subrounds_per_round\":2,\"correction_subround_max_theta\":128,\"correction_subround_max_base_cost_fraction\":0.1,\"working_phi_recheck\":"+std::string(e.phiRecheck&&!e.fixedPhi&&!e.args.IsCatched("fullauto_pilot")?"true":"false")+",\"forecast_accepts_accuracy\":false,\"pointwise_error_budget_and_independent_audit\":"+std::string(e.finalAudit?"true":"false")+",\"production_error_budget_active\":true}");
     if(!resumed){const size_t initial=std::min(e.theta.size(),size_t(e.startTheta));for(size_t i=0;i<initial;++i)state.knots.push_back(i*(e.theta.size()-1)/(initial-1));
         auto ids=AdaptiveGuards(state.knots,e.theta.size());auto x=Angles(e.theta,ids);e.State("calibrating",0,PeakBudgets(state.counts),ids.size(),0,0,0);
-        try{e.CalibrateWithMirror(x);if(e.thetaAuditCount)state.knots=e.AuditThetaSupport(state.knots);}
+        try{e.CalibrateWithMirror(x,false,true);if(e.thetaAuditCount)state.knots=e.AuditThetaSupport(state.knots);}
         catch(const std::exception& error){if(!e.RecoverUnsupportedControls(error,x))throw;if(e.thetaAuditCount)state.knots=e.AuditThetaSupport(state.knots);}
         ids=AdaptiveGuards(state.knots,e.theta.size());if(e.phiRecheck&&!e.fixedPhi&&ids.size()>2*x.size()){
             Atomic(e.root+"/initial_calibration.json",Read(e.root+"/calibration.json"));
-            try{e.Calibrate(WorkingGrid(e,ids),true);if(!e.VerifyMirror(WorkingGrid(e,ids))){e.SetMirror(false);e.Calibrate(WorkingGrid(e,ids),true);}}
+            try{e.Calibrate(WorkingGrid(e,ids),true,false,true);if(!e.VerifyMirror(WorkingGrid(e,ids))){e.SetMirror(false);e.Calibrate(WorkingGrid(e,ids),true,false,true);}}
             catch(const std::exception& error){if(!e.RecoverUnsupportedControls(error,WorkingGrid(e,ids),true))throw;}}
         // On small grids startup, matrix assembly and tracing dominate. The
         // measured regressions do not justify grouping there; retain a
