@@ -584,10 +584,33 @@ bool ScatteringNonConvex::TraceRootGroups()
     // only descendants of its assigned roots. Terminal rays refer to their
     // worker's buffer but are visited in the original depth-first order.
     const std::vector<Beam> roots(m_beamTree);
-    const size_t groupSize=2, groups=(roots.size()+groupSize-1)/groupSize;
-    const unsigned lanes=std::min<size_t>(returnedSink->traceLanes,groups);
-    ReturnedBeams &output=*returnedSink;
-    output.OpenLanes(lanes,groups);
+    struct RootTask
+    {
+        size_t ordinal;
+        double area;
+    };
+    const bool scheduleByArea = returnedSink->traceLanes >= 4 && roots.size() >= 4;
+    const size_t groupSize = scheduleByArea ? 1 : 2;
+    const size_t groups = (roots.size() + groupSize - 1) / groupSize;
+    std::vector<RootTask> tasks;
+    if (scheduleByArea)
+    {
+        tasks.reserve(groups);
+        for (size_t ordinal = 0; ordinal < groups; ++ordinal)
+        {
+            const double area = roots[roots.size() - 1 - ordinal].Area();
+            tasks.push_back({ordinal, std::isfinite(area) ? area : 0.0});
+        }
+        // A wide aperture can illuminate several facets. Start those subtrees
+        // early, while preserving the original DFS ordinal for field summation.
+        std::stable_sort(tasks.begin(), tasks.end(), [](const RootTask &a, const RootTask &b) {
+            return a.area > b.area;
+        });
+    }
+
+    const unsigned lanes = std::min<size_t>(returnedSink->traceLanes, groups);
+    ReturnedBeams &output = *returnedSink;
+    output.OpenLanes(lanes, groups);
     std::atomic<size_t> next(0);
     const auto trace=[&](ScatteringNonConvex &scatter,unsigned lane){
         ReturnedBeams &rays=output.Lane(lane);
@@ -597,14 +620,17 @@ bool ScatteringNonConvex::TraceRootGroups()
         } restore{scatter.returnedSink,scatter.returnedSink};
         scatter.returnedSink=&rays;
         std::vector<Beam> scratch;
-        for(size_t group=next.fetch_add(1);group<groups;group=next.fetch_add(1)){
-            const size_t end=roots.size()-group*groupSize;
-            const size_t begin=end>groupSize?end-groupSize:0;
-            scatter.m_beamTree.assign(roots.begin()+begin,roots.begin()+end);
-            scatter.m_treeSize=int(end-begin);
-            const size_t first=rays.size();
-            if(!scatter.SplitBeams(scratch))return false;
-            output.RecordSpan(group,lane,first);
+        for (size_t task = next.fetch_add(1); task < groups; task = next.fetch_add(1))
+        {
+            const size_t ordinal = scheduleByArea ? tasks[task].ordinal : task;
+            const size_t end = roots.size() - ordinal * groupSize;
+            const size_t begin = end > groupSize ? end - groupSize : 0;
+            const size_t first = rays.size();
+            scatter.m_beamTree.assign(roots.begin() + begin, roots.begin() + end);
+            scatter.m_treeSize = static_cast<int>(end - begin);
+            if (!scatter.SplitBeams(scratch))
+                return false;
+            output.RecordSpan(ordinal, lane, first);
         }
         return true;
     };
