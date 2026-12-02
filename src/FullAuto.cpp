@@ -2912,6 +2912,18 @@ struct Engine {
         if(fixedPhi)phiCandidates={fixedPhi};
         std::ostringstream candidatesJson;candidatesJson<<'[';bool first=true;
         const int depth=working?target:std::max(1,target-4);
+        // With no control coefficients to fit and a single allowed phi, the
+        // validation score cannot affect this choice. Keep the angular,
+        // symmetry and production checks, all of which use different seeds.
+        const bool solePlainPhi=!go && !controls && phiCandidates.size()==1;
+        if(solePlainPhi){
+            chosen=phiCandidates.front();
+            Require(chosen>=minPhi && chosen<=maxPhi,"phi outside configured limits");
+            selected.resize(x.size());selectedPolar.resize(x.size());
+            Log("single_phi_without_controls","{\"phi\":"+Number(chosen)+",\"theta_rows\":"+Number(x.size())
+                +",\"depth\":"+Number(depth)+",\"validation_scrambles_skipped\":8,\"production_accuracy_accepted\":false}");
+            phiCandidates.clear();
+        }
         PhiPilotTable tiled;
         const bool useTiles=CanTilePhi(phiCandidates) && BuildTiledPhi(phiCandidates,depth,x,tiled);
         for(int candidate:phiCandidates){Require(candidate>=minPhi&&candidate<=maxPhi,"phi outside configured limits");phi=candidate;
@@ -3037,16 +3049,16 @@ struct Engine {
             break;
             }
         }
-        if(meanRejected==phiCandidates.size())
+        if(meanRejected && meanRejected==phiCandidates.size())
             throw std::runtime_error("fullauto: analytic mean numerical budget exceeded for all calibration candidates");
         phi=chosen;if(controls){weights=selected;polarWeights=selectedPolar;}candidatesJson<<']';
         std::ostringstream polar;polar<<"theta_deg";for(int j=0;j<16;++j)polar<<" R_M"<<j/4+1<<j%4+1<<" S_M"<<j/4+1<<j%4+1;polar<<'\n'<<std::setprecision(17);
         for(size_t r=0;r<x.size();++r){polar<<x[r];for(int j=0;j<16;++j)polar<<' '<<(j?selectedPolar[r][0][j]:selected[r][0])<<' '<<(j?selectedPolar[r][1][j]:selected[r][1]);polar<<'\n';}
         Record(root+"/polarization_weights.tsv",polar.str());const std::string weightPath=WriteWeights(x);
-        std::ostringstream c;c<<"{\"selected_phi\":"<<phi<<",\"block\":"<<kernel.block<<",\"pipeline\":"<<(kernel.pipeline?"true":"false")<<",\"warp\":"<<Quoted(kernel.warp)<<",\"pilot_count\":"<<pilot<<",\"score\":"<<Number(best)<<",\"weights\":"<<Quoted(weightPath)<<",\"phi_candidates\":"<<candidatesJson.str()
-          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"score_model\":"<<Quoted(!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
+        std::ostringstream c;c<<"{\"selected_phi\":"<<phi<<",\"block\":"<<kernel.block<<",\"pipeline\":"<<(kernel.pipeline?"true":"false")<<",\"warp\":"<<Quoted(kernel.warp)<<",\"pilot_count\":"<<(solePlainPhi?0:pilot)<<",\"score\":"<<(solePlainPhi?"null":Number(best))<<",\"weights\":"<<Quoted(weightPath)<<",\"phi_candidates\":"<<candidatesJson.str()
+          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"single_phi_without_controls\":"<<(solePlainPhi?"true":"false")<<",\"score_model\":"<<Quoted(solePlainPhi?"single allowed phi; no fit or ranking":!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
           <<",\"control_training_required\":"<<(controls?"true":"false")<<",\"training_scrambles_per_phi\":"<<(controls?8:0)
-          <<",\"validation_scrambles_per_phi\":8,\"independent_training_validation\":true,\"mirror_gamma\":"<<(mirror?"true":"false")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)<<"}";
+          <<",\"validation_scrambles_per_phi\":"<<(solePlainPhi?0:8)<<",\"independent_training_validation\":"<<(solePlainPhi?"false":"true")<<",\"mirror_gamma\":"<<(mirror?"true":"false")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)<<"}";
         Record(root+"/calibration.json",c.str());
         if(working)TuneTracing(x);
     }

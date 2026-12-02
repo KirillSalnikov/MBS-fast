@@ -9,7 +9,20 @@ TRAIN=[1009,1013,1019,1021,1031,1033,1039,1049]
 VALID=[2003,2011,2017,2027,2029,2039,2053,2063]
 def main():
     p=argparse.ArgumentParser();p.add_argument('root',type=Path);a=p.parse_args();root=a.root.resolve();cal=json.loads((root/'calibration.json').read_text())
-    weights=matrix(root/'polarization_weights.tsv');angles=weights[:,0];jobs=[]
+    weights=matrix(root/'polarization_weights.tsv')
+    if cal.get('single_phi_without_controls'):
+        assert cal['phi_candidates']==[] and cal['score'] is None
+        assert cal['training_scrambles_per_phi']==cal['validation_scrambles_per_phi']==cal['pilot_count']==0
+        assert not cal['weights'] and np.all(weights[:,1:]==0)
+        history=(json.loads(line) for line in (root/'fullauto_history.jsonl').read_text().splitlines())
+        decisions=[e['data'] for e in history if e['event']=='single_phi_without_controls']
+        decision=decisions[-1]
+        assert decision['phi']==cal['selected_phi'] and decision['theta_rows']==len(weights)
+        result=dict(passed=True,selected_phi=cal['selected_phi'],calibration_skipped=True)
+        (root/'independent_calibration_audit.json').write_text(json.dumps(result,indent=2)+'\n')
+        print(json.dumps(result,indent=2))
+        return
+    angles=weights[:,0];jobs=[]
     for folder in (root/'jobs').iterdir():
         if not (folder/'complete.txt').exists():continue
         args=(folder/'command.args').read_text().splitlines()

@@ -34,7 +34,15 @@ def run(work, name, size, epsilon, mode):
     markers = [json.loads(line) for line in (output/'fullauto_history.jsonl').read_text().splitlines()]
     pilots = [e['data'] for e in markers if e['event'] == 'analytic_mean_pilot']
     assert all(e['additional_jobs'] == 0 and not e['production_accuracy_accepted'] for e in pilots)
+    cal = json.loads((output/'calibration.json').read_text())
+    if cal.get('single_phi_without_controls'):
+        assert cal['selected_phi'] == 2 and cal['phi_candidates'] == []
+        assert cal['score'] is None and cal['pilot_count'] == cal['validation_scrambles_per_phi'] == 0
+        assert any(e['event'] == 'single_phi_without_controls' for e in markers)
+    else:
+        assert cal['phi_candidates'] and cal['validation_scrambles_per_phi'] == 8
     status = json.loads((output/'fullauto_status.json').read_text())
+    assert cal['single_phi_without_controls'] == (not status['analytic_controls'])
     matrix = json.loads((output/'intermediate_current.json').read_text())['matrix']
     return pilots, status, np.loadtxt(matrix, skiprows=1)
 
