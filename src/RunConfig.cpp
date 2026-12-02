@@ -1225,8 +1225,8 @@ void ValidateOrientationModifiers(const ArgPP &args, const RunConfig &config)
     }
     for(const char* key:{"fullauto_resources","fullauto_rotation","fullauto_cutoffs"})if(args.IsCatched(key)){
         const std::string value=args.GetStringValue(key);
-        const bool fastCutoff=std::string(key)=="fullauto_cutoffs"&&(value=="fast"||value=="staged")&&config.method==RunMethod::PhysicalOptics;
-        if(value!="auto"&&value!="off"&&!fastCutoff)Fail(std::string("--")+key+" has an invalid policy.","choose auto/off; PO fullauto-cutoffs also accepts fast/staged.");
+        const bool fastCutoff=std::string(key)=="fullauto_cutoffs"&&(value=="fast"||value=="staged"||value=="staged-trace")&&config.method==RunMethod::PhysicalOptics;
+        if(value!="auto"&&value!="off"&&!fastCutoff)Fail(std::string("--")+key+" has an invalid policy.","choose auto/off; PO fullauto-cutoffs also accepts fast, staged, or staged-trace.");
     }
     if(args.IsCatched("fullauto_short_packets")){
         const std::string value=args.GetStringValue("fullauto_short_packets");
@@ -2130,10 +2130,10 @@ RunConfig RunConfig::FromCommandLine(const ArgPP &args,
     {
         const std::string profile = args.GetStringValue("cutoff_profile", 0);
         if (profile != "off" && profile != "safe"
-            && profile != "balanced" && profile != "fast")
+            && profile != "balanced" && profile != "fast" && profile != "fast-trace")
         {
             Fail("unknown --cutoff-profile value '" + profile + "'.",
-                 "use --cutoff-profile off, safe, balanced, or fast.");
+                 "use --cutoff-profile off, safe, balanced, fast, or fast-trace.");
         }
         if (hasExplicitCutoff)
         {

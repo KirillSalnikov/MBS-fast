@@ -14,5 +14,20 @@ int main(int argc,char** argv){try{
     timing(" staged-balanced-child-v1",512,1024);AdditionalWork complete(e,e.seeds.data());
     const auto a=complete.Forecast({{4096,0,14,0,e.theta}});Require(a.profiled&&a.jobs==40&&std::fabs(a.seconds-8*6016)<1e-9,"staged cost omitted a term");
     const auto b=complete.Forecast({{512,0,14,0,e.theta}});Require(b.profiled&&b.jobs==reduced.jobs&&b.seconds==reduced.seconds,"unused balanced timing changed a reduced forecast");
+    const auto oldHash=e.ExecutionHash();
+    e.cutoffPolicy="staged-trace";
+    Require(e.StagedCutoff() && e.CutoffBaseProfile()=="fast-trace"
+            && e.ExecutionHash()!=oldHash,"early trace cutoff reused a staged recipe");
+    AdditionalWork newRecipe(e,e.seeds.data());
+    Require(!newRecipe.Forecast({{4096,0,14,0,e.theta}}).profiled,"early cutoff inherited old worker timings");
+    const std::vector<std::string> target={"--cutoff-profile","off"};
+    for (const int count : {64,512}) {
+        const auto cmd=e.CutoffChildCommand(target,count,14,0,true,e.root);
+        const auto ref=e.CutoffChildCommand(target,count,14,0,false,e.root);
+        Require(std::find(cmd.begin(),cmd.end(),"fast-trace")!=cmd.end(),"wrong coarse worker profile");
+        Require(std::find(ref.begin(),ref.end(),"off")!=ref.end(),"unpruned reference changed");
+    }
+    e.cutoffPolicy="staged";
+    Require(e.ExecutionHash()==oldHash,"legacy staged recipe changed");
     std::cout<<"PASS staged timing: all levels, unknown profiles, minimum-count deduplication\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

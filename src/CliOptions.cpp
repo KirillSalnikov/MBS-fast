@@ -289,7 +289,7 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
         {"fullauto_cutoff_upgrade", "fullauto-cutoff-upgrade", 1, "staged", "Orientation",
          "Certified resume only: retain completed auto-policy unpruned-target blocks and use staged correction for missing blocks. Requires fullauto-resume-compatible."},
         {"fullauto_cutoffs", "fullauto-cutoffs", 1, "MODE", "Orientation",
-         "PO: auto (default balanced base), fast (stronger base), staged (fast/balanced/off), or off. Auto/fast/staged retain matched unpruned-minus-base correction; eight-seed errors include its variance. Explicit cutoffs win. GO requires off here."},
+         "PO: auto (default balanced base), fast (stronger base), staged (fast/balanced/off), staged-trace (fast-trace/balanced/off), or off. Corrected policies retain matched unpruned-minus-base correction; eight-seed errors include its variance. Explicit cutoffs win. GO requires off here."},
         {"verified_rotation", "verified-rotation-symmetry", 0, "", "Orientation",
          "Worker: detect facet-preserving rotations about body z and half turn about x; never trust file symmetry metadata."},
         {"haar_rotation_audit", "haar-rotation-audit", 1, "AXIS", "Orientation",
@@ -437,7 +437,7 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
 
         // Accuracy/performance cutoffs.
         {"cutoff_profile", "cutoff-profile", 1, "MODE", "Cutoffs",
-         "Coherent cutoff preset: off, safe, balanced, or fast. Do not combine it with individual cutoff thresholds."},
+         "Cutoff preset: off, safe, balanced, fast, or fast-trace (fast output cutoff, 1e-6 trace importance). Do not combine it with individual cutoff thresholds."},
         {"beam_cutoff", "beam-cutoff", 1, "EPS", "Cutoffs",
          "Legacy shortcut: reject an output beam when either relative unabsorbed Jones intensity OR relative area is below EPS."},
         {"beam_cutoff_j", "beam-cutoff-jones", 1, "EPS", "Cutoffs",

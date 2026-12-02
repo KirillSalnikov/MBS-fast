@@ -9,9 +9,13 @@ mutable int executionRecipeThreads=0,executionRecipeChunk=0;
 mutable bool executionRecipePhiPilot=false,executionRecipeDispatchPipeline=false;
 mutable std::vector<std::string> executionRecipeGpus,executionRecipeBase;
 mutable std::string executionRecipeAnglePilot,executionRecipeHash,executionRecipeCutoffBase;
-bool StagedCutoff()const{return cutoffPolicy=="staged"||cutoffUpgrade;}
-std::string CutoffEstimator()const{return StagedCutoff()?"staged_fast_balanced_off":CutoffBaseProfile()+"_with_paired_off_correction";}
-std::string CutoffBaseProfile()const{return (cutoffPolicy=="fast"||StagedCutoff())?"fast":"balanced";}
+bool StagedCutoff()const{return cutoffPolicy=="staged"||cutoffPolicy=="staged-trace"||cutoffUpgrade;}
+std::string CutoffEstimator()const{
+    if(cutoffPolicy=="staged-trace")return "staged_fast_trace_balanced_off";
+    return StagedCutoff()?"staged_fast_balanced_off":CutoffBaseProfile()+"_with_paired_off_correction";}
+std::string CutoffBaseProfile()const{
+    if(cutoffPolicy=="staged-trace")return "fast-trace";
+    return (cutoffPolicy=="fast"||StagedCutoff())?"fast":"balanced";}
 const std::string& ExecutionHash()const{
     if(executionRecipeValid&&executionRecipeThreads==workerThreads&&executionRecipeChunk==workerChunk
             &&executionRecipePhiPilot==phiCutoffPilot&&executionRecipeDispatchPipeline==dispatchPipeline&&executionRecipeAnglePilot==angleBatchPilotRecipe
@@ -26,6 +30,7 @@ const std::string& ExecutionHash()const{
     if(cutoffUpgrade&&phiCutoffPilot)s<<"upgraded-staged-variance-pilot-v1\n";
     if(cutoffPolicy=="staged")s<<"staged-cutoff-v1 N N/8 N/64 min64\n";
     if(cutoffPolicy=="fast"||cutoffPolicy=="staged")s<<"cutoff-base "<<"fast"<<"-v1\n";
+    if(cutoffPolicy=="staged-trace")s<<"staged-trace-v1 base-importance=1e-6 N N/8 N/64 min64\n";
     if(!angleBatchPilotRecipe.empty())s<<"angle-batch-pilot "<<angleBatchPilotRecipe<<'\n';
     executionRecipeThreads=workerThreads;executionRecipeChunk=workerChunk;executionRecipePhiPilot=phiCutoffPilot;executionRecipeDispatchPipeline=dispatchPipeline;
     executionRecipeGpus=gpus;executionRecipeBase=base;executionRecipeAnglePilot=angleBatchPilotRecipe;

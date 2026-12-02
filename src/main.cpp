@@ -154,7 +154,7 @@ void ApplyBeamCutoffOptions(const ArgPP &args, Handler *handler)
         handler->m_beamCutoffAreaRel = 0.0;
         handler->m_beamCutoffImportanceRel = 0.0;
     }
-    else if (profile == "safe" || profile == "balanced" || profile == "fast")
+    else if (profile == "safe" || profile == "balanced" || profile == "fast" || profile == "fast-trace")
     {
         handler->m_targetEps = 0.0;
         handler->m_beamCutoffJRel = 0.0;
@@ -227,12 +227,14 @@ void ApplyTraceCutoffOptions(const ArgPP &args, Scattering *scattering,
         scattering->m_traceCutoffAreaRel = 0.0;
         scattering->m_traceCutoffImportanceRel = 0.0;
     }
-    else if (profile == "safe" || profile == "balanced" || profile == "fast")
+    else if (profile == "safe" || profile == "balanced" || profile == "fast" || profile == "fast-trace")
     {
         scattering->m_traceCutoffJRel = 0.0;
         scattering->m_traceCutoffAreaRel = 0.0;
         scattering->m_traceCutoffImportanceRel = profile == "safe" ? 1e-12
             : (profile == "balanced" ? 1e-10 : 1e-8);
+        if (profile == "fast-trace")
+            scattering->m_traceCutoffImportanceRel = 1e-6;
         scattering->restriction = profile == "safe" ? 1e8
             : (profile == "balanced" ? 1e5 : 1e3);
     }
