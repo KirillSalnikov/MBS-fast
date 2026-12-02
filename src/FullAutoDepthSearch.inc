@@ -5,7 +5,7 @@ struct DepthCandidateReview {
     DepthResidual residual,referenceResidual;
     double forecast=1e100;std::vector<int> counts;
 };
-DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<double>& x,int limit,bool tryOtherDepth=false){
+DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<double>& x,int limit,FullAutoDepthSelection::PostPassSearch& search,bool tryOtherDepth=false){
     namespace DS=FullAutoDepthSelection;
     const int referenceDepth=e.ReferenceDepth(),anchorDepth=e.AnchorDepth();
     unsigned seeds[8];for(int s=0;s<8;++s){seeds[s]=1700000000u+unsigned(e.depthStart)*1024u+unsigned(s)*17u;
@@ -16,6 +16,7 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
     std::vector<DepthResidual> bounds(x.size()),guardBounds(x.size());
     double workerSeconds=0,workerUnits=0;
     for(int count=e.depthPilot,attempt=0;;count=DS::DoubleCount(count,limit),++attempt){
+        const double stepStart=Seconds();
         e.target=depth;e.State("selecting_depth",attempt,{count},active.size(),0,0,0);
         e.Record(e.root+"/depth_search_progress.json","{\"policy\":"+Quoted(DS::Policy())+",\"candidate\":"+Number(depth)
             +",\"comparison_depth\":"+Number(anchorDepth)+",\"reference_depth\":"+Number(referenceDepth)
@@ -77,8 +78,11 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
             +",\"accuracy_and_parameters\":"+Quoted(snapshot+"/parameters_accuracy.csv")+",\"paired_depth_residual95\":"+Number(result.residual.upper)+"}");
         const bool defer=tryOtherDepth && !result.rejected && !result.referenceFailed &&
             DS::DeferSparsePilot(count,limit,active.size(),result.referenceResidual.upper,e.depthBudget);
-        const bool stop=atCeiling||defer||result.passed||result.rejected||result.referenceFailed||count>=limit;
-        const std::string action=atCeiling?"no_deeper_reference_at_ceiling":result.passed?"accept_candidate":result.referenceFailed?"reference_unresolved":result.rejected?"depth_insufficient":defer?"try_next_depth":stop?"defer_unresolved_candidate":"double_unresolved_angles";
+        search.FinishStep(stepStart,Seconds(),result.passed);
+        const bool done=atCeiling||defer||result.passed||result.rejected||result.referenceFailed||count>=limit;
+        const bool budgetStop=!done && !search.AllowStep(Seconds(),depth,DS::DoubleCount(count,limit));
+        const bool stop=done||budgetStop;
+        const std::string action=atCeiling?"no_deeper_reference_at_ceiling":result.passed?"accept_candidate":result.referenceFailed?"reference_unresolved":result.rejected?"depth_insufficient":defer?"try_next_depth":budgetStop?"keep_passing_depth_on_time_budget":stop?"defer_unresolved_candidate":"double_unresolved_angles";
         std::ostringstream report;report<<"{\"policy\":"<<Quoted(DS::Policy())<<",\"automatic\":true,\"candidate\":"<<depth<<",\"comparison_depth\":"<<anchorDepth
             <<",\"reference_depth\":"<<referenceDepth<<",\"count_per_seed\":"<<count<<",\"count_scope\":\"maximum; paired per-angle counts in CSV\",\"theta_rows\":"<<x.size()
             <<",\"sampled_theta_rows\":"<<query.size()<<",\"unresolved_theta_rows\":"<<active.size()<<",\"phi\":"<<e.phi
@@ -150,10 +154,11 @@ bool SelectAutomaticDepth(Engine& e){
     // pilot each time. This is a startup-only default; explicit blocks win.
     if(e.incremental&&!e.args.IsCatched("fullauto_orientation_block")&&!e.config.adaptive.loadedFromFile)
         e.orientationBlock=std::min(e.orientationBlock,std::max(512,e.depthPilot));
+    DS::PostPassSearch search;
     e.Record(e.root+"/depth_selection_policy.json","{\"policy\":"+Quoted(DS::Policy())+",\"reference_depth\":"+Number(e.ReferenceDepth())
         +",\"comparison_depth\":"+Number(e.AnchorDepth())+",\"uncertain_pilot_floor\":"+Number(firstPass)+",\"pilot_limit\":"+Number(limit)
         +",\"pilot_orientation_block\":"+Number(e.orientationBlock)+",\"depth_budget\":"+Number(e.depthBudget)+",\"reference_guard_budget\":"+Number(e.depthBudget)
-        +",\"search_start\":"+Number(searchStart)+",\"search\":\"doubling coarse depths then all skipped smaller depths; no monotonicity assumption\",\"local_theta_growth\":"+(e.go?"false":"true")
+        +",\"post_pass_search_limit_seconds\":"+Number(search.LimitSeconds())+",\"search_start\":"+Number(searchStart)+",\"search\":\"doubling coarse depths then cheaper candidates within the post-pass time budget; no monotonicity assumption\",\"local_theta_growth\":"+(e.go?"false":"true")
         +",\"scope\":\"finite reference agreement; final checks remain a separate explicit policy\"}");
     const bool savedControls=e.controls;e.controls=false;
     std::map<int,DepthCandidateReview> reviews;DepthCandidateReview chosen;chosen.depth=e.depthStart;int smallestPass=e.depthMaximum+1;bool referenceFailed=false;double failedReferenceUpper=0;
@@ -167,7 +172,8 @@ bool SelectAutomaticDepth(Engine& e){
         for(int depth:DS::Candidates(searchStart,e.depthMaximum)){
             if(referenceFailed)break;
             if(depth>smallestPass || (e.capNonconvexDepth && depth==e.AnchorDepth() && !reviews.empty()))continue;
-            remember(ReviewDepthCandidate(e,depth,x,firstPass,joinedRosette && depth<e.depthMaximum));
+            if(!search.AllowStep(Seconds(),depth,e.depthPilot))break;
+            remember(ReviewDepthCandidate(e,depth,x,firstPass,search,joinedRosette && depth<e.depthMaximum));
         }
         if(!chosen.passed&&!referenceFailed){
             // Only unresolved candidates need larger pilots; confirmed failures
@@ -176,7 +182,8 @@ bool SelectAutomaticDepth(Engine& e){
             for(int depth:DS::Candidates(searchStart,e.depthMaximum)){
                 const auto old=reviews.find(depth);if(old==reviews.end()||old->second.rejected||old->second.referenceFailed||old->second.count>=limit)continue;
                 if(depth>smallestPass || (e.capNonconvexDepth && depth==e.AnchorDepth() && !reviews.empty()))continue;
-                remember(ReviewDepthCandidate(e,depth,x,limit));if(referenceFailed)break;
+                if(!search.AllowStep(Seconds(),depth,e.depthPilot))break;
+                remember(ReviewDepthCandidate(e,depth,x,limit,search));if(referenceFailed)break;
             }
         }
     }catch(...){e.orientationBlock=savedBlock;e.controls=savedControls;if(savedControls)e.depthVerified=false;throw;}
@@ -199,6 +206,12 @@ bool SelectAutomaticDepth(Engine& e){
         +",\"budget\":"+Number(e.depthBudget)+",\"reference_depth\":"+Number(e.ReferenceDepth())+",\"comparison_depth\":"+Number(e.AnchorDepth())
         +",\"reference_upper95\":"+Number(chosen.referenceResidual.upper)+",\"reference_budget\":"+Number(e.depthBudget)
         +",\"reference_failed\":"+(referenceFailed?"true":"false")+",\"failed_reference_upper95\":"+Number(failedReferenceUpper)+",\"selection\":"+Quoted(e.depthFallback?"requested maximum; pilot did not pass":"lowest forecast cost among tested passing candidates")
+        +",\"post_pass_search_limit_seconds\":"+Number(search.LimitSeconds())
+        +",\"post_pass_search_elapsed_seconds\":"+Number(search.firstPassAt<0?0:Seconds()-search.firstPassAt)
+        +",\"post_pass_search_budget_stopped\":"+(search.skippedDepth?"true":"false")
+        +",\"first_skipped_depth\":"+(search.skippedDepth?Number(search.skippedDepth):"null")
+        +",\"first_skipped_count_per_seed\":"+(search.skippedDepth?Number(search.skippedCount):"null")
+        +",\"last_pilot_step_seconds\":"+Number(search.lastStepSeconds)
         +",\"row_parameters\":"+Quoted(chosenSnapshot+"/parameters_accuracy.csv")+",\"candidate_comparison\":"+Quoted(e.root+"/depth_candidates.csv")
         +",\"forecast_worker_seconds\":"+(DS::FiniteBound(chosen.forecast)?Number(chosen.forecast):"null")+",\"fresh_final_audit_required\":true}";
     e.Record(e.root+"/depth_selection.json",report);

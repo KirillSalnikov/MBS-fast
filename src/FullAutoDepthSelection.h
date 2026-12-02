@@ -22,6 +22,25 @@ inline int PilotLimit(int initial,int maximum){
     return std::min(maximum,std::max(4096,initial>maximum/256?maximum:initial*256));
 }
 inline int DoubleCount(int count,int limit){return count>=limit?limit:(count>limit/2?limit:2*count);}
+// Once a valid depth is available, cheaper alternatives are optional. Use
+// elapsed wall time per paired pilot step (including all eight scrambles).
+// The limit governs new submissions; an in-flight step finishes normally.
+struct PostPassSearch {
+    static double LimitSeconds(){return 300.;}
+    double firstPassAt=-1, lastStepSeconds=0;
+    int skippedDepth=0, skippedCount=0;
+    void FinishStep(double start,double end,bool passed){
+        lastStepSeconds=end-start;
+        if(passed && firstPassAt<0)firstPassAt=end;
+    }
+    bool AllowStep(double now,int depth,int count){
+        if(firstPassAt<0)return true;
+        const double remaining=LimitSeconds()-(now-firstPassAt);
+        if(!skippedDepth && remaining>0 && lastStepSeconds<=remaining)return true;
+        if(!skippedDepth){skippedDepth=depth;skippedCount=count;}
+        return false;
+    }
+};
 enum Decision { Pass, Fail, Unresolved, ReferenceFail };
 inline Decision Classify(double upper,double lower,double referenceUpper,double referenceLower,double budget){
     if(!(budget>0)||!std::isfinite(budget))return Unresolved;

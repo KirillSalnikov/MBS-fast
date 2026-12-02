@@ -77,6 +77,25 @@ void AcceptanceGuards(){
     Check(D::Classify(.009,0,.002,0,.01)==D::Pass,
           "direct-to-anchor error was double-counted with guard");
 }
+void PostPassRegression(){
+    D::PostPassSearch search;
+    // epyc1, rosette 79.43 um at 0.532 um: n18 passed on its second prefix.
+    search.FinishStep(3407,4519,false);
+    Check(search.AllowStep(4519,18,1024),"first eligible depth blocked by elapsed time");
+    search.FinishStep(4519,8705,true);
+    Check(!search.AllowStep(8705,8,512),"expensive optional sweep was admitted");
+    Check(search.skippedDepth==8 && search.skippedCount==512,"missing skipped pilot identity");
+    D::PostPassSearch fast;
+    fast.FinishStep(0,5,true);
+    Check(fast.AllowStep(5,8,512),"cheap alternative was skipped");
+    fast.FinishStep(5,15,true);
+    Check(fast.firstPassAt==5,"second pass reset the deadline");
+    fast.FinishStep(15,170,false);
+    Check(!fast.AllowStep(170,8,1024),"optional doubling exceeds remaining time");
+    D::PostPassSearch expired;
+    expired.FinishStep(0,1,true);
+    Check(!expired.AllowStep(301,8,512),"expired budget admitted another candidate");
+}
 void CandidateOrder(){
     Check(D::ProductionDepth(false,6,18)==18,"early reference failure did not use requested maximum");
     Check(D::ProductionDepth(false,12,14)==14,"explicit maximum ignored in fallback");
@@ -136,7 +155,7 @@ void BoundedSampling(){
 }
 }
 int main(){try{
-    ActualPilotRegressions();AcceptanceGuards();CandidateOrder();BoundedSampling();
+    ActualPilotRegressions();AcceptanceGuards();PostPassRegression();CandidateOrder();BoundedSampling();
     std::cout<<"PASS depth selection: real112/794 scalar regressions; reference guard; direct anchor budget; nonmonotonic coarse/fine; all valid depth ranges; bounded count growth\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
