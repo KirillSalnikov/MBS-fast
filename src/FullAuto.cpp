@@ -2891,6 +2891,7 @@ struct Engine {
     }
 #include "FullAutoPhiScoreFloor.inc"
 #include "FullAutoTiledPhi.inc"
+#include "FullAutoRawPhi.inc"
     void Calibrate(const std::vector<double>& x,bool working=false,bool kernelOnly=false,bool screenMean=false) {
         const int previousPhi=phi;weightTheta=x;weights.clear();polarWeights.clear();phi=fixedPhi?fixedPhi:std::max(minPhi,std::min(maxPhi,4));
         if(config.useGpu&&!working&&!startupKernel)CalibrateKernel(x);
@@ -2925,7 +2926,9 @@ struct Engine {
             phiCandidates.clear();
         }
         PhiPilotTable tiled;
-        const bool useTiles=CanTilePhi(phiCandidates) && BuildTiledPhi(phiCandidates,depth,x,tiled);
+        const bool haveRaw=!controls&&std::any_of(phiCandidates.begin(),phiCandidates.end(),
+            [&](int rule){return FindRawPhi(rule,pilot,depth,x)!=nullptr;});
+        const bool useTiles=!haveRaw&&CanTilePhi(phiCandidates) && BuildTiledPhi(phiCandidates,depth,x,tiled);
         for(int candidate:phiCandidates){Require(candidate>=minPhi&&candidate<=maxPhi,"phi outside configured limits");phi=candidate;
             int calibrationCount=pilot;
             const int pilotLimit=FullAutoScheduling::PilotLimit(pilot,maxCount,fixedPhi||args.IsCatched("fullauto_pilot")||config.adaptive.loadedFromFile);
@@ -2938,7 +2941,19 @@ struct Engine {
             const bool trained=prepared && !tiled.fit.empty();
             std::vector<Job> train;
             if(controls&&!screen)train=trained?tiled.fit.at(candidate):Stage(calibrationCount,training,8,depth,x,false);
-            auto valid=prepared?tiled.validation.at(candidate):Stage(calibrationCount,validation,8,depth,x,false);
+            double plainSeconds=0;
+            Samples adjusted;
+            if(!controls){
+                const auto* source=FindRawPhi(candidate,calibrationCount,depth,x);
+                if(source)adjusted=CheckedRawPhi(*source,calibrationCount,depth,x,plainSeconds);
+            }
+            const bool reusedRaw=!adjusted.empty();
+            std::vector<Job> valid;
+            if(!reusedRaw){
+                valid=prepared?tiled.validation.at(candidate):Stage(calibrationCount,validation,8,depth,x,false);
+                if(controls&&!prepared)RememberRawPhi(valid,calibrationCount);
+                adjusted=Data(valid,false);
+            }
             if(screen){
                 double seconds=0,setup=0,errorFloor=0;
                 for(const Job& j:valid){seconds+=std::max(1e-6,j.seconds-j.controlSetup);setup=std::max(setup,j.controlSetup);}
@@ -2954,7 +2969,7 @@ struct Engine {
                 }
                 train=Stage(calibrationCount,training,8,depth,x,false);
             }
-            Samples adjusted=Data(valid,false);std::vector<std::array<double,2>> fitted(x.size(),{{0.,0.}});
+            std::vector<std::array<double,2>> fitted(x.size(),{{0.,0.}});
             std::vector<std::array<Mueller,2>> fittedPolar(x.size());std::array<int,16> accepted{};
             if(controls)for(size_t r=0;r<x.size();++r){
                 double cm[2]={};for(int seed=0;seed<8;++seed)for(int c=0;c<2;++c)cm[c]+=train[seed].controls[r][c+3]/8;
@@ -2987,7 +3002,7 @@ struct Engine {
                 first=false;++meanRejected;
                 break;
             }
-            Statistics stats=Estimate(adjusted);double seconds=0,setup=0;
+            Statistics stats=Estimate(adjusted);double seconds=reusedRaw?plainSeconds:0,setup=0;
             for(const auto& job:valid){seconds+=std::max(1e-6,job.seconds-job.controlSetup);setup=std::max(setup,job.controlSetup);}
             if(prepared)seconds=tiled.standaloneSeconds.at(candidate);
             const double uncertainty=ratios?std::max(stats.maxInterval,stats.maxRatioInterval):stats.maxInterval;
@@ -3038,7 +3053,7 @@ struct Engine {
                 +",\"pointwise_multiplier\":"+Number(pointwiseMultiplier)+",\"angular_multiplier\":"+Number(angularMultiplier)
                 +",\"candidate_resolved\":"+(candidateResolved?"true":"false")
                 +angularDetails+",\"angular_extra_optical_jobs\":0,\"accuracy_accepted\":false}");
-            candidatesJson<<(first?"":",")<<"{\"phi\":"<<phi<<",\"native_seconds\":"<<Number(seconds)<<",\"analytic_setup_once_seconds\":"<<Number(setup)<<",\"score\":"<<Number(score)<<",\"validation95\":"<<Number(stats.maxInterval)<<",\"ratio95\":"<<Number(stats.maxRatioInterval)<<",\"count_per_seed\":"<<calibrationCount<<",\"interval_resolved\":"<<(resolved?"true":"false")<<",\"accepted_control_rows\":[";
+            candidatesJson<<(first?"":",")<<"{\"phi\":"<<phi<<",\"native_seconds\":"<<Number(seconds)<<",\"seconds_estimated_from_two_plain_seeds\":"<<(reusedRaw?"true":"false")<<",\"analytic_setup_once_seconds\":"<<Number(setup)<<",\"score\":"<<Number(score)<<",\"validation95\":"<<Number(stats.maxInterval)<<",\"ratio95\":"<<Number(stats.maxRatioInterval)<<",\"count_per_seed\":"<<calibrationCount<<",\"interval_resolved\":"<<(resolved?"true":"false")<<",\"accepted_control_rows\":[";
             for(int j=0;j<16;++j)candidatesJson<<(j?",":"")<<accepted[j];
             candidatesJson<<"],\"angular_cost_enabled\":"<<(angularCostEnabled?"true":"false")
                 <<",\"angular_pilot_resolved\":"<<(angularCost.resolved?"true":"false")
