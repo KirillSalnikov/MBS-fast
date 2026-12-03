@@ -13,6 +13,9 @@ GIT_DESCRIBE ?= $(shell git -C $(ROOT) describe --tags --always --dirty --long 2
 OPT_FLAGS ?= -O3 -funroll-loops
 CXXFLAGS ?= $(OPT_FLAGS) $(ARCH_FLAGS) -std=gnu++11 -fopenmp
 CXXFLAGS += -DUSE_MPI -DMBS_GIT_DESCRIBE=\"$(GIT_DESCRIBE)\"
+# This target links the native PO tracer and controller from the same tree.
+NATIVE_PREFIX_OUTPUT ?= 1
+CXXFLAGS += -DMBS_NATIVE_ORIENTATION_PREFIX_OUTPUT=$(NATIVE_PREFIX_OUTPUT)
 LDFLAGS ?= -lm -lgomp
 LDFLAGS += -ldl
 DEPFLAGS := -MMD -MP

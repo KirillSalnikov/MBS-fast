@@ -139,10 +139,10 @@ static long long CutoffPrefixPilotOrientations(int productionCount){
     return 4LL*(n+std::max(64,n/8));
 }
 bool VerifyCutoffPrefix(const Job& job,const std::vector<std::string>& actualCommand,
-                        const std::string& preparedKey="",long long plannedPrefixOrientations=-1){
+                        const std::string& preparedKey="",long long plannedPrefixOrientations=-1, bool balancedProfile=false){
     if(!NativeWorkerCapabilities::OrientationPrefixOutput())return false;
 #ifndef MBS_GPU_FP32
-    (void)job;(void)actualCommand;(void)preparedKey;(void)plannedPrefixOrientations;return true;
+    (void)job;(void)actualCommand;(void)preparedKey;(void)plannedPrefixOrientations;(void)balancedProfile;return true;
 #else
     if(!config.useGpu)return true;
     const int n=std::min(job.count,1024),m=std::max(64,n/8);
@@ -180,6 +180,11 @@ bool VerifyCutoffPrefix(const Job& job,const std::vector<std::string>& actualCom
         if(Exists(j.folder+"/worker.pid"))Require(!WorkerAlive(j.folder+"/worker.pid"),"prefix pilot still running");
         if(Exists(j.folder+"/result"))Require(RenamePath(j.folder+"/result",j.folder+"/result_incomplete_"+Number(getpid()))==0,"cannot preserve prefix pilot output");
         auto command=CutoffChildCommand(actualCommand,count,j.depth,j.pairedDepth,balanced,j.folder+"/result");
+        if(balanced&&balancedProfile){
+            const auto profile=std::find(command.begin(),command.end(),"--cutoff-profile");
+            Require(profile!=command.end()&&std::next(profile)!=command.end(),"missing balanced pilot profile");
+            *std::next(profile)="balanced";
+        }
         for(size_t i=0;i+2<command.size();++i)if(command[i]=="--sobol-seed")command[i+2]=Number(seed);
         for(size_t i=0;i+1<command.size();)if(command[i]=="--sobol-offset")command.erase(command.begin()+i,command.begin()+i+2);else ++i;
         if(embedded){command.push_back("--orientation-prefix-output");command.push_back(Number(m));}
@@ -267,10 +272,37 @@ bool RestoreCutoffPrefixRecipe(const Job& parent,int prefix){
     Atomic(path,"three-leg-v1\n");Log("cutoff_prefix_recipe_fallback",receipt);return false;
 }
 #include "FullAutoCutoffGrowth.inc"
+// The balanced part of F_N + B_m - F_m + O_k - B_k needs two
+// windows of the same native calculation. Existing independent transactions
+// and reusable, validated native windows take priority over a fresh pass.
+bool UseBalancedCutoffPrefix(const Job& parent,const std::vector<std::string>& command,
+                            CutoffSampleCounts counts,bool canReuse,
+                            const std::string& validationKey,long long demand){
+    const int m=counts.correction,k=counts.off;
+    auto folder=[&](int count,int prefix){
+        const auto id=CutoffChildIdentity(parent,count,parent.depth,0,true,prefix);
+        return root+"/jobs/c"+Hash(id+" profile balanced");
+    };
+    const bool supported=NativeWorkerCapabilities::OrientationPrefixOutput();
+    if(Exists(folder(m,k)))return supported||Exists(folder(m,k)+"/complete.txt");
+    if(!supported||Exists(folder(m,0))||Exists(folder(k,0)))return false;
+    Job leg=parent;leg.count=m;
+    if(canReuse){
+        leg.executionHash=Hash(parent.executionHash+" staged-balanced-child-v1");
+        auto cmd=CutoffChildCommand(command,m,parent.depth,0,true,parent.folder+"/result");
+        const auto profile=std::find(cmd.begin(),cmd.end(),"--cutoff-profile");
+        Require(profile!=cmd.end()&&std::next(profile)!=cmd.end(),"missing staged balanced profile");
+        *std::next(profile)="balanced";
+        if(CutoffWindowSource(leg,m,cmd)||CutoffWindowSource(leg,k,cmd)
+            ||(m/2!=k&&CutoffWindowSource(leg,m/2,cmd)))return false;
+    }
+    leg.executionHash=parent.executionHash;
+    return VerifyCutoffPrefix(leg,command,validationKey,demand,true);
+}
 bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::string>>& commands,const std::vector<size_t>& todo,const std::function<void(size_t)>& onComplete){
     bool any=false;for(size_t i:todo)any=any||CorrectCutoffJob(result[i]);if(!any)return false;
     IndexAppendBatch indexWrites(*this);
-    struct Recipe {size_t parent;bool embeddedPrefix=false,staged=false,equalBalancedTerms=false;std::vector<size_t> children;};std::vector<Recipe> recipes;
+    struct Recipe {size_t parent;bool embeddedPrefix=false,balancedPrefix=false,staged=false,equalBalancedTerms=false;std::vector<size_t> children;};std::vector<Recipe> recipes;
     std::vector<Job> native;std::vector<std::vector<std::string>> nativeCommands;std::vector<size_t> launch;
     std::map<size_t,size_t> direct;
     auto add=[&](const Job& parent,const std::vector<std::string>& command,int n,int depth,int pairedDepth,bool balanced,int prefix,const std::string& overrideProfile="")->size_t{
@@ -293,13 +325,20 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
             launch.push_back(index);}
         native.push_back(j);return index;
     };
-    std::map<size_t,std::string> prefixKeys;
+    std::map<size_t,std::string> prefixKeys,balancedKeys;
     std::map<std::string,long long> plannedPrefixOrientations;
 #ifdef MBS_GPU_FP32
     if(config.useGpu&&NativeWorkerCapabilities::OrientationPrefixOutput()){
         for(size_t i:todo){
             const Job& job=result[i];
-            if(!CorrectCutoffJob(job)||Exists(CutoffPrefixRecipePath(job)))continue;
+            if(!CorrectCutoffJob(job))continue;
+            const CutoffSampleCounts counts(job.count);
+            if(StagedCutoff()&&!counts.BalancedTermsCancel()&&!job.pairedDepth&&!job.hasControls&&coherent){
+                Job leg=job;leg.count=counts.correction;
+                const auto key=Hash(CutoffPrefixValidationKey(leg)+" staged-balanced-prefix-v1");
+                balancedKeys.emplace(i,key);plannedPrefixOrientations[key]+=counts.off;
+            }
+            if(Exists(CutoffPrefixRecipePath(job)))continue;
             const auto key=CutoffPrefixValidationKey(job);
             prefixKeys.emplace(i,key);
             plannedPrefixOrientations[key]+=std::max(64,job.count/8);
@@ -363,7 +402,13 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         if(recipe.embeddedPrefix)pairedBalanced=j.pairedDepth!=0;
         recipe.children.push_back(add(j,commands[i],j.count,j.depth,pairedBalanced?j.pairedDepth:0,true,recipe.embeddedPrefix?m:0));
         const bool needBalanced=recipe.staged&&!recipe.equalBalancedTerms;
-        recipe.children.push_back(add(j,commands[i],m,j.depth,j.pairedDepth,needBalanced,0,needBalanced?"balanced":""));
+        if(needBalanced&&recipe.embeddedPrefix&&coherent&&!j.hasControls&&!j.pairedDepth){
+            const auto key=balancedKeys.find(i);
+            const auto profile=key==balancedKeys.end()?"":key->second;
+            recipe.balancedPrefix=UseBalancedCutoffPrefix(j,commands[i],counts,canReuse,profile,
+                profile.empty()?-1:plannedPrefixOrientations.at(profile));
+        }
+        recipe.children.push_back(add(j,commands[i],m,j.depth,j.pairedDepth,needBalanced,recipe.balancedPrefix?k:0,needBalanced?"balanced":""));
         if(recipe.embeddedPrefix){
             // The view becomes ready only after its native source has a durable
             // completion marker. It consumes no worker slot.
@@ -371,12 +416,15 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         }else recipe.children.push_back(add(j,commands[i],m,j.depth,pairedBalanced?j.pairedDepth:0,true,0));
         if(needBalanced){
             recipe.children.push_back(add(j,commands[i],k,j.depth,j.pairedDepth,false,0));
-            recipe.children.push_back(add(j,commands[i],k,j.depth,j.pairedDepth,true,0,"balanced"));}
+            if(recipe.balancedPrefix){
+                recipe.children.push_back(native.size());Job view=j;view.count=k;native.push_back(view);nativeCommands.emplace_back();
+                Log("cutoff_balanced_prefix","{\"balanced_count\":"+Number(m)+",\"prefix_count\":"+Number(k)+",\"parent\":"+Quoted(j.folder)+"}");
+            }else recipe.children.push_back(add(j,commands[i],k,j.depth,j.pairedDepth,true,0,"balanced"));}
         if(j.pairedDepth&&!pairedBalanced){recipe.children.push_back(add(j,commands[i],j.count,j.pairedDepth,0,true,0));recipe.children.push_back(add(j,commands[i],m,j.pairedDepth,0,true,0));}
         recipes.push_back(recipe);
         if(recipe.equalBalancedTerms)Log("cutoff_equal_balanced_terms","{\"count\":"+Number(j.count)+",\"equal_prefix\":"+Number(m)+",\"analytic_refinement_allowance_preserved\":true}");
         if(needBalanced)Log("cutoff_staged_recipe","{\"estimator\":\"F_N+B_m-F_m+O_k-B_k\",\"N\":"+Number(j.count)+",\"m\":"+Number(m)+",\"k\":"+Number(std::max(64,j.count/64))+",\"fixed_before_samples\":true}");
-        Log("cutoff_correction_start","{\"folder\":"+Quoted(j.folder)+",\"profile\":"+Quoted(CutoffBaseProfile())+",\"physical_target\":\"off\",\"count\":"+Number(j.count)+",\"correction_count\":"+Number(m)+",\"seed\":"+Number(j.seed)+",\"offset\":"+Number(j.offset)+",\"depth\":"+Number(j.depth)+",\"paired_depth\":"+Number(j.pairedDepth)+",\"native_trace_jobs\":"+Number(recipe.children.size()-(recipe.embeddedPrefix?1:0))+",\"native_prefix_output_capability\":"+(NativeWorkerCapabilities::OrientationPrefixOutput()?"true":"false")+",\"embedded_balanced_prefix\":"+(recipe.embeddedPrefix?"true":"false")+",\"paired_balanced_depths\":"+(pairedBalanced?"true":"false")+",\"fraction_selected_before_samples\":true}");
+        Log("cutoff_correction_start","{\"folder\":"+Quoted(j.folder)+",\"profile\":"+Quoted(CutoffBaseProfile())+",\"physical_target\":\"off\",\"count\":"+Number(j.count)+",\"correction_count\":"+Number(m)+",\"seed\":"+Number(j.seed)+",\"offset\":"+Number(j.offset)+",\"depth\":"+Number(j.depth)+",\"paired_depth\":"+Number(j.pairedDepth)+",\"native_trace_jobs\":"+Number(recipe.children.size()-size_t(recipe.embeddedPrefix)-size_t(recipe.balancedPrefix))+",\"native_prefix_output_capability\":"+(NativeWorkerCapabilities::OrientationPrefixOutput()?"true":"false")+",\"embedded_balanced_prefix\":"+(recipe.embeddedPrefix?"true":"false")+",\"paired_balanced_depths\":"+(pairedBalanced?"true":"false")+",\"fraction_selected_before_samples\":true}");
     }
     // Each parent is committed immediately after its last native source. The
     // executor has already fed the next GPU request before calling this code.
@@ -402,7 +450,7 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
                 sources<<lower[i].folder<<'\t'<<FileHash(lower[i].folder+"/complete.txt")<<'\n';}
             std::ostringstream pair;pair<<stem+".dat"<<' '<<FileHash(stem+".dat")<<'\n';if(j.hasControls)pair<<stem+"_analytic_facets.tsv"<<' '<<FileHash(stem+"_analytic_facets.tsv")<<'\n';
             Atomic(j.folder+"/paired_depth.tsv",pair.str());integrity<<j.folder+"/paired_depth.tsv"<<' '<<Hash(pair.str())<<'\n';}
-        j.seconds=0;std::set<size_t> charged;for(size_t index:k){const auto& part=native[index];if((!recipe.embeddedPrefix||index!=k[2])&&charged.insert(index).second)j.seconds+=part.seconds;sources<<part.folder<<'\t'<<FileHash(part.folder+"/complete.txt")<<'\n';}
+        j.seconds=0;std::set<size_t> charged;for(size_t index:k){const auto& part=native[index];if((!recipe.embeddedPrefix||index!=k[2])&&(!recipe.balancedPrefix||index!=k[4])&&charged.insert(index).second)j.seconds+=part.seconds;sources<<part.folder<<'\t'<<FileHash(part.folder+"/complete.txt")<<'\n';}
         Atomic(j.folder+"/cutoff_sources.tsv",signedSources.str());integrity<<j.folder+"/cutoff_sources.tsv"<<' '<<Hash(signedSources.str())<<'\n';
         Atomic(j.folder+"/integral_outputs.fnv",integrity.str());Atomic(j.folder+"/angular_sources.tsv",sources.str());
         std::ostringstream replay;replay<<exe<<'\n';for(const auto& c:commands[recipe.parent])replay<<c<<'\n';Atomic(j.folder+"/command.args",replay.str());
@@ -416,7 +464,10 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
     PlanCutoffGrowth(native,nativeCommands,launch,growth);
     std::vector<bool> ready(native.size(),true),assembled(recipes.size(),false);
     for(size_t i:launch)ready[i]=false;
-    for(const auto& recipe:recipes)if(recipe.embeddedPrefix)ready[recipe.children[2]]=false;
+    for(const auto& recipe:recipes){
+        if(recipe.embeddedPrefix)ready[recipe.children[2]]=false;
+        if(recipe.balancedPrefix)ready[recipe.children[4]]=false;
+    }
     std::vector<std::vector<size_t>> dependents(native.size());
     for(size_t i=0;i<recipes.size();++i)for(size_t child:recipes[i].children)dependents[child].push_back(i);
     auto finish=[&](size_t parent){
@@ -425,6 +476,11 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         if(recipe.embeddedPrefix&&ready[recipe.children[0]]&&!ready[recipe.children[2]]){
             native[recipe.children[2]]=CutoffPrefixView(native[recipe.children[0]],std::max(64,native[recipe.children[0]].count/8));
             ready[recipe.children[2]]=true;
+        }
+        if(recipe.balancedPrefix&&ready[recipe.children[1]]&&!ready[recipe.children[4]]){
+            const int count=CutoffSampleCounts(result[recipe.parent].count).off;
+            native[recipe.children[4]]=CutoffPrefixView(native[recipe.children[1]],count);
+            ready[recipe.children[4]]=true;
         }
         for(size_t child:recipe.children)if(!ready[child])return;
         assemble(recipes[parent]);assembled[parent]=true;

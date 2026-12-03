@@ -104,6 +104,9 @@ CXXFLAGS += $(EXTRA_CXXFLAGS)
 ifeq ($(USE_MPI),1)
 CXXFLAGS += -DUSE_MPI
 endif
+# This target links the native PO tracer and controller from the same tree.
+NATIVE_PREFIX_OUTPUT ?= 1
+CXXFLAGS += -DMBS_NATIVE_ORIENTATION_PREFIX_OUTPUT=$(NATIVE_PREFIX_OUTPUT)
 LDFLAGS ?= -lm -lgomp -L$(CUDA_LIB_PATH) -lcufft -lcudart
 GPU_LTO_FLAGS ?= -flto=auto
 ifeq ($(GPU_LTO),1)
