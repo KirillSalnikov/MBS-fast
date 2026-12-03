@@ -72,11 +72,10 @@ void WriteCutoffMatrix(Job& job,const std::vector<Job>& parts,const std::vector<
 // Prefix products are part of the native transaction, including scalar
 // diagnostics. A completion marker never blesses an unchecked prefix.
 void AppendNativePrefixIntegrity(const Job& j,std::ostringstream& manifest)const{
-    std::istringstream command(Read(j.folder+"/command.args"));std::string argument;int prefix=0;
+    std::istringstream command(Read(j.folder+"/command.args"));std::string argument;std::vector<int> prefixes;
     while(std::getline(command,argument))if(argument=="--orientation-prefix-output"){
-        Require(bool(std::getline(command,argument)),"missing native prefix count");prefix=std::stoi(argument);}
-    if(!prefix)return;
-    Require(prefix>0&&prefix<j.count,"invalid native prefix count");
+        Require(bool(std::getline(command,argument)),"missing native prefix count");prefixes=OrientationPrefixCounts(argument,j.count);}
+    for(int prefix:prefixes)
     for(int depth:{0,j.pairedDepth}){
         const auto stem=j.folder+"/result/result_prefix"+Number(prefix)+(depth?"_depth"+Number(depth):"");
         for(const char* suffix:{".dat","_integrals.tsv"}){const auto path=stem+suffix;manifest<<path<<' '<<FileHash(path)<<'\n';}

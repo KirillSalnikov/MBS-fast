@@ -6049,8 +6049,9 @@ void TracerPOTotal::TraceWeightedOrientations(
         throw std::exception();
     }
     const bool computeNoShadow = handlerPO->ComputeNoShadow();
-    if(m_orientationPrefixOutput){
-        if(m_mpiSize!=1||m_orientationPrefixOutput>=nOrient||computeNoShadow||m_analyticBackscatter
+    const int lastPrefix=m_orientationPrefixCounts.empty()?0:m_orientationPrefixCounts.back();
+    if(lastPrefix){
+        if(m_mpiSize!=1||lastPrefix>=nOrient||computeNoShadow||m_analyticBackscatter
             ||m_analyticFacetSamples||m_analyticAzimuthGaussian)
             throw std::runtime_error("orientation prefix output requires one-rank native PO without diagnostic or no-shadow outputs");
         for(const auto& orientation:orientations)
@@ -6217,7 +6218,23 @@ void TracerPOTotal::TraceWeightedOrientations(
     std::vector<double> prefixReflection,prefixShadow;
     double prefixIncoming=0,prefixOutgoing=0,prefixExtinction=0,prefixLowerExtinction=0;
     int prefixCollected=0;
-    if(m_orientationPrefixOutput){
+    struct PartialPrefix {
+        int end=0, collected=0;
+        double incoming=0,outgoing=0,extinction=0;
+        std::unique_ptr<Arr2D> matrix;
+    };
+    std::vector<PartialPrefix> extraPrefixes;
+    // Disjoint intervals allow orientation producers to finish out of order.
+    // Fold them before applying normalization or mirror symmetry when writing.
+    for(int count:m_orientationPrefixCounts){
+        if(count==lastPrefix)break;
+        PartialPrefix part;
+        part.end=count;
+        part.matrix.reset(new Arr2D(nAz+1,nZen+1,4,4));
+        part.matrix->ClearArr();
+        extraPrefixes.push_back(std::move(part));
+    }
+    if(lastPrefix){
         prefixReflection.assign(facetReflectionCells.size(),0);prefixShadow.assign(facetShadowCells.size(),0);
         prefixMatrices.reset(new Arr2D(nAz+1,nZen+1,4,4));prefixMatrices->ClearArr();
         if(m_pairedDepth){prefixLowerMatrices.reset(new Arr2D(nAz+1,nZen+1,4,4));prefixLowerMatrices->ClearArr();}
@@ -6225,8 +6242,9 @@ void TracerPOTotal::TraceWeightedOrientations(
     // Split a scheduled range at the fixed prefix boundary. This also works
     // when the CPU/GPU producers finish disjoint ranges out of order.
     const auto prefixBoundedChunk=[&](int start,int count){
-        return m_orientationPrefixOutput&&start<m_orientationPrefixOutput
-            ?std::min(count,m_orientationPrefixOutput-start):count;
+        for(const auto& part:extraPrefixes)if(part.end>start)return std::min(count,part.end-start);
+        return lastPrefix&&start<lastPrefix
+            ?std::min(count,lastPrefix-start):count;
     };
 
 
@@ -6835,10 +6853,15 @@ void TracerPOTotal::TraceWeightedOrientations(
     auto processBlock = [&](PreparedBlock &block)
     {
         const int iStart=block.start,thisChunk=block.count,iEnd=iStart+thisChunk;
-        const bool collectPrefix=m_orientationPrefixOutput&&iStart<m_orientationPrefixOutput;
-        if(collectPrefix&&iEnd>m_orientationPrefixOutput)
+        const bool collectPrefix=lastPrefix&&iStart<lastPrefix;
+        if(collectPrefix&&iEnd>lastPrefix)
             throw std::runtime_error("orientation prefix scheduler crossed its boundary");
         if(collectPrefix)prefixCollected+=thisChunk;
+        PartialPrefix* part=nullptr;
+        for(auto& row:extraPrefixes)if(row.end>iStart){
+            if(iEnd>row.end)throw std::runtime_error("orientation prefix boundary crossed");
+            part=&row;part->collected+=thisChunk;break;
+        }
 
         auto &chunkPrepared=block.prepared;
         const auto &bodyFrames=block.frames;
@@ -6846,6 +6869,10 @@ void TracerPOTotal::TraceWeightedOrientations(
         rotationCpuSeconds+=block.rotation;traceCpuSeconds+=block.trace;prepareCpuSeconds+=block.prepare;
         // Accumulate scalar counters sequentially after the parallel region.
         for (int i = 0; i < thisChunk; ++i) {
+            if(part){
+                part->incoming+=chunkEnergies[i];part->outgoing+=chunkOutputEnergies[i];
+                part->extinction+=chunkPrepared[i].extinctionOt;
+            }
             if(collectPrefix){prefixIncoming+=chunkEnergies[i];prefixOutgoing+=chunkOutputEnergies[i];
                 prefixExtinction+=chunkPrepared[i].extinctionOt;
                 if(m_pairedDepth)prefixLowerExtinction+=block.lower[i].extinctionOt;}
@@ -6934,6 +6961,7 @@ void TracerPOTotal::TraceWeightedOrientations(
             for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t){
                 handlerPO->M.insert(p,t,(*block.residentFull)(p,t));
                 if(collectPrefix)prefixMatrices->insert(p,t,(*block.residentFull)(p,t));
+                if(part)part->matrix->insert(p,t,(*block.residentFull)(p,t));
                 if(computeNoShadow)handlerPO->M_noshadow.insert(p,t,(*block.residentNS)(p,t));}
         }
         else if (handlerPO->IsGpuEnabled())
@@ -7066,6 +7094,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 {
                     handlerPO->M.insert(p, t, localM(p, t));
                     if(collectPrefix)prefixMatrices->insert(p,t,localM(p,t));
+                    if(part)part->matrix->insert(p,t,localM(p,t));
                     if (computeNoShadow)
                         handlerPO->M_noshadow.insert(
                             p, t, localM_ns(p, t));
@@ -7171,6 +7200,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                         for (int t = 0; t <= nZen; ++t) {
                             handlerPO->M.insert(p, t, localM(p, t));
                             if(collectPrefix)prefixMatrices->insert(p,t,localM(p,t));
+                            if(part)part->matrix->insert(p,t,localM(p,t));
                             if (computeNoShadow)
                                 handlerPO->M_noshadow.insert(
                                     p, t, localM_ns(p, t));
@@ -7478,20 +7508,21 @@ void TracerPOTotal::TraceWeightedOrientations(
     }
     const double processingWall=std::chrono::duration<double>(std::chrono::steady_clock::now()-processingStarted).count();
 
-    if(m_orientationPrefixOutput){
-        if(prefixCollected!=m_orientationPrefixOutput)
+    if(lastPrefix){
+        if(prefixCollected!=lastPrefix)
             throw std::runtime_error("orientation prefix accumulator count mismatch");
-        const double scale=double(nOrient)/m_orientationPrefixOutput;
+        const double scale=double(nOrient)/lastPrefix;
         for(size_t cell=0;cell<prefixReflection.size();++cell){prefixReflection[cell]*=scale;prefixShadow[cell]*=scale;}
         if(m_mirrorGamma&&m_haarAlpha&&facetControl){
             const auto oldRef=prefixReflection,oldShadow=prefixShadow;
             for(int p=0;p<nAz;++p)for(int t=0;t<facetRows;++t){const size_t cell=size_t(p)*facetRows+t,other=size_t((nAz-p)%nAz)*facetRows+t;
                 prefixReflection[cell]=.5*(oldRef[cell]+oldRef[other]);prefixShadow[cell]=.5*(oldShadow[cell]+oldShadow[other]);}
         }
-        const auto writePrefix=[&](Arr2D& matrix,double extinction,const std::string& suffix){
+        const auto writePrefix=[&](Arr2D& matrix,double extinction,const std::string& suffix,int length,double incoming,double outgoing){
+            const double scale=double(nOrient)/length;
             for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)for(int i=0;i<4;++i)for(int j=0;j<4;++j)matrix(p,t,i,j)*=scale;
             if(m_mirrorGamma)ApplyMirrorGammaMueller(matrix,nAz,nZen);
-            std::string name=m_resultDirName+"_prefix"+std::to_string(m_orientationPrefixOutput)+suffix;
+            std::string name=m_resultDirName+"_prefix"+std::to_string(length)+suffix;
             if(facetControl){
                 std::ofstream summary((name+"_analytic_facets.tsv").c_str());summary<<std::setprecision(17)
                     <<"theta_deg\traw_M11\treflection_mean\tshadow_mean\tsampled_reflection\tsampled_shadow\tresidual_mean\thybrid_M11\trefinement\tsetup_seconds\treflection_weight\tshadow_weight"<<boundColumn;
@@ -7504,14 +7535,25 @@ void TracerPOTotal::TraceWeightedOrientations(
                 summary.flush();if(!summary)throw std::runtime_error("cannot write orientation prefix controls");
             }
             const double savedExtinction=handlerPO->m_extinctionCrossSectionOt,savedOutgoing=handlerPO->m_outputEnergy;
-            handlerPO->m_extinctionCrossSectionOt=extinction*scale;handlerPO->m_outputEnergy=prefixOutgoing*scale;
-            std::swap(handlerPO->M,matrix);handlerPO->WriteMatricesToFile(name,prefixIncoming*scale);std::swap(handlerPO->M,matrix);
+            handlerPO->m_extinctionCrossSectionOt=extinction*scale;handlerPO->m_outputEnergy=outgoing*scale;
+            std::swap(handlerPO->M,matrix);handlerPO->WriteMatricesToFile(name,incoming*scale);std::swap(handlerPO->M,matrix);
             handlerPO->m_extinctionCrossSectionOt=savedExtinction;handlerPO->m_outputEnergy=savedOutgoing;
             if(!suffix.empty()){std::ofstream revision((name+"_integrals_revision.txt").c_str());revision<<"paired_extinction_v1\n";
                 revision.close();if(!revision)throw std::runtime_error("cannot write orientation prefix integral revision");}
         };
-        writePrefix(*prefixMatrices,prefixExtinction,"");
-        if(m_pairedDepth)writePrefix(*prefixLowerMatrices,prefixLowerExtinction,"_depth"+std::to_string(m_pairedDepth));
+        for(size_t j=0;j<extraPrefixes.size();++j){
+            auto& current=extraPrefixes[j];
+            if(current.collected!=current.end)throw std::runtime_error("incomplete orientation prefix");
+            if(j+1<extraPrefixes.size()){
+                auto& next=extraPrefixes[j+1];
+                for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)next.matrix->insert(p,t,(*current.matrix)(p,t));
+                next.incoming+=current.incoming;next.outgoing+=current.outgoing;
+                next.extinction+=current.extinction;next.collected+=current.collected;
+            }
+            writePrefix(*current.matrix,current.extinction,"",current.end,current.incoming,current.outgoing);
+        }
+        writePrefix(*prefixMatrices,prefixExtinction,"",lastPrefix,prefixIncoming,prefixOutgoing);
+        if(m_pairedDepth)writePrefix(*prefixLowerMatrices,prefixLowerExtinction,"_depth"+std::to_string(m_pairedDepth),lastPrefix,prefixIncoming,prefixOutgoing);
         std::cout<<"Orientation prefix: "<<prefixCollected<<" of "<<nOrient<<" orientations saved from the same native pass; no repeated trace or diffraction"<<std::endl;
     }
 

@@ -2992,7 +2992,7 @@ int RunCalculation(int argc, const char* argv[])
                 ? args.GetIntValue("analytic_return_order",0) : 1;
             tracer->m_haarAlpha = args.IsCatched("haar_alpha") || args.IsCatched("so3_rule");
             tracer->m_pairedDepth = args.IsCatched("paired_depth")?args.GetIntValue("paired_depth"):0;
-            tracer->m_orientationPrefixOutput = args.IsCatched("orientation_prefix_output")?args.GetIntValue("orientation_prefix_output"):0;
+            tracer->m_orientationPrefixCounts=config.orientationPrefixCounts;
             tracer->m_haarMirrorAudit = args.IsCatched("haar_mirror_audit");
             tracer->m_haarRotationAudit = args.IsCatched("haar_rotation_audit")?args.GetStringValue("haar_rotation_audit"):"";
             tracer->m_sobolOffset = args.IsCatched("sobol_offset")

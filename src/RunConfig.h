@@ -92,6 +92,7 @@ struct RunConfig
     int threads;
     std::string cutoffProfile;
     AdaptiveConvergenceLimits adaptive;
+    std::vector<int> orientationPrefixCounts;
     std::vector<std::string> warnings;
 };
 

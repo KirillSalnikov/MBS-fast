@@ -90,8 +90,17 @@ def main():
         if args.case != 'all' and args.case != name:
             continue
         paths, timings = {}, {}
-        for mode, n, flags in [('prefix', prefix, []), ('full', count, []),
-                                ('shared', count, ['--orientation-prefix-output', str(prefix)])]:
+        runs = [('prefix', prefix, []), ('full', count, [])]
+        requested = str(prefix)
+        products = [('full', ''), ('prefix', '_prefix' + str(prefix))]
+        if name == 'coherent':
+            counts = [prefix // 4, prefix // 2, prefix]
+            requested = ','.join(map(str, counts))
+            for n in counts[:-1]:
+                mode = 'prefix' + str(n)
+                runs.append((mode, n, []))
+                products.append((mode, '_' + mode))
+        for mode, n, flags in runs + [('shared', count, ['--orientation-prefix-output', requested])]:
             directory = output / (name + '_' + mode)
             command = base + extra + ['--sobol-seed', str(n), '11'] + flags + ['--output', str(directory)]
             (output / (directory.name + '.args')).write_text('\n'.join(command) + '\n')
@@ -102,7 +111,7 @@ def main():
             paths[mode] = directory / directory.name
         comparisons = []
         for depth in (['', '_depth6'] if '--paired-depth' in extra else ['']):
-            for mode, suffix in [('full', ''), ('prefix', '_prefix' + str(prefix))]:
+            for mode, suffix in products:
                 shared, separate = str(paths['shared']) + suffix + depth, str(paths[mode]) + depth
                 error = matrix_error(np.loadtxt(shared + '.dat', skiprows=1),
                                      np.loadtxt(separate + '.dat', skiprows=1))
@@ -118,7 +127,7 @@ def main():
                     assert summary_error <= tolerance, (name, summary_error)
                 comparisons.append(dict(mode=mode, depth=depth, all16_and_ratios=error,
                                         scalar_integrals=integral_error))
-        record = dict(case=name, seconds=timings, native_prefix_speedup=(timings['full'] + timings['prefix']) / timings['shared'], comparisons=comparisons)
+        record = dict(case=name, seconds=timings, native_prefix_speedup=sum(timings[mode] for mode, _, _ in runs) / timings['shared'], comparisons=comparisons)
         records.append(record)
         (output / 'comparison.json').write_text(json.dumps(dict(backend=args.backend, count=count, prefix=prefix, phi=args.phi, pipeline=args.pipeline, arbitrary=args.arbitrary, results=records), indent=2) + '\n')
     print(json.dumps(records, indent=2))

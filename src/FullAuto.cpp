@@ -1,3 +1,4 @@
+#include "OrientationPrefixCounts.h"
 #include "FullAutoBinaryProfile.h"
 #include "FullAutoRoundPath.h"
 #include <memory>
