@@ -1,0 +1,118 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#161d31"><link rel="icon" href="data:,"><title>MBS-fast · Вычислительная панель</title><link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/matrix.css"><script defer src="/static/app.js"></script><script defer src="/static/inspector.js"></script><script defer src="/static/assembly.js"></script><script defer src="/static/matrix-filters.js"></script><script defer src="/static/refine.js"></script><script defer src="/static/compare.js"></script><script defer src="/static/pole.js"></script><script defer src="/static/reports.js"></script><script defer src="/static/server-settings.js"></script></head>
+<body><aside><a class="brand" href="#servers"><i class="crystal"></i><span>MBS<span class="light">-fast</span></span></a><div class="navcap">РАБОЧАЯ ОБЛАСТЬ</div><nav>
+<a href="#servers" data-tab="servers"><i>▦</i> Серверы</a><a href="#create" data-tab="create"><i>＋</i> Создание очереди</a><a href="#queue" data-tab="queue"><i>≡</i> Статус очереди</a><a href="#matrix" data-tab="matrix"><i>∿</i> База матриц</a><a href="#pole" data-tab="pole"><i>∿</i> Назад по размерам</a><a href="/user-matrices/"><i>∿</i> Свои матрицы</a><a href="#report" data-tab="report"><i>▤</i> Отчёты</a><a href="#settings" id="settingsLink" data-tab="settings" hidden><i>⚙</i> Настройки</a></nav><div class="sidefoot"><span class="tinycrystal">◇</span> PO / GO</div></aside>
+<main><header><div><div class="crumb">MBS-fast <span>/</span> <b id="crumb">Серверы</b></div><h1 id="heading">Состояние серверов</h1></div><div class="actions"><button id="account" class="secondary">Гость · Войти</button><button id="refresh" class="secondary">↻ &nbsp; Обновить</button></div></header><p id="notice" role="status" hidden></p>
+<section id="servers"><div id="summary" class="stats"></div><div class="sectionline"><h2>Вычислительные узлы</h2><span class="muted" id="sampletime"></span></div><div id="nodes" class="nodegrid"></div></section>
+<section id="settings" hidden>
+<form id="serverSettingsForm" autocomplete="off">
+<article><label>Сервер<select id="settingsHost" required></select></label>
+<fieldset id="settingFields" disabled><legend>Подключение по SSH</legend>
+<div class="settingPair"><label>IP-адрес или имя узла<input name="address" required spellcheck="false"></label><label>Порт<input name="port" type="number" min="1" max="65535" required></label></div>
+<label>Пользователь SSH<input name="user" required spellcheck="false"></label>
+<details><summary>Маршрут и ключ SSH</summary>
+<label>Через сервер<select name="jump_via"></select></label>
+<label>Псевдоним доверенного ключа<input name="host_key_alias" spellcheck="false" placeholder="По адресу узла"></label>
+<small>Имя записи в known_hosts. При смене IP укажите прежнюю запись, если сервер сохранил свой SSH-ключ.</small></details>
+</fieldset></article>
+<article><fieldset id="settingPaths" disabled><legend>Очередь и файлы</legend>
+<label>Каталог кампании на сервере<input name="campaign" required spellcheck="false"></label>
+<label>Каталог результатов по умолчанию<input name="output_parent" spellcheck="false"></label>
+<label>Ожидаемый бинарник<input name="expected_binary" spellcheck="false" placeholder="Использовать сборку кампании"></label>
+<small>Укажите путь, чтобы новые задания принимались только при совпадении с бинарником кампании.</small>
+<label>Служба очереди<input name="queue_service" spellcheck="false"></label>
+</fieldset></article>
+<div class="settingsActions"><button type="button" class="secondary" id="testServer" disabled>Проверить подключение</button><button type="submit" id="saveServer" disabled>Сохранить</button><span id="settingsMessage" role="status"></span></div>
+</form><article id="diagnosticPanel" hidden><h2>Диагностика</h2><dl id="diagnosticRows"></dl></article>
+</section>
+<section id="create" hidden><div id="createViews" class="actions" hidden><button type="button" class="secondary" id="createNew" aria-pressed="true">Новая очередь</button><button type="button" class="secondary" id="createResume" aria-pressed="false">Продолжить расчёт</button></div><article id="resumePanel" hidden><h2>Остановленные расчёты</h2><p id="resumeCount" role="status"></p><div class="tablewrap"><table><thead><tr><th>Расчёт</th><th>Сервер</th><th>Чекпоинт</th><th>Действие</th></tr></thead><tbody id="resumeRows"></tbody></table></div></article><form id="form"><div class="formgrid"><article><h2>Частица и оптика</h2><label>Название очереди<input id="batchname" maxlength="96" placeholder="Серия fullauto"></label><label>Форма частицы<select id="shape"></select></label><p id="shapehelp" class="muted"></p><div id="fileForm" hidden><label>Файл геометрии MBS-fast<input id="particleFile" type="file" disabled></label><small>Текстовый формат --particle-file, например .particle или .dat. Расширение может быть любым. До 8 МиБ.</small><small id="fileState" role="status"></small></div><div id="shapeFields" class="fields"></div><label><span id="sizeLabel">Размеры, мкм</span><select id="sizeMode"><option value="list">Список размеров</option><option value="range">Диапазон с шагом</option></select></label><div id="listSizes"><input id="sizes" placeholder="Введите размеры" required aria-label="Список размеров"><small>Разделяйте размеры пробелом или точкой с запятой. Десятичная запятая допустима.</small></div><div id="rangeSizes" class="three" hidden><label>От<input id="smin" type="number" min="0" step="any" disabled></label><label>До<input id="smax" type="number" min="0" step="any" disabled></label><label>Шаг<input id="sstep" type="number" min="0" step="any" disabled></label></div><div class="geometry"><div class="sectionline"><h3>Геометрия</h3><button type="button" id="geomBtn" class="secondary">Показать частицу</button></div><canvas id="geomCanvas" hidden aria-label="Грани частицы в проекции"></canvas><small id="geomText">Предпросмотр использует первый выбранный размер.</small></div><label>Оптические константы<select id="preset"></select></label><div id="optics" class="fields"></div></article>
+<article><h2>Диапазон углов рассеяния θ</h2><div id="angleFields" class="fields"></div><h2 class="sub">Точность fullauto</h2><div id="params" class="fields"></div><div id="budget" class="hint"></div><details><summary>Расширенные параметры</summary><div id="advanced" class="fields"></div></details><h2 class="sub">Распределение</h2><p class="muted">Каждый размер назначается одному из выбранных серверов. Сайт учитывает число работающих и ожидающих задач на карту. У каждого сервера своя очередь. Досчёт остаётся на сервере с исходным чекпоинтом.</p><label>Положение в очереди сервера<select id="priority"><option value="back">В конец</option><option value="front">В начало</option></select></label><small>«В начало» ставит серию перед ожидающими задачами. Уже запущенные расчёты продолжаются до завершения.</small><div id="hostpick" class="checks"></div><h3>Папки результатов</h3><small>Для каждого выбранного сервера подставлена его папка. Можно указать другую. Для каждого размера программа создаст в ней отдельный каталог.</small><div id="outputPaths"></div></article></div>
+<article class="wide"><details><summary>Справочник флагов MBS-fast</summary><input id="flagfilter" placeholder="Поиск по флагу или описанию"><div id="flaglist"></div></details></article>
+<div class="actions"><button type="button" id="preview" class="secondary">Проверить параметры</button></div>
+<article id="plan" hidden><h2 id="planTitle">План запуска</h2><p id="planStatus" role="status"></p><div id="planItems"></div><div class="actions"><button id="submitQueue" type="submit" class="primary" disabled>Создать очередь</button></div></article></form></section>
+<section id="queue" hidden><article><div class="sectionline"><h2>Задачи</h2><span class="muted" id="qcount"></span></div><div class="queueAccess" id="queueAccess"><span>Для изменения порядка и снятия ожидающих задач войдите как администратор.</span> <button type="button" class="secondary" id="queueLogin">Войти</button></div><div class="filters"><label>Статус<select id="qstate"><option value="active">Текущие и ожидающие</option><option value="">Все статусы</option><option value="running">В работе</option><option value="waiting">Ожидают запуска</option><option value="converged">Сошлись</option><option value="failed">С ошибкой</option><option value="transferred">Перенесены на другой сервер</option></select></label><label>Сервер<select id="qhost"><option value="">Все серверы</option></select></label><label>Поиск<input id="qsearch" placeholder="Форма, размер, сервер, версия"></label></div><div class="scrolltable"><table><thead><tr><th>Расчёт</th><th>Сервер / GPU</th><th>Сборка MBS-fast</th><th>Состояние и очередь</th><th>Время расчёта</th><th>Ошибка</th><th>Раунд</th><th title="Базовый уровень, затем поправки в порядке глубины. Значения приведены на один независимый набор.">Ориентации на набор</th><th>n / φ</th></tr></thead><tbody id="qrows"></tbody></table></div><div id="qpages" class="pager"></div></article></section>
+<section id="matrix" hidden aria-label="База матриц">
+  <div class="matrixWorkspace">
+    <details id="matrixFiltersPanel" open>
+      <summary class="matrixSectionTitle">Выбор расчётов <span id="mcount"></span></summary>
+      <div class="matrixFilterBody">
+        <div class="methodCard">
+          <label class="methodToggle"><span>Физическая оптика · FullAuto</span><input type="checkbox" id="poEnabled" checked></label>
+          <div id="poFilters"></div>
+        </div>
+        <div class="methodCard">
+          <label class="methodToggle"><span>Геометрическая оптика</span><input type="checkbox" id="goEnabled"></label>
+          <div id="goFilters"></div>
+        </div>
+        <div class="methodCompareActions"><label>Общая форма для сравнения<select id="compareShape"></select></label><button id="compareGO" class="secondary" type="button">Сравнить PO и GO</button>
+          <button id="commonSizes" class="secondary" type="button" aria-pressed="false" title="Сравнить PO и GO для одной формы по номинальным размерам из обоих каталогов">Только общие размеры</button></div>
+        <div class="seriesDownloads"><h3>Скачать серию</h3><small>Отмеченные расчёты в одной таблице. Первый столбец — размер в мкм, второй — угол θ.</small>
+          <div class="actions"><button type="button" id="seriesTable" class="primary">Матрицы по всем углам · TSV</button><button type="button" id="download" class="secondary">Узлы матриц в выбранных углах · TSV</button><button type="button" id="seriesBackTable" class="secondary">Точка 180° · TSV</button></div>
+        </div>
+        <div class="angleBar">
+          <h3>Углы рассеяния</h3>
+          <label>Диапазоны методов<select id="angleMode"><option value="shared">Общий для PO и GO</option><option value="separate">Отдельно для PO и GO</option></select></label>
+          <div id="commonAngles"></div><div id="poAngles" hidden></div><div id="goAngles" hidden></div>
+        </div>
+        <p id="angleError" role="alert" hidden></p>
+        <details id="curveChoices"><summary id="selectedCount">Расчёты на графике</summary>
+          <div class="actions"><button type="button" id="selectCurves" class="secondary">Выбрать все</button><button type="button" id="clearCurves" class="secondary">Снять выбор</button></div><div id="curveList"></div>
+        </details>
+      </div>
+    </details>
+    <div class="matrixResult">
+      <article class="matrixChart">
+        <div class="chartHeading"><h2>Угловая зависимость</h2><p id="chartScope"></p><div class="chartExports"><button class="secondary" type="button" id="chartPoints" disabled>Точки графика · TSV</button><button class="secondary" type="button" data-grapher-export="matrix" title="Скачать файл для Grapher со всеми точками">Создать проект для Grapher</button></div></div>
+        <div class="chartControls">
+          <label>Элемент<select id="element"></select></label>
+          <label>Представление<select id="norm"><option value="">Без нормировки</option><option value="ratio">Mᵢⱼ / M₁₁</option></select></label>
+          <label>Ось Y<select id="scale"><option value="linear">Линейная</option><option value="log" selected>Логарифмическая</option></select></label>
+          <label>Размещение<select id="plotMode"><option value="overlay">Совместно</option><option value="separate">По отдельности</option></select></label>
+        </div>
+        <p id="curveProgress" role="status" class="muted"></p>
+        <div id="matrixImageActions" class="imageActions" hidden></div>
+        <div id="plot"></div><div id="multiPlots" hidden></div><div id="matrixLegend" aria-label="Кривые графика"></div>
+        <div id="pinnedCurves"></div>
+      </article>
+      <article class="matrixFiles">
+        <h2>Данные расчёта</h2>
+        <div class="matrixFileSelect"><label class="matrixFileOrder">Порядок матриц<select id="matrixFileOrder"><option value="size">По возрастанию размера</option><option value="checkpoint">Сначала со ссылкой на чекпоинт</option></select></label><label>Матрица<select id="msel"></select></label><button type="button" id="pinCurve" class="secondary" title="Сохранить кривую на графике при смене фильтров">Закрепить выбранную кривую</button></div>
+        <div id="matrixSources"></div><small id="matrixCheckpointLabel"></small><p id="mmeta" class="muted"></p>
+        <div class="actions"><button type="button" id="nativeDat" class="primary" disabled>Скачать DAT</button><button type="button" id="runLog" class="secondary" disabled>Скачать лог расчёта</button></div>
+        <small role="status" id="fileFeedback"></small>
+        <details id="refineBox" class="matrixParameters"><summary>Досчитать до новой точности</summary>
+          <button type="button" class="secondary" id="refineProbe">Проверить чекпоинт на сервере</button>
+          <p id="refineStatus" role="status"></p><div id="refineControls" hidden>
+          <label>Положение в очереди сервера<select id="refinePriority"><option value="back">В конец очереди</option><option value="front">В начало очереди</option></select></label><label>Новый допуск, %<input id="refinePercent" type="number" min="0" max="100" step="any"></label>
+          <pre id="refineParams"></pre><button type="button" class="secondary" id="refinePreview">Проверить план</button>
+          <pre id="refineCommand"></pre><button type="button" id="refineRun" hidden>Поставить в очередь</button></div></details>
+        <details class="matrixParameters"><summary>Параметры и история расчёта</summary><div id="matrixFacts"></div></details>
+      </article>
+    </div>
+  </div>
+</section>
+<section id="pole" hidden><article class="poleChart">
+  <div class="sectionline"><h2>Обратное рассеяние при 180°</h2><button class="secondary" type="button" data-grapher-export="pole" disabled title="Скачать файл для Grapher со всеми точками">Создать проект для Grapher</button><button type="button" class="secondary" id="poleSeriesTable">Все элементы PO при 180° · TSV</button><button class="secondary" id="poleDownload" disabled>Скачать TSV</button></div>
+  <div class="poleControls">
+    <label>Форма частицы<select id="poleShape"></select></label><label>λ, мкм<select id="poleWave"></select></label>
+    <label>Метод<select id="poleMethod"><option value="">PO и ScIce</option><option>PO</option><option>ScIce</option></select></label>
+    <label>Состояние PO · FullAuto<select id="poleState"><option value="published">Итоговые и архивные</option><option value="">Все, включая промежуточные</option><option value="partial">Только промежуточные</option></select></label>
+    <label>Величина<select id="poleElement"></select></label>
+    <label>Представление<select id="poleNorm"><option value="">Без нормировки</option><option value="ratio">Mᵢⱼ / M₁₁</option><option value="ldr" hidden>Безразмерное отношение</option></select></label>
+    <label>Размер по оси X<select id="poleXScale"><option value="linear">Линейный масштаб</option><option value="log" selected>Логарифмический</option></select></label>
+    <label>Масштаб Y · значение<select id="poleScale"><option value="linear">Линейный</option><option value="log" selected>Логарифмический</option></select></label>
+  </div>
+  <details class="methodSizes"><summary id="poleSizeLabel">Размеры PO, мкм</summary>
+    <div class="actions"><button type="button" class="secondary" id="poleAllSizes">Все размеры</button><button type="button" class="secondary" id="poleNoSizes">Снять выбор</button></div>
+    <div class="sizeOptions" id="poleSizes"></div>
+  </details>
+  <div class="poleChecks">
+    <label><input type="checkbox" id="polePoints" checked>Прямые расчёты текущей серии PO показывать точками</label>
+    <label><input type="checkbox" id="poleFull">Показать ScIce за пределами размеров PO</label>
+  </div>
+  <p id="poleFormula" class="muted" hidden>LDR = (M₁₁ − M₂₂) / (M₁₁ + M₂₂) при 180°, безразмерное отношение.</p>
+  <p id="poleStatus" role="status"></p><div id="poleImageActions" class="imageActions" hidden></div><div id="polePlot"></div><p class="muted" id="poleReference"></p>
+</article></section>
+<section id="report" hidden><article><div class="sectionline"><h2>Завершённые расчёты</h2><label>Период<select id="reportPeriod"><option value="day">За сутки</option><option value="week">За 7 дней</option><option value="month">За 30 дней</option><option value="all">За всё время</option></select></label></div><p id="reportDates" class="muted"></p><div id="reportMetrics" class="stats"></div><div id="reportTable" class="scrolltable"></div><p id="reportNotes" class="muted"></p></article></section></main>
+<dialog id="inspect"><div class="sectionline"><div><div id="inspectHost" class="muted"></div><h2 id="inspectTitle">Детали расчёта</h2></div><button type="button" id="inspectClose" class="secondary" autofocus>Закрыть</button></div><div id="inspectBody" aria-live="polite"></div></dialog>
+<dialog id="auth"><form id="loginForm"><h2>Вход администратора</h2><label>Пароль<input type="password" id="key" autocomplete="current-password" required></label><p id="loginError" role="status"></p><div class="actions"><button type="button" id="cancelLogin" class="secondary">Отмена</button><button class="primary">Войти</button></div></form></dialog>
+<script src="/static/selection-export.js" defer></script><script src="/static/chart-image.js" defer></script><script src="/static/grapher-export.js" defer></script></body></html>

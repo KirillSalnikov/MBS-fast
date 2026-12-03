@@ -1,0 +1,14 @@
+[Unit]
+Description=MBS-fast LAN console
+After=network-online.target
+[Service]
+Type=simple
+ExecStart=@PYTHON@ @SERVE@
+WatchdogSec=90s
+NotifyAccess=main
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=10
+UMask=0077
+[Install]
+WantedBy=default.target

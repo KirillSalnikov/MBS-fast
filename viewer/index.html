@@ -1,0 +1,8 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MBS-fast · Свои матрицы</title><link rel="stylesheet" href="viewer.css"></head>
+<body><header><b>MBS-fast</b><span>Свои матрицы</span></header>
+<main><h1>Сравнение матриц рассеяния</h1><p>Загрузите файлы каждого метода. Данные обрабатываются в вашем браузере.</p>
+<div id="methods"></div>
+<details><summary>Формат данных</summary><p>DAT, TSV, CSV или TXT. Для угловой таблицы укажите заголовок <code>theta_deg M11 M12 …</code>. Для нескольких размеров добавьте столбец <code>size_um</code>. Таблица с <code>size_um</code> и M11 без угла считается таблицей значений при 180°. Отсутствующие элементы оставьте пустыми в CSV или TSV.</p><p>Поддерживаются DAT без заголовка с 17 столбцами (θ и 16 элементов) или 18 столбцами (θ, вес и 16 элементов). Для отдельных угловых файлов размер можно задать после загрузки. Указывайте одинаковое определение размера и одинаковые единицы M11 для обоих методов.</p></details>
+<section><div class="controls"><label>По оси X<select id="mode"><option value="angle">Угол рассеяния θ</option><option value="pole">Размер при θ = 180°</option></select></label><label>Элемент<select id="element"></select></label><label>Шкала Y<select id="scale"><option value="log">Логарифмическая</option><option value="linear">Линейная</option></select></label><label class="check"><input id="norm" type="checkbox" checked> Mij / M11 для i,j ≠ 1,1</label></div>
+<p id="status" role="status"></p><div id="chart"></div><div id="legend"></div></section></main>
+<script src="matrix.js"></script><script src="viewer.js"></script></body></html>

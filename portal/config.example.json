@@ -1,0 +1,23 @@
+{
+  "web": {
+    "listen": [
+      "127.0.0.1"
+    ],
+    "port": 8765,
+    "allowed_hosts": [
+      "127.0.0.1:8765",
+      "localhost:8765"
+    ]
+  },
+  "paths": {
+    "grapher_exchange": null,
+    "state": "~/.local/share/mbs-fast-gui/portal",
+    "artifacts": "~/.local/share/mbs-fast-gui/archives",
+    "scice": "~/.local/share/mbs-fast-gui/scice",
+    "go_verification": "~/.local/share/mbs-fast-gui/go",
+    "geometry_binary": "~/.local/share/mbs-fast-gui/bin/mbs-fast",
+    "reference_particle": "~/.local/share/mbs-fast-gui/geometry/particle.dat"
+  },
+  "servers": {},
+  "queue_service": "mbs-queue.service"
+}

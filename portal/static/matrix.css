@@ -1,0 +1,118 @@
+#matrix { --border:#dce1ea; --violet:#5947aa; --subtle:#566278; scroll-margin-top:1rem; }
+.matrixWorkspace { display:grid; grid-template-columns:clamp(255px,21vw,320px) minmax(0,1fr); align-items:start; gap:clamp(14px,1.4vw,24px); }
+.matrixResult { display:grid; min-width:0; gap:16px; }
+#matrixFiltersPanel,.matrixChart,.matrixFiles { background:white; border:1px solid var(--border); border-radius:12px; min-width:0; }
+#matrixFiltersPanel { margin:0; }
+.matrixSectionTitle,.chartHeading,.matrixFiles>h2 { padding:17px 18px; margin:0; }
+.matrixSectionTitle { display:flex; gap:8px; align-items:center; color:#252e43; font-size:1.05rem; font-weight:700; }
+.matrixSectionTitle:after,.matrixParameters>summary:after { content:''; width:7px; height:7px; border:solid #67738a; border-width:0 1.6px 1.6px 0; transform:rotate(45deg); margin-left:auto; }
+details[open]>.matrixSectionTitle:after,.matrixParameters[open]>summary:after { transform:rotate(225deg); }
+#mcount { font-size:.79rem; color:var(--subtle); font-weight:450; }
+.matrixFilterBody { padding:0 15px 14px; }
+#matrix .methodCard { padding:0; margin:0 0 8px; border:1px solid var(--border); border-radius:8px; }
+.methodToggle { margin:0; padding:11px 12px; display:flex; align-items:center; justify-content:space-between; cursor:pointer; font-weight:650; color:#34405a; }
+#matrix .methodToggle input { appearance:none; width:30px; height:17px; min-width:30px; padding:0; margin:0; border:0; border-radius:12px; background:#8993a4; cursor:pointer; }
+.methodToggle input:before { content:''; display:block; margin:3px; width:11px; height:11px; border-radius:50%; background:white; }
+#matrix .methodToggle input:checked { background:var(--violet); }
+#matrix #goEnabled:checked { background:#247b70; }
+.methodToggle input:checked:before { transform:translateX(13px); }
+#poFilters,#goFilters { padding:0 12px 10px; }
+#matrix .opticsFields { gap:8px; }
+#matrix label:not(.methodToggle):not(:has(input[type=checkbox])) { font-weight:500; font-size:.85rem; color:var(--subtle); margin:0; min-width:0; }
+#matrix select,#matrix input:not([type=checkbox]) { font-size:.88rem; min-height:36px; padding-block:7px; }
+#matrix .methodSizes { margin:10px 0 0; border-top:1px solid #e9ebf1; padding-top:8px; }
+#matrix .methodSizes summary,#matrix #selectedCount { color:var(--violet); font-size:.86rem; }
+#matrix #compareGO { width:100%; margin:0; font-size:.85rem; }
+#matrix .angleBar { display:grid; gap:9px; margin:16px 0 0; padding-top:15px; border-top:1px solid var(--border); }
+.angleBar h3 { margin:0; font-size:.95rem; }
+.angleBar label+label:not([hidden]) { display:block; margin-top:8px!important; }
+#matrix #curveChoices { border:0; border-top:1px solid var(--border); border-radius:0; margin:15px 0 0; padding:12px 0 0; }
+#matrix #curveList label { font-size:.8rem; align-items:baseline; }
+#matrixFiltersPanel .actions { justify-content:start; gap:6px; margin:8px 0; }
+#matrixFiltersPanel .actions button { font-size:.8rem; padding:6px 9px; }
+.matrixChart,.matrixFiles { padding:0; }
+.chartHeading h2,.matrixFiles h2 { margin:0; font-size:1.2rem; }
+#chartScope { font-size:.88rem; line-height:1.45; margin:4px 0 0; color:var(--subtle); }
+#chartScope:empty,#fileFeedback:empty,#matrixLegend:empty,#pinnedCurves:empty { display:none; }
+.chartControls { background:#f7f8fc; border-block:1px solid #e6e9f1; display:grid; grid-template-columns:minmax(70px,.6fr) minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.4fr); gap:10px; padding:10px 16px 13px; }
+#matrix #plot { width:100%; height:clamp(330px,47vh,530px); }
+#matrix #multiPlots { padding:10px; }
+#matrix #pinnedCurves:not(:empty),#curveProgress:not(:empty) { margin:8px 15px; }
+#matrixLegend { border-top:1px solid #e7eaf1; margin:0 14px; padding:8px 0; max-height:100px; overflow:auto; display:flex; flex-wrap:wrap; align-content:flex-start; gap:4px 6px; }
+#matrixLegend button { display:inline-flex; align-items:center; gap:6px; padding:4px 7px; max-width:100%; background:white; color:#475167; border-radius:4px; font-size:.8rem; font-weight:500; }
+#matrixLegend button:hover { background:#f1f0f8; }
+#matrixLegend button[aria-pressed=false] { opacity:.5; text-decoration:line-through; }
+#matrixLegend i { width:21px; flex:none; border-top:2px solid var(--line); }
+
+.matrixFiles { padding:16px 18px 0; }
+.matrixFiles>h2 { padding:0; margin:0 0 12px; }
+.matrixFileSelect { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:10px; }
+.matrixFileOrder { grid-column:1/-1; width:fit-content; max-width:100%; }
+.matrixFileSelect select { text-overflow:ellipsis; }
+.matrixFiles .actions { justify-content:flex-start; flex-wrap:wrap; gap:7px; margin:10px 0 14px; }
+.matrixFiles button { padding:8px 10px; font-size:.84rem; }
+.matrixParameters { border-top:1px solid var(--border); margin:0; }
+.matrixParameters>summary { display:flex; align-items:center; gap:8px; padding:12px 0; font-size:.9rem; }
+.matrixParameters .scrolltable { max-width:100%; }
+#matrix .sizeOptions,#pole .sizeOptions { grid-template-columns:repeat(auto-fill,minmax(5.5rem,1fr)); }
+#matrix .sizeOptions input,#pole .sizeOptions input { flex:0 0 16px; width:16px; height:16px; margin:0; padding:0; }
+#pole .methodSizes { margin:12px 0; }
+#pole .methodSizes .actions { justify-content:flex-start; margin:8px 0; }
+@media(max-width:1120px) {
+ .matrixWorkspace { grid-template-columns:minmax(0,1fr); }
+ .matrixFilterBody { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+ #matrix .methodCard { margin:0; }
+ #matrix #compareGO { grid-column:1 / -1; width:max-content; max-width:100%; }
+ #matrix .angleBar { grid-column:1/-1; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); margin:0; }
+ .angleBar h3 { grid-column:1/-1; }
+ #matrix #curveChoices,#angleError { grid-column:1/-1; margin:0; }
+}
+@media(max-width:640px) {
+ body:has(#matrix:not([hidden])) header { flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+ body:has(#matrix:not([hidden])) header .actions { margin:0; }
+ .matrixFilterBody { display:block; }.matrixFilterBody>.methodCard { margin-bottom:8px!important; }
+ #matrix .angleBar,#matrix #curveChoices { margin-top:10px; }
+ .chartControls { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px 10px; padding:9px 12px; }
+ .matrixSectionTitle,.chartHeading { padding:12px 14px; }
+ .matrixFiles { padding:13px 12px 0; }
+ .matrixFileSelect { grid-template-columns:minmax(0,1fr); }.matrixFileSelect button { justify-self:start; }
+ #matrix #plot { height:315px; }
+}
+#matrix { scroll-margin-top:12rem; }
+@media(min-width:1121px) and (max-width:1530px) {
+ #poFilters .opticsFields>label:nth-child(n+3) { grid-column:1/-1; display:grid; grid-template-columns:5rem minmax(0,1fr); align-items:center; }
+ #poFilters .opticsFields>label:nth-child(n+3) select { margin:0; }
+}
+@media(max-width:640px) {
+ #matrix { scroll-margin-top:18rem; }
+ #matrix .chartControls select { padding-left:7px; padding-right:21px; background-position:calc(100% - 11px) 53%,calc(100% - 6px) 53%; }
+}
+
+.methodCompareActions { display:grid; grid-column:1/-1; gap:6px; margin-top:8px; }
+.methodCompareActions #commonSizes[aria-pressed=true] { background:#eeeafa; color:#433486; border-color:#9686ce; }
+.sizeOptions label { user-select:none; cursor:pointer; border-radius:4px; }
+.sizeOptions label:hover { background:#f1eff9; }
+.sizeOptions input { accent-color:var(--violet); }
+
+#pole .poleControls { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px 16px; padding:14px; background:#f7f8fc; border:1px solid #e4e8f0; border-radius:8px; }
+#pole .poleControls label { margin:0; min-width:0; }
+#pole .poleChecks { display:flex; flex-wrap:wrap; gap:6px 20px; margin:14px 0; }
+#pole .poleChecks label { display:inline-flex; align-items:center; gap:8px; margin:0; padding:4px 0; cursor:pointer; }
+#pole .poleChecks input { width:17px; height:17px; flex:none; margin:0; accent-color:#5947aa; }
+#pole .poleChecks label:has(:disabled) { color:#657184; cursor:default; }
+#poleReference { margin-bottom:0; overflow-wrap:anywhere; }
+@media(max-width:1050px){#pole .poleControls { grid-template-columns:repeat(2,minmax(0,1fr)); }}
+@media(max-width:640px){body:has(#pole:not([hidden])) header {flex-wrap:wrap;gap:8px}body:has(#pole:not([hidden])) header .actions {margin:0}#pole .poleControls {gap:9px;padding:9px}#pole .poleChecks {display:grid}}
+
+#matrixCheckpointLabel { overflow-wrap:anywhere; }
+
+.seriesDownloads {border-top:1px solid var(--border);padding-top:.75rem;margin-top:.75rem}
+.seriesDownloads h3 {margin:0 0 .3rem;font-size:1rem}
+.chartHeading {display:grid;grid-template-columns:minmax(0,1fr);align-items:center;gap:.2rem .75rem}
+.chartExports {grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.5rem}
+#matrixSources .pathline {margin:.45rem 0}
+@media(max-width:600px){.chartHeading{display:block}.chartExports button{max-width:100%}}
+
+.imageActions {display:flex;flex-wrap:wrap;gap:.45rem;margin:.5rem 1rem}
+.imageActions[hidden] {display:none}
+#multiPlots .imageActions {margin:.4rem .25rem}
