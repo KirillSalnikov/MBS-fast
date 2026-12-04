@@ -34,9 +34,10 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
             // Reference prefixes are shared across every candidate. Pairing
             // their trace is optional; pairing their orientations is mandatory.
             if(e.depthSharing&&e.depthVerified){const auto pair=e.SharedStage(count,seeds,8,anchorDepth,referenceDepth,query);b=e.Data(pair.second);c=e.Data(pair.first);}
-            else{b=e.Data(e.PrefixStage(count,seeds,8,referenceDepth,query,true));c=e.Data(e.PrefixStage(count,seeds,8,anchorDepth,query,true));}
+            else{b=e.Data(e.Stage(count,seeds,8,referenceDepth,query));c=e.Data(e.Stage(count,seeds,8,anchorDepth,query));}
             if(depth==referenceDepth)a=b;
-            else {const auto jobs=e.PrefixStage(count,seeds,8,depth,query,true);a=e.Data(jobs);for(const auto& j:jobs)seconds+=std::max(0.,j.seconds-j.controlSetup);}
+            else if(depth==anchorDepth)a=c;
+            else {const auto jobs=e.Stage(count,seeds,8,depth,query);a=e.Data(jobs);for(const auto& j:jobs)seconds+=std::max(0.,j.seconds-j.controlSetup);}
         }
         workerSeconds+=seconds;workerUnits+=double(count)*8*query.size();
         const auto scale=Mean(c);std::vector<DepthResidual> nextBounds,nextGuard;

@@ -2118,6 +2118,18 @@ struct Engine {
         }
         return fallback;
     }
+    // A worker evaluates every angle for one scramble. Keep the requested
+    // grid intact, but skip scrambles for which every row is already covered.
+    static std::vector<unsigned> MissingSeeds(const std::vector<std::set<double>>& covered,
+            const unsigned* seeds,const std::vector<double>& angles){
+        std::vector<unsigned> result;
+        for(size_t i=0;i<covered.size();++i){
+            const auto& rows=covered[i];
+            if(std::any_of(angles.begin(),angles.end(),[&](double angle){return !rows.count(angle);}))
+                result.push_back(seeds[i]);
+        }
+        return result;
+    }
     void Prefetch(const std::vector<WorkRequest>& requests,const unsigned* seedSet,size_t angleCap=0){
         if(!QueueEnabled()||requests.empty())return;
         int maximum=0;for(const auto& request:requests)maximum=std::max(maximum,request.count);
@@ -2125,9 +2137,13 @@ struct Engine {
         int nextOffset=0;size_t nextLeaf=0;std::vector<WorkRequest> leaves;
         std::vector<std::vector<double>> angleBatches;size_t nextAngleBatch=0;
         WorkRequest boundedRequest;
+        std::vector<std::set<double>> covered;
         auto prepareBatch=[&](){
+            const auto& angles=angleBatches[nextAngleBatch++];
+            const auto needed=MissingSeeds(covered,seedSet,angles);
+            if(needed.empty())return;
             const bool wasCollecting=collecting;collecting=true;
-            try{DirectStage(boundedRequest.count,seedSet,8,boundedRequest.depth,angleBatches[nextAngleBatch++],
+            try{DirectStage(boundedRequest.count,needed.data(),needed.size(),boundedRequest.depth,angles,
                     true,false,boundedRequest.offset,boundedRequest.pairedDepth);}
             catch(...){collecting=wasCollecting;throw;}collecting=wasCollecting;
         };
@@ -2151,7 +2167,7 @@ struct Engine {
             if(leaves.empty())return true;
             auto& request=leaves[nextLeaf++];auto& x=request.angles;std::sort(x.begin(),x.end());x.erase(std::unique(x.begin(),x.end()),x.end());
             if(x.size()>size_t(maxTheta))return true;
-            std::vector<std::set<double>> covered(8);
+            covered.assign(8,{});
             for(size_t seed=0;seed<8;++seed)for(const auto& item:SamplingCandidates(request.count,seedSet[seed],request.depth,request.offset)){
                 const Job& job=*item.second;if(!SameSampling(job,request.count,seedSet[seed],request.depth,request.offset))continue;
                 if(request.pairedDepth&&job.pairedDepth!=request.pairedDepth)continue;
@@ -2306,7 +2322,11 @@ struct Engine {
             for(const auto* job:candidates)LowerView(*job,lower,false);
             std::vector<double> missing;for(double angle:x){bool complete=true;for(const auto& rows:covered)complete=complete&&rows.count(angle);if(!complete)missing.push_back(angle);}
             if(missing.size()==1){missing.push_back(x.front()==missing.front()?x.back():x.front());std::sort(missing.begin(),missing.end());}
-            if(!missing.empty()){auto fresh=DirectStage(count,seedSet,ns,upper,missing,true,false,offset,lower);for(const auto& job:fresh)LowerView(job,lower,false);}
+            if(!missing.empty()){
+                const auto needed=MissingSeeds(covered,seedSet,missing);
+                auto fresh=DirectStage(count,needed.data(),needed.size(),upper,missing,true,false,offset,lower);
+                for(const auto& job:fresh)LowerView(job,lower,false);
+            }
             auto jobs=Stage(count,seedSet,ns,upper,x,true,false,offset);auto views=Stage(count,seedSet,ns,lower,x,true,false,offset);
             for(auto& job:jobs){job.seconds*=.5;}
             uppers.push_back(jobs);lowers.push_back(views);}
@@ -2505,13 +2525,13 @@ struct Engine {
         const std::string wf=weighted?WriteWeights(x):"",weightHash=Hash(wf.empty()?"":Read(wf));
         typedef std::pair<const Job*,size_t> SourceRow;std::vector<std::map<double,SourceRow>> rows(ns);
         std::vector<const Job*> exactSources(ns,nullptr);
-        bool everySeedHasRows=true,exact=true;
+        bool anySeedHasRows=false,exact=true;
         for(size_t s=0;s<ns;++s){bool exactSeed=false;
             for(const auto& cached:SamplingCandidates(n,seedSet[s],depth,offset)){const Job& j=*cached.second;if(!SameSampling(j,n,seedSet[s],depth,offset))continue;
                 if(j.inputAngles==x&&j.weightHash==weightHash){exactSeed=true;exactSources[s]=&j;}
                 MatchingAngularRows(j.inputAngles,x,[&](size_t r){rows[s].insert({j.inputAngles[r],{&j,r}});});
             }
-            exact=exact&&exactSeed;everySeedHasRows=everySeedHasRows&&!rows[s].empty();
+            exact=exact&&exactSeed;anySeedHasRows=anySeedHasRows||!rows[s].empty();
         }
         // Keep all eight GPU workers available when a complete new sample
         // budget is needed. Only the theta-refinement path assembles rows.
@@ -2522,7 +2542,7 @@ struct Engine {
             PrevalidateCachedJobs(exactSources,n,"exact angular stage");
             std::vector<Job> exactJobs;for(const auto* source:exactSources)exactJobs.push_back(Materialize(*source));return exactJobs;
         }
-        if(!everySeedHasRows)return offset?DirectStage(n,seedSet,ns,depth,x,weighted,pairedMirror,offset):PrefixStage(n,seedSet,ns,depth,x,weighted,pairedMirror);
+        if(!anySeedHasRows)return offset?DirectStage(n,seedSet,ns,depth,x,weighted,pairedMirror,offset):PrefixStage(n,seedSet,ns,depth,x,weighted,pairedMirror);
         std::ostringstream coordinates;for(double q:x)coordinates<<Number(q)<<'\n';const std::string gridHash=Hash(coordinates.str());
         const std::string grid=root+"/theta_"+gridHash+".csv";Atomic(grid,coordinates.str());
         std::vector<Job> result(ns);bool allCached=true;
@@ -2547,7 +2567,21 @@ struct Engine {
         // Native theta files need two endpoints. A single missing point uses
         // one existing row as an anchor; its cached estimate remains valid.
         if(missing.size()==1){for(double q:x)if(q!=missing[0]){missing.push_back(q);break;}std::sort(missing.begin(),missing.end());}
-        std::vector<Job> fresh;if(!missing.empty())fresh=offset?DirectStage(n,seedSet,ns,depth,missing,weighted,false,offset):PrefixStage(n,seedSet,ns,depth,missing,weighted);
+        std::vector<Job> fresh(ns);
+        if(!missing.empty()){
+            std::vector<unsigned> neededSeeds;
+            std::vector<size_t> positions;
+            for(size_t s=0;s<ns;++s){
+                if(rows[s].size()==x.size())continue;
+                neededSeeds.push_back(seedSet[s]);
+                positions.push_back(s);
+            }
+            auto jobs=offset?DirectStage(n,neededSeeds.data(),neededSeeds.size(),depth,missing,weighted,false,offset)
+                            :PrefixStage(n,neededSeeds.data(),neededSeeds.size(),depth,missing,weighted);
+            for(size_t i=0;i<positions.size();++i)fresh[positions[i]]=std::move(jobs[i]);
+            if(positions.size()<ns)Log("angular_seed_reuse","{\"fully_covered_seeds\":"+Number(ns-positions.size())
+                +",\"missing_seeds\":"+Number(positions.size())+",\"theta_rows\":"+Number(x.size())+"}");
+        }
         Job means;if(controls&&!sharedMeans){unsigned seed=5003;means=DirectStage(1,&seed,1,1,x,false)[0];}
         std::vector<std::array<double,2>> coefficients(x.size(),{{1.,1.}});
         if(!wf.empty()){std::istringstream file(Read(wf));std::string header;std::getline(file,header);
