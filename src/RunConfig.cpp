@@ -1169,8 +1169,8 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
     if (args.IsCatched("fullauto_symmetry_checks"))
     {
         const std::string value=args.GetStringValue("fullauto_symmetry_checks");
-        if (value!="on" && value!="off")
-            Fail("--fullauto-symmetry-checks expects on or off.","choose on or off.");
+        if (value!="on" && value!="off" && value!="audit")
+            Fail("--fullauto-symmetry-checks expects on, off or audit.","choose on, off or audit.");
         if (!args.IsCatched("fullauto") || config.method!=RunMethod::PhysicalOptics
             || (value=="off" && !args.IsCatched("sym")))
             Fail("--fullauto-symmetry-checks requires PO fullauto; off also requires explicit --symmetry.",

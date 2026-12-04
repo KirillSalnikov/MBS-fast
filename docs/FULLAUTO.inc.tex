@@ -252,19 +252,20 @@ a control is not a guarantee that it reduces variance or setup time.
 Polarization controls undergo separate validation; analytic M11 control
 does not analytically solve all 16 elements.
 
-An analytic-control fallback does not reject the particle's mirror
-symmetry. Fullauto rechecks \texttt{mirror-gamma} using ordinary PO at
-the selected phi and reflection depth. A passing paired all-16 test
-retains the mirror shortcut under the unchanged \nolinkurl{epsilon/256}
-budget; automatic rejection uses full gamma. Explicit
-\texttt{-\/-fullauto-mirror\ off} remains off, while explicit
-\nolinkurl{-\/-mirror-gamma} fails rather than silently changing modes if
-verification fails. \nolinkurl{analytic_fallback_mirror.json} records the
-recovery decision and \nolinkurl{mirror_verification.json} records the
-numerical comparison. Cached proofs include the angular grid, phi,
-depth, executable, execution recipe and analytic control coefficients.
-Checkpoints retain the selected mode; upgrading alone does not switch an
-existing full-gamma calculation to mirror reconstruction.
+In PO, the default \texttt{-\/-fullauto-symmetry-checks\ on} checks the
+body's XZ reflection by matching its faces, vertices and normals once
+per controller. Automatic mirror reduction uses half the gamma domain
+for a symmetric mesh and full gamma otherwise. The controller reuses the
+decision when theta, phi, reflection depth or analytic controls change.
+A resumed calculation retains its saved orientation domain.
+
+Use \texttt{-\/-fullauto-symmetry-checks\ audit} to additionally compare
+all 16 elements on eight paired samples for each estimator and grid
+under the \nolinkurl{epsilon/256} budget. Mode \texttt{off} takes
+user-supplied symmetry and requires explicit \nolinkurl{-\/-symmetry}. A
+forced mirror with geometry checking rejects unsupported meshes. The
+decision is recorded in \nolinkurl{mirror_verification.json}. Production
+accuracy is assessed separately.
 
 \subsection{Depth and cutoff
 differences}\label{depth-and-cutoff-differences}

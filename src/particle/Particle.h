@@ -63,6 +63,7 @@ public:
 
     /// Longest edge between consecutive vertices of any particle facet.
     double MaximumEdgeLength() const;
+    bool HasBodyXZMirror() const;
 
     const complex &GetRefractiveIndex() const;
     void SetRefractiveIndex(const complex &value);

@@ -70,35 +70,6 @@ static matrix MirrorGammaMuellerMatrix(const matrix &src, const matrix &mirror)
     return out;
 }
 
-// R(alpha,beta,gamma) = Rz(alpha) Ry(beta) Rz(gamma).
-// For S=diag(1,-1,1), S R S = R(-alpha,beta,-gamma).
-// Verify S maps complete faces, including their outward normals, to faces.
-static bool HasBodyXZMirror(const Particle &input)
-{
-    Particle geometry=input;geometry.Rotate(0,0,0);
-    double center[3]={};size_t count=0;double extent=0;
-    for(int f=0;f<geometry.nFacets;++f)for(int i=0;i<geometry.facets[f].nVertices;++i){
-        const auto& v=geometry.facets[f].arr[i];center[0]+=v.cx;center[1]+=v.cy;center[2]+=v.cz;++count;}
-    if(!count)return false;
-    for(double& v:center)v/=count;
-    for(int f=0;f<geometry.nFacets;++f)for(int i=0;i<geometry.facets[f].nVertices;++i){
-        const auto& v=geometry.facets[f].arr[i];extent=std::max(extent,std::hypot(std::hypot(v.cx-center[0],v.cy-center[1]),v.cz-center[2]));}
-    if(!(extent>0))return false;
-    std::vector<bool> used(geometry.nFacets,false);
-    for(int f=0;f<geometry.nFacets;++f){const Facet& a=geometry.facets[f];bool found=false;
-        for(int j=0;j<geometry.nFacets&&!found;++j){const Facet& b=geometry.facets[j];
-            if(used[j]||a.nVertices!=b.nVertices)continue;
-            if(std::hypot(std::hypot(a.ex_normal.cx-b.ex_normal.cx,a.ex_normal.cy+b.ex_normal.cy),a.ex_normal.cz-b.ex_normal.cz)>1e-8)continue;
-            std::vector<bool> vertexUsed(b.nVertices,false);bool match=true;
-            for(int i=0;i<a.nVertices;++i){const auto& v=a.arr[i];bool vertex=false;
-                for(int k=0;k<b.nVertices;++k){const auto& w=b.arr[k];
-                    if(!vertexUsed[k]&&std::hypot(std::hypot(v.cx-w.cx,2*center[1]-v.cy-w.cy),v.cz-w.cz)<1e-8*extent){vertex=true;vertexUsed[k]=true;break;}}
-                if(!vertex){match=false;break;}}
-            if(match){used[j]=true;found=true;}}
-        if(!found)return false;}
-    return true;
-}
-
 static long long ReadMeminfoKb(const char *key)
 {
     std::ifstream f("/proc/meminfo");
@@ -5643,7 +5614,7 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
 
     if (m_haarAlpha)
     {
-        if((m_mirrorGamma||m_haarMirrorAudit)&&!HasBodyXZMirror(*m_particle))
+        if((m_mirrorGamma||m_haarMirrorAudit)&&!m_particle->HasBodyXZMirror())
             throw std::runtime_error("Haar mirror: geometry has no verified body xz reflection; use full gamma.");
         const int baseCount=nOrient;
         const bool rotationAudit=!m_haarRotationAudit.empty();

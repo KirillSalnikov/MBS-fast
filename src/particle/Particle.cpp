@@ -1398,6 +1398,63 @@ double Particle::MaximalDimentionPart() const
     return MaximumPairDistance(vertices);
 }
 
+// Reflection in the body XZ plane conjugates R(alpha,beta,gamma) to
+// R(-alpha,beta,-gamma). Work in body coordinates even after a worker rotates the particle.
+bool Particle::HasBodyXZMirror() const
+{
+    size_t vertices = 0;
+    Point3f center(0, 0, 0);
+    for (int f = 0; f < nFacets; ++f) {
+        const Facet& face = defaultFacets[f];
+        if (face.nVertices < 3) return false;
+        for (int i = 0; i < face.nVertices; ++i) {
+            center.cx += face.arr[i].cx;
+            center.cy += face.arr[i].cy;
+            center.cz += face.arr[i].cz;
+            ++vertices;
+        }
+    }
+    if (!vertices) return false;
+    center = center / double(vertices);
+    const auto length = [](double x, double y, double z) { return std::hypot(std::hypot(x, y), z); };
+    double extent = 0;
+    for (int f = 0; f < nFacets; ++f) {
+        const Facet& face = defaultFacets[f];
+        for (int i = 0; i < face.nVertices; ++i) {
+            const auto& v = face.arr[i];
+            extent = std::max(extent, length(v.cx-center.cx, v.cy-center.cy, v.cz-center.cz));
+        }
+    }
+    if (!(extent > 0) || !std::isfinite(extent)) return false;
+    const auto matches = [&](const Facet& a, const Facet& b) {
+        if (a.nVertices != b.nVertices) return false;
+        const auto& n = a.in_normal;
+        const auto& m = b.in_normal;
+        if (!(length(n.cx-m.cx, n.cy+m.cy, n.cz-m.cz) <= 1e-8)) return false;
+        std::vector<bool> used(b.nVertices, false);
+        for (int i = 0; i < a.nVertices; ++i) {
+            const auto& v = a.arr[i];
+            int j = 0;
+            for (; j < b.nVertices; ++j) {
+                const auto& w = b.arr[j];
+                if (!used[j] && length(v.cx-w.cx, 2*center.cy-v.cy-w.cy, v.cz-w.cz) < 1e-8*extent) break;
+            }
+            if (j == b.nVertices) return false;
+            used[j] = true;
+        }
+        return true;
+    };
+    std::vector<bool> used(nFacets, false);
+    for (int f = 0; f < nFacets; ++f) {
+        int j = 0;
+        for (; j < nFacets; ++j)
+            if (!used[j] && matches(defaultFacets[f], defaultFacets[j])) break;
+        if (j == nFacets) return false;
+        used[j] = true;
+    }
+    return true;
+}
+
 double Particle::MaximumEdgeLength() const
 {
     double maxLength = 0.0;

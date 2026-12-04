@@ -1819,9 +1819,12 @@ int RunCalculation(int argc, const char* argv[])
         try {
             std::string shapeSummary;
             auto shape=CreateConfiguredParticle(args,::complex(config.refractiveReal,config.refractiveImag),config.wavelengthUm,shapeSummary);
+            const bool checkBodyMirror=config.method==RunMethod::PhysicalOptics
+                && (!args.IsCatched("fullauto_mirror") || args.GetStringValue("fullauto_mirror")!="off")
+                && (!args.IsCatched("fullauto_symmetry_checks") || args.GetStringValue("fullauto_symmetry_checks")!="off");
             return FullAuto::Run(args,config,argc,argv,shape->MaximumEdgeLength(),shape->MaximalDimention(),shape->Volume(),
                 config.geometry==GeometryClassification::Nonconvex ||
-                (config.geometry!=GeometryClassification::Convex && shape->isConcave));
+                (config.geometry!=GeometryClassification::Convex && shape->isConcave),checkBodyMirror && shape->HasBodyXZMirror());
         }
         catch (const std::exception& error)
         {

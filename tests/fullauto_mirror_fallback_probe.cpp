@@ -6,6 +6,7 @@ using namespace FullAuto;
 void SetupMirrorFallback(Engine& e,const std::string& root,const std::string& binary){
     e.root=root;e.signature="mirror-fallback-regression-v1";Directory(root);Directory(root+"/jobs");
     e.exe=binary;e.binaryHash=FileHash(binary);e.compactIndex=true;
+    e.bodyXZMirror=true;e.pairedMirrorAudit=true;
     e.controls=true;e.controlPolicy="auto";e.sharedMeans=false;e.depthSharing=false;
     e.gpus={""};e.workerThreads=1;e.analyticMeanThreads=1;e.workerPolicy="process";
     e.resourcePolicy="off";e.hostBudgetMb=512;e.ratios=true;
@@ -19,6 +20,23 @@ void SetupMirrorFallback(Engine& e,const std::string& root,const std::string& bi
 }
 
 const std::runtime_error analyticFailure("fullauto: analytic mean numerical budget exceeded");
+
+void ShapeDecisionAcrossGrids(const std::string& root,const std::string& binary){
+    ArgPP args;RunConfig config;Engine e(args,config);SetupMirrorFallback(e,root,binary);
+    e.pairedMirrorAudit=false;
+    e.forbidNativeWork=true;
+    for(bool symmetric:{true,false}){
+        e.bodyXZMirror=symmetric;
+        e.PrepareMirror();
+        Require(e.mirror==symmetric && e.VerifyMirror(e.theta),"incorrect default shape decision");
+        e.phi*=2;e.target+=2;e.controls=!e.controls;
+        Require(e.VerifyMirror({1,32,175}) && e.mirror==symmetric,"new grid changed mirror decision");
+        Require(e.verifiedMirrorGrids.empty(),"default mode ran an optical audit");
+    }
+    e.bodyXZMirror=true;e.SetMirror(false);
+    Require(e.VerifyMirror(e.theta)&&!e.mirror,"saved full-gamma domain changed");
+    std::cout<<"PASS shape decisions survive changes in grid, estimator, depth and phi without native work\n";
+}
 
 void VerificationKeys(const std::string& root,const std::string& binary){
     ArgPP args;RunConfig config;Engine e(args,config);SetupMirrorFallback(e,root,binary);
@@ -65,6 +83,7 @@ void NativeRecovery(const std::string& root,const std::string& binary,const std:
 
 void AsymmetricRecovery(const std::string& root,const std::string& binary,const std::string& particle){
     ArgPP args;RunConfig config;Engine e(args,config);SetupMirrorFallback(e,root,binary);
+    e.bodyXZMirror=false;
     e.base={"--method","po","--backend","cpu","--particle-file",particle,
         "--ri","1.3116","0","--wavelength-um",".532","--symmetry","1","1","--cutoff-profile","off"};
     Require(e.RecoverUnsupportedControls(analyticFailure,e.theta,true)&&!e.mirror&&!e.controls,"asymmetric particle acquired a mirror shortcut");
@@ -83,6 +102,7 @@ void ExplicitRejection(const std::string& root,const std::string& binary){
 
 int main(int argc,char** argv){try{
     Require(argc==4,"OUTPUT NATIVE_BINARY ASYMMETRIC_PARTICLE");
+    ShapeDecisionAcrossGrids(std::string(argv[1])+"/shape",argv[2]);
     VerificationKeys(std::string(argv[1])+"/keys",argv[2]);
     NativeRecovery(std::string(argv[1])+"/auto",argv[2],"auto",false);
     NativeRecovery(std::string(argv[1])+"/off",argv[2],"off",false);

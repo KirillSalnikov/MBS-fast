@@ -171,7 +171,11 @@ def run(root, reference, dense=False, dense_workers=1):
     assert np.isclose(state['interpolation_budget'], eps/4, atol=1e-16, rtol=0)
     assert metrics['confidence_pass'] and direct_metrics['confidence_pass']
     assert guard_max <= eps/4 and state['pass_streak'] >= 2
-    assert state.get('max_mirror_residual95_scaled_M11', 0) <= state.get('mirror_budget', 0)
+    mirror_bound = state.get('max_mirror_residual95_scaled_M11', 0)
+    if mirror_bound is None:
+        assert state['mirror_check_mode'] in ('geometry', 'manual', 'go') or not state['mirror_gamma']
+    else:
+        assert mirror_bound <= state.get('mirror_budget', 0)
     report = dict(passed=True, mirror_gamma=state.get('mirror_gamma', False), epsilon=eps, requested_theta=len(requested), evaluated_theta=len(evaluated),
                   support_theta=len(support), final_counts_per_seed=counts, phi=state['phi'],
                   matrix_difference_scaled_M11=mean_difference, confidence_absolute_difference=ci_difference,

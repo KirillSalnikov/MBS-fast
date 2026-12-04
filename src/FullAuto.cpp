@@ -1031,7 +1031,9 @@ struct Engine {
     std::vector<std::string> gpuCandidates;
     double eps=.01,interpolation=.0025,statistical=.0075;bool controls=true;
     bool mirror=false;std::string mirrorPolicy="auto";double mirrorError=0;
-    bool symmetryChecks=true;
+    bool symmetryChecks=true, pairedMirrorAudit=false;
+    bool bodyXZMirror=false;
+    std::string recordedMirrorDecision;
     std::set<std::string> verifiedMirrorGrids;
     bool angularCache=true,sharedMeans=false;size_t assembledJobs=0,reusedRows=0,newRows=0;
     bool incremental=true;int orientationBlock=65536;size_t savedOrientationBlocks=0;
@@ -1143,7 +1145,7 @@ struct Engine {
         for(size_t i=0;i<gpus.size();++i)out<<(i?",":"")<<Quoted(gpus[i]);
         out<<"],\"dispatch_gpus\":[";for(size_t i=0;i<WorkerGpus().size();++i)out<<(i?",":"")<<Quoted(WorkerGpus()[i]);
         out<<"],\"active_worker_slots\":"<<std::min(WorkerGpus().size(),size_t(8))<<",\"resource_policy\":"<<Quoted(resourcePolicy)<<",\"rotation_policy\":"<<Quoted(rotationPolicy)<<",\"cutoff_policy\":"<<Quoted(cutoffPolicy)
-            <<",\"symmetry_numerical_checks\":"<<(symmetryChecks?"true":"false")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)<<",\"controls_policy\":"<<Quoted(controlPolicy)<<",\"local_policy\":"<<Quoted(localPolicy)
+            <<",\"symmetry_numerical_checks\":"<<(pairedMirrorAudit?"true":"false")<<",\"mirror_check_mode\":"<<Quoted(go?"go":!symmetryChecks?"manual":pairedMirrorAudit?"audit":"geometry")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)<<",\"controls_policy\":"<<Quoted(controlPolicy)<<",\"local_policy\":"<<Quoted(localPolicy)
             <<",\"work_queue_policy\":"<<Quoted(workQueuePolicy)<<",\"angular_cache\":"<<(angularCache?"true":"false")<<",\"incremental\":"<<(incremental?"true":"false")
             <<",\"nonconvex_geometry\":"<<(nonconvexGeometry?"true":"false")
             <<",\"coherent\":"<<(coherent?"true":"false")<<",\"depth_sharing\":"<<(depthSharing?"true":"false")<<",\"ratio_accuracy\":"<<(ratios?"true":"false")
@@ -1242,6 +1244,7 @@ struct Engine {
         workerChunk=Int("chunk",0);
         mirrorPolicy=args.IsCatched("mirror_gamma")?"on":(args.IsCatched("fullauto_mirror")?args.GetStringValue("fullauto_mirror"):"auto");
         symmetryChecks=!args.IsCatched("fullauto_symmetry_checks")||args.GetStringValue("fullauto_symmetry_checks")!="off";
+        pairedMirrorAudit=args.IsCatched("fullauto_symmetry_checks")&&args.GetStringValue("fullauto_symmetry_checks")=="audit";
         Require(symmetryChecks||(!go&&args.IsCatched("sym")),"manual symmetry requires PO and explicit --symmetry");
         pilot=Int("fullauto_pilot",512);kernelCount=Int("fullauto_kernel",256);initial=Int("fullauto_initial",1024);
         thetaAuditCount=Int("fullauto_theta_audit",(!args.IsCatched("grid")&&!args.IsCatched("tgrid"))?std::min(pilot,256):0);
@@ -1566,9 +1569,9 @@ struct Engine {
             <<",\"automatic_depth\":"<<(autoDepth?"true":"false")<<",\"depth_budget\":"<<depthBudget<<",\"statistical_budget\":"<<statistical<<",\"error_budget_policy\":"<<Quoted(go?"fixed-go":BudgetPolicy())<<",\"interpolation_budget\":"<<interpolation<<",\"max_pointwise95_scaled_M11\":"<<ci
             <<",\"combined_error95\":"<<(lastCombined>=0?Number(lastCombined):"null")<<",\"independent_combined_error95\":"<<(lastIndependentCombined>=0?Number(lastIndependentCombined):"null")<<",\"max_guard_residual95_scaled_M11\":"<<ie<<",\"pass_streak\":"<<streak<<",\"pipeline\":"<<((kernel.pipeline||dispatchPipeline)?"true":"false")<<",\"saved_pipeline\":"<<(kernel.pipeline?"true":"false")<<",\"dispatch_pipeline\":"<<(dispatchPipeline?"true":"false")
             <<",\"block\":"<<kernel.block<<",\"warp\":"<<Quoted(kernel.warp)
-            <<",\"symmetry_numerical_checks\":"<<(symmetryChecks?"true":"false")<<",\"mirror_gamma\":"<<(mirror?"true":"false")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)
+            <<",\"symmetry_numerical_checks\":"<<(pairedMirrorAudit?"true":"false")<<",\"mirror_check_mode\":"<<Quoted(go?"go":!symmetryChecks?"manual":pairedMirrorAudit?"audit":"geometry")<<",\"mirror_gamma\":"<<(mirror?"true":"false")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)
             <<",\"analytic_controls\":"<<(controls?"true":"false")<<",\"analytic_control_policy\":"<<Quoted(controlPolicy)<<",\"shared_analytic_reference\":"<<(sharedMeans?"true":"false")<<",\"angular_cache\":"<<(angularCache?"true":"false")<<",\"work_queue\":"<<(QueueEnabled()?"true":"false")<<",\"work_queue_policy\":"<<Quoted(workQueuePolicy)<<",\"assembled_jobs_this_invocation\":"<<assembledJobs<<",\"reused_angular_rows_this_invocation\":"<<reusedRows<<",\"computed_new_angular_rows_this_invocation\":"<<newRows
-            <<",\"mirror_budget\":"<<(mirror?eps/256:0)<<",\"max_mirror_residual95_scaled_M11\":"<<mirrorError
+            <<",\"mirror_budget\":"<<(mirror?eps/256:0)<<",\"max_mirror_residual95_scaled_M11\":"<<(pairedMirrorAudit&&mirror?Number(mirrorError):"null")
             <<",\"final_checks\":"<<(finalChecks?"true":"false")<<",\"final_physics_audit\":"<<(PhysicalAuditEnabled()?"true":"false")<<",\"prepare_thread_cap\":"<<prepareThreadCap<<",\"accuracy_scope\":"<<Quoted(depthFallback?"production at fixed depth; depth adequacy unverified":"production")<<",\"adaptive_schema\":2,\"local_orientations\":"<<(local?"true":"false")<<",\"ratio_accuracy\":"<<(ratios?"true":"false")<<",\"max_pointwise_ratio95\":"<<lastRatio<<",\"independent_final_validation\":"<<(independentPassed?"true":"false")<<",\"saved_orientation_blocks_this_invocation\":"<<savedOrientationBlocks
             <<",\"analytic_mean_budget\":"<<(controls?eps/64:0)<<",\"max_estimated_analytic_mean_error_scaled_M11\":"<<lastAnalyticError
             <<",\"execution_budget\":"<<((resourcePolicy=="auto"||config.useGpu)?eps/1024:0)<<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
@@ -2667,24 +2670,24 @@ struct Engine {
         controls=false;sharedMeans=false;weights.clear();polarWeights.clear();SetMirror(false);verifiedMirrorGrids.clear();
         Record(root+"/analytic_control_fallback.json","{\"enabled\":false,\"reason\":\"analytic mean budget/convergence limit; full sampled PO retained\",\"exception\":"+Quoted(message)+",\"diagnostic\":"+Quoted(log)
             +",\"mirror_previously_enabled\":"+(previousMirror?"true":"false")+",\"mirror_policy\":"+Quoted(mirrorPolicy)
-            +",\"mirror_recheck_required\":"+(mirrorPolicy=="off"?"false":"true")+"}\n");
+            +",\"mirror_recheck_required\":"+(pairedMirrorAudit&&mirrorPolicy!="off"?"true":"false")+"}\n");
         std::cout<<"fullauto: analytic mean unavailable; retaining complete sampled PO without facet controls"<<std::endl;return true;
     }
     void CalibrateWithMirror(const std::vector<double>& x,bool retune=false,bool screenMean=false){
-        PrepareMirror(x);Calibrate(x,retune,false,screenMean);
+        PrepareMirror();Calibrate(x,retune,false,screenMean);
         if(!VerifyMirror(x)){SetMirror(false);Calibrate(x,retune,false,screenMean);}
     }
     bool RecoverUnsupportedControls(const std::exception& error,const std::vector<double>& x,bool retune=false){
         if(!DisableUnsupportedControls(error))return false;
         // A failed analytic mean does not reject the particle's reflection.
-        // Recheck the ordinary PO estimator, including the newly selected phi.
-        // Explicit off stays off; explicit on still fails if verification fails.
+        // The shape decision survives estimator changes. Only audit mode
+        // needs a new paired optical comparison for a different recipe.
         CalibrateWithMirror(x,retune);
         Record(root+"/analytic_fallback_mirror.json","{\"controls\":false,\"policy\":"+Quoted(mirrorPolicy)
             +",\"enabled\":"+(mirror?"true":"false")+",\"phi\":"+Number(phi)+",\"target_depth\":"+Number(target)
-            +",\"theta_count\":"+Number(x.size())+",\"verification_key\":"+Quoted(MirrorVerificationKey(x))
-            +",\"residual_bound_plus95_scaled_M11\":"+(mirror?Number(mirrorError):"null")+",\"budget\":"+Number(eps/256)
-            +",\"decision\":"+Quoted(mirror?"plain PO mirror verified":mirrorPolicy=="off"?"explicit mirror off":"full gamma after mirror rejection")+"}\n");
+            +",\"theta_count\":"+Number(x.size())+",\"verification_key\":"+(pairedMirrorAudit?Quoted(MirrorVerificationKey(x)):"null")
+            +",\"residual_bound_plus95_scaled_M11\":"+(mirror&&pairedMirrorAudit?Number(mirrorError):"null")+",\"budget\":"+Number(eps/256)
+            +",\"decision\":"+Quoted(mirror?(!symmetryChecks?"user-supplied mirror":pairedMirrorAudit?"paired mirror verified":"body XZ mirror verified"):mirrorPolicy=="off"?"explicit mirror off":"full gamma after mirror rejection")+"}\n");
         return true;
     }
     std::array<Mueller,2> Polar(double angle)const{
@@ -2717,18 +2720,20 @@ struct Engine {
             +",\"geometry_supported\":"+(supported?std::string("true"):"false")
             +",\"verification\":\"nonabsorbing built-in regular hexagonal type 1/10 and supported rotational domain\",\"reconstruction\":\"(M+PMP)/2, P=diag(1,1,-1,-1); includes finite bins and pole masses\",\"numerical_pilot_performed\":false}");
     }
-    void PrepareMirror(const std::vector<double>& x){
-        if(mirrorPolicy=="off")return;
-        if(!symmetryChecks){SetMirror(true);RecordManualSymmetry();return;}
-        SetMirror(true);unsigned seed=3001;
-        try{Stage(16,&seed,1,std::max(1,target-4),x,false);}
-        catch(const std::exception& error){
-            const std::string message=error.what();size_t start=message.find("see ");
-            bool geometryFailure=start!=std::string::npos&&Read(message.substr(start+4)).find("geometry has no verified body xz reflection")!=std::string::npos;
-            if(mirrorPolicy=="on"||!geometryFailure)throw;
-            SetMirror(false);Record(root+"/mirror_verification.json","{\"enabled\":false,\"geometry_verified\":false,\"reason\":\"no body xz reflection; full gamma selected\"}\n");
-            std::cout<<"fullauto mirror: geometry rejected, using full gamma"<<std::endl;
-        }
+    void RecordMirrorDecision(){
+        const std::string mode=symmetryChecks?"geometry":"manual";
+        const std::string decision=mode+(mirror?"-enabled":"-disabled");
+        if(decision==recordedMirrorDecision)return;
+        if(!symmetryChecks)RecordManualSymmetry();
+        Record(root+"/mirror_verification.json","{\"policy\":"+Quoted(mirrorPolicy)
+            +",\"mode\":"+Quoted(mode)+",\"enabled\":"+(mirror?"true":"false")
+            +",\"geometry_verified\":"+(mirrorPolicy=="off"||!symmetryChecks?"null":bodyXZMirror?"true":"false")
+            +",\"paired_verified\":false,\"numerical_pilot_performed\":false}\n");
+        recordedMirrorDecision=decision;
+    }
+    void PrepareMirror(){
+        SetMirror(mirrorPolicy!="off"&&(!symmetryChecks||bodyXZMirror));
+        if(!pairedMirrorAudit||!mirror)RecordMirrorDecision();
     }
     std::string MirrorVerificationKey(const std::vector<double>& x)const{
         // A proof for an analytic estimator or another phi/depth must not
@@ -2750,7 +2755,12 @@ struct Engine {
             +",\"symmetry_error_verified\":false,\"saved_estimator_preserved\":true,\"scope\":\"user-supplied geometric symmetry; no numerical symmetry accuracy claim\"}");
     }
     bool VerifyMirror(const std::vector<double>& x){
-        if(!symmetryChecks){RecordManualSymmetry();return true;}
+        if(mirror && symmetryChecks && !bodyXZMirror)
+            throw std::runtime_error("saved mirror domain disagrees with particle geometry; choose a fresh output directory");
+        if(!pairedMirrorAudit){
+            RecordMirrorDecision();
+            return true;
+        }
         if(!mirror)return true;
         const std::string key=MirrorVerificationKey(x);
         if(verifiedMirrorGrids.count(key))return true;
@@ -2758,7 +2768,7 @@ struct Engine {
         std::vector<int> depths;for(int d:{std::max(1,target-4),std::max(1,target-2),target})if(depths.empty()||depths.back()!=d)depths.push_back(d);
         auto finalPairs=Stage(n,mirrorValidation,8,target,x,true,true);Matrix reference=Mean(Data(finalPairs));
         bool positive=true;for(const auto& row:reference)positive=positive&&row[0]>0;
-        if(!positive){Record(root+"/mirror_verification.json","{\"enabled\":false,\"geometry_verified\":true,\"paired_verified\":false,\"reason\":\"nonpositive corrected mirror pilot M11; full gamma selected\"}\n");
+        if(!positive){Record(root+"/mirror_verification.json","{\"mode\":\"audit\",\"numerical_pilot_performed\":true,\"enabled\":false,\"geometry_verified\":true,\"paired_verified\":false,\"reason\":\"nonpositive corrected mirror pilot M11; full gamma selected\"}\n");
             if(mirrorPolicy=="on")throw std::runtime_error("fullauto: mirror pilot M11 is not positive; use --fullauto-mirror off");
             return false;}
         for(int depth:depths){auto reduced=Stage(n,mirrorValidation,8,depth,x);auto paired=depth==target?finalPairs:Stage(n,mirrorValidation,8,depth,x,true,true);
@@ -2769,7 +2779,7 @@ struct Engine {
         }
         const double bound=(2*depths.size()-1)*worst;mirrorError=std::max(mirrorError,bound);
         bool pass=bound<=eps/256;std::ostringstream report;
-        report<<"{\"enabled\":"<<(pass?"true":"false")<<",\"geometry_verified\":true,\"paired_verified\":"<<(pass?"true":"false")
+        report<<"{\"mode\":\"audit\",\"numerical_pilot_performed\":true,\"enabled\":"<<(pass?"true":"false")<<",\"geometry_verified\":true,\"paired_verified\":"<<(pass?"true":"false")
               <<",\"verification_key\":"<<Quoted(key)<<",\"analytic_controls\":"<<(controls?"true":"false")<<",\"target_depth\":"<<target
               <<",\"base_count_per_seed\":"<<n<<",\"phi\":"<<phi<<",\"theta_count\":"<<x.size()
               <<",\"seeds\":[4003,4007,4013,4019,4021,4027,4049,4051],\"levels\":["<<records.str()<<"]"
@@ -3133,8 +3143,11 @@ namespace { double PhysicalDepthBound(const Samples&,const Samples&,const Matrix
 #include "FullAutoPhysics.inc"
 #include "FullAutoWindow.inc"
 
-int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],double maximumEdge,double maximumDiameter,double volume,bool nonconvex) {
+int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],double maximumEdge,double maximumDiameter,double volume,bool nonconvex,bool bodyXZMirror) {
     std::unique_ptr<Engine> controller(new Engine(args,config));controller->Init(argc,argv,maximumEdge,maximumDiameter,volume,nonconvex);
+    controller->bodyXZMirror=bodyXZMirror;
+    Require(controller->go||controller->mirrorPolicy!="on"||!controller->symmetryChecks||bodyXZMirror,
+            "geometry has no verified body xz reflection; use full gamma");
     Lock lock(controller->root+"/controller.lock");
     std::unique_ptr<Lock> refinementLock;
     if(controller->refinementWindow){PrepareRefinementWindow(*controller);refinementLock.reset(new Lock(controller->root+"/controller.lock"));}
