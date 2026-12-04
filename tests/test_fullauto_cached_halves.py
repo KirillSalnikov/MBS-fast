@@ -33,8 +33,9 @@ def first_round(binary, root, tolerance):
     for row in rows:
         n = int(row['count_per_seed'])
         key = (float(row['theta_deg']), int(row['depth']))
-        if row['comparison_source'] == 'half_unavailable_below_floor':
+        if row['comparison_source'] == 'half_deferred':
             assert int(row['reference_count_per_seed']) == 0 and row['passed'] == '0'
+            assert int(row['required_count']) == n
             missing.add(key[0])
         if row['comparison_source'] != 'cached_half_below_floor':
             continue

@@ -2,7 +2,7 @@
 // These are pointwise empirical prefix checks, not rigorous error bounds.
 const char* OutputCachePolicy(){return "complete-compatible-prefixes-v1";}
 const char* PrefixStabilityPolicy(const Engine& e){
-    return e.automaticJoinedRosette?"joined-rosette-finish-half-v4":"all-level-finish-half-v3";
+    return e.automaticJoinedRosette?"joined-rosette-measured-growth-v5":"all-level-measured-growth-v4";
 }
 double LevelPrefixChange(const Mueller& total,const Mueller& current,const Mueller& alternate,bool ratios){
     Mueller other{};for(int j=0;j<16;++j){
@@ -111,18 +111,17 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
     result.errors.assign(depths.size(),std::vector<double>(ids.size(),1e100));
     const Samples total=Combine(stage.levels);Samples joint=total;const double tolerance=NumericalBudget(e);
     std::fill(state.coarse.begin(),state.coarse.end(),false);
-    size_t missingHalvesChecked=0;
+    size_t missingHalvesChecked=0,deferredRows=0;
     std::vector<bool> passed(ids.size(),true),jointAvailable(ids.size(),true);std::ostringstream table;
     table<<"theta_deg,level,depth,count_per_seed,reference_count_per_seed,minimum_stable_count,paired_change95,budget,passed,required_count,phi_points,comparison_source\n";
     for(size_t level=0;level<depths.size();++level){
         const auto floor=PrefixMinimumCount(e,level,depths.size());
         const std::vector<int> checkDepths=level?std::vector<int>{depths[level-1],depths[level]}:std::vector<int>{depths[0]};
-        std::vector<size_t> regular,early,missing;
+        std::vector<size_t> early,missing;
         std::map<std::pair<int,int>,std::vector<size_t>> candidates;
         for(size_t id:ids){
             const int n=state.counts[level][id];
-            if(n>=floor)regular.push_back(id);
-            else if(n>=2&&n%2==0)candidates[{e.PhiForTheta(id),n/2}].push_back(id);
+            if(n>=2)candidates[{e.PhiForTheta(id),n/2}].push_back(id);
         }
         for(const auto& group:candidates){
             PhiScope scope(e,group.first.first);
@@ -130,15 +129,14 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
             early.insert(early.end(),cached.begin(),cached.end());
             // Only buy a missing half when the production matrix already passes
             // its other checks. A failed measured comparison still requests 2N.
-            if(otherChecksPassed&&e.PersistentEnabled()&&!e.go&&e.angularCache&&(!e.controls||e.sharedMeans))
+            if(otherChecksPassed)
                 std::set_difference(group.second.begin(),group.second.end(),cached.begin(),cached.end(),
                                     std::back_inserter(missing));
         }
         std::sort(early.begin(),early.end());
         std::vector<bool> measured(ids.size(),false);
-        std::sort(missing.begin(),missing.end());
-        missingHalvesChecked+=missing.size();
-        for(const auto* batch:{&regular,&early,&missing}){
+        for(const auto* batch:{&early,&missing}){
+            if(batch==&missing)std::sort(missing.begin(),missing.end());
             const auto& checked=*batch;
             if(checked.empty())continue;
             const bool cachedOnly=batch==&early;
@@ -153,6 +151,7 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
                 try{previous=EvaluateBudget(e,checkDepths,half,checked,e.seeds.data(),!cachedOnly);}
                 catch(const UnavailableCachedWork&){
                     if(!cachedOnly)throw;
+                    if(otherChecksPassed)missing.insert(missing.end(),checked.begin(),checked.end());
                     e.Log("early_half_unavailable","{\"level\":"+Number(level)+",\"rows\":"+Number(checked.size())+"}");
                     continue;
                 }
@@ -167,15 +166,20 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
                 result.errors[level][row]=PairedLevelPrefixChange(e,total,stage.levels[level],alternate,row);
             }
         }
+        missingHalvesChecked+=missing.size();
         for(size_t row=0;row<ids.size();++row){const size_t id=ids[row];const int n=state.counts[level][id];
             jointAvailable[row]=jointAvailable[row]&&measured[row];
-            const bool ok=result.errors[level][row]<=tolerance;passed[row]=passed[row]&&ok;
-            if(!ok){++result.failed;result.required[level][id]=Doubled(e,n);}
-            const char* comparison="standard_half";
-            if(n<floor){
-                if(std::binary_search(missing.begin(),missing.end(),id))comparison="requested_half_before_growth";
-                else comparison=measured[row]?"cached_half_below_floor":"half_unavailable_below_floor";
+            const bool ok=measured[row]&&result.errors[level][row]<=tolerance;
+            passed[row]=passed[row]&&ok;
+            if(!ok){
+                ++result.failed;
+                if(measured[row]||(n==1&&otherChecksPassed))result.required[level][id]=Doubled(e,n);
+                else ++deferredRows;
             }
+            const bool requested=std::binary_search(missing.begin(),missing.end(),id);
+            const char* comparison=measured[row]?(requested?"requested_half_before_growth":
+                    (n<floor?"cached_half_below_floor":"cached_half")):
+                    (n==1&&otherChecksPassed?"first_pair_required":"half_deferred");
             table<<Number(e.theta[id])<<','<<level<<','<<depths[level]<<','<<n<<','<<(measured[row]?n/2:0)
                 <<','<<PrefixMinimumCount(e,level,depths.size())<<','<<Number(result.errors[level][row])<<','<<Number(tolerance)<<','<<ok
                 <<','<<result.required[level][id]<<','<<e.PhiForTheta(id)<<','<<comparison<<'\n';
@@ -188,7 +192,7 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
         if(!ok){++result.failedJoint;
             // Individual failures already schedule their own levels. If only
             // their sum fails, grow the largest measured contribution first.
-            if(passed[row])for(size_t l=0;l<depths.size();++l)if(state.counts[l][ids[row]]<e.maxCount
+            if(jointAvailable[row]&&passed[row])for(size_t l=0;l<depths.size();++l)if(state.counts[l][ids[row]]<e.maxCount
                     &&(growth<0||result.errors[l][row]>result.errors[size_t(growth)][row]))growth=int(l);
             if(growth>=0)result.required[size_t(growth)][ids[row]]=Doubled(e,state.counts[size_t(growth)][ids[row]]);
         }
@@ -202,7 +206,7 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
     e.Log("level_prefix_stability","{\"policy\":"+Quoted(PrefixStabilityPolicy(e))+",\"round\":"+Number(state.round)
         +",\"passed\":"+(result.passed?"true":"false")+",\"failed_level_rows\":"+Number(result.failed)
         +",\"failed_joint_rows\":"+Number(result.failedJoint)
-        +",\"requested_half_level_rows\":"+Number(missingHalvesChecked)+",\"all16_and_full_matrix_ratios\":true,\"paired_eight_seed_noise\":true,\"recomputed_for_current_estimator\":true,\"tolerance\":"+Number(tolerance)+"}");
+        +",\"requested_half_level_rows\":"+Number(missingHalvesChecked)+",\"deferred_level_rows\":"+Number(deferredRows)+",\"all16_and_full_matrix_ratios\":true,\"paired_eight_seed_noise\":true,\"recomputed_for_current_estimator\":true,\"tolerance\":"+Number(tolerance)+"}");
     return result;
 }
 void PreparePrefixStabilityPolicy(Engine& e,AdaptiveState& state,bool resumed){
@@ -210,7 +214,7 @@ void PreparePrefixStabilityPolicy(Engine& e,AdaptiveState& state,bool resumed){
     const bool changed=!Exists(path)||Read(path).find(PrefixStabilityPolicy(e))==std::string::npos;
     if(changed&&resumed){state.streak=0;std::fill(state.coarse.begin(),state.coarse.end(),false);e.independentPassed=false;
         SaveAdaptive(e,state);e.Log("prefix_stability_policy_migration","{\"production_blocks_retained\":true,\"old_stability_acceptance_invalidated\":true}");}
-    e.Record(path,"{\"policy\":"+Quoted(PrefixStabilityPolicy(e))+",\"early_half_requires_eight_seeds\":true,\"missing_half_probe_requires_persistent_worker\":true,\"request_missing_half_after_other_checks_pass\":true,\"all_depth_levels\":true,\"joint_level_sum\":true,\"recompute_each_round\":true,\"comparison\":\"full estimator with each level and then all levels replaced by half prefixes; paired eight-seed mean shift plus noise95\",\"correction_minimum\":\"max(2*minimum,min(2*initial,16*minimum))\",\"last_correction_minimum\":"+Quoted(e.automaticJoinedRosette?"2*minimum":"same as other corrections")+",\"statistical_not_rigorous_bound\":true}");
+    e.Record(path,"{\"policy\":"+Quoted(PrefixStabilityPolicy(e))+",\"early_half_requires_eight_seeds\":true,\"missing_half_triggers_growth\":false,\"request_missing_half_after_other_checks_pass\":true,\"all_depth_levels\":true,\"joint_level_sum\":true,\"recompute_each_round\":true,\"comparison\":\"full estimator with each level and then all levels replaced by half prefixes; paired eight-seed mean shift plus noise95\",\"correction_minimum\":\"max(2*minimum,min(2*initial,16*minimum))\",\"last_correction_minimum\":"+Quoted(e.automaticJoinedRosette?"2*minimum":"same as other corrections")+",\"statistical_not_rigorous_bound\":true}");
 }
 void RequirePrefixGrowth(const LevelPrefixDecision& check,const std::vector<size_t>& ids,Budgets& proposed){
     for(size_t level=0;level<proposed.size();++level)for(size_t id:ids)proposed[level][id]=std::max(proposed[level][id],check.required[level][id]);

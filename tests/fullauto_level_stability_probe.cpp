@@ -181,8 +181,7 @@ void PrefixPolicyMigration(const std::string& root){
     const auto gate=CheckLevelPrefixes(e,{8,10,12},state,quiet,{0,1,2},false);
     Require(!gate.passed&&gate.failed>=9&&state.coarse==std::vector<bool>(3,false),
             "quiet under-sampled levels inherited a stale accepted flag");
-    for(const auto& level:gate.required)for(int count:level)Require(count==1024,
-            "quiet first-pilot correction was not scheduled for growth");
+    Require(gate.required==counts,"a missing comparison incorrectly requested more orientations");
     e.maxCount=512;const auto capped=CheckLevelPrefixes(e,{8,10,12},state,quiet,{0,1,2},false);
     Require(!capped.passed&&capped.required==state.counts,
             "exhausted orientation cap accepted a quiet pilot or exceeded the explicit cap");
