@@ -3,6 +3,7 @@
 #include "HandlerPO_fast.h"
 #include "HandlerPO_avx.h"
 #include "PoleMueller.h"
+#include "ReciprocalPoleFields.h"
 #include "BigIntegerUtils.hh"
 
 #include "Mueller.hpp"
@@ -1371,6 +1372,11 @@ void HandlerPO::HandleBeams(std::vector<Beam> &beams, double sinZenith)
         fast_sincos(phi_rad, sin_phi_arr[i], cos_phi_arr[i]);
     }
 
+    ReciprocalPoleFields pole(std::getenv("MBS_RECIPROCAL_POLE_SCALES"),
+                              std::getenv("MBS_RECIPROCAL_POLE_FIELDS"));
+    if (pole.active() && (m_hasAbsorption || !isCoh || useKarczewski ||
+            std::abs(RadToDeg(m_sphere.GetZenith(m_sphere.nZenith)) - 180.) > 1e-8))
+        throw std::invalid_argument("reciprocal pole requires coherent, nonabsorbing PO at 180 degrees");
     int coherenceBeamIndex = 0;
     for (Beam &beam : beams)
     {
@@ -1464,6 +1470,31 @@ void HandlerPO::HandleBeams(std::vector<Beam> &beams, double sinZenith)
         complex jp10 = J_phased[1][0], jp11 = J_phased[1][1];
         double jp00r=real(jp00),jp00i=imag(jp00),jp01r=real(jp01),jp01i=imag(jp01);
         double jp10r=real(jp10),jp10i=imag(jp10),jp11r=real(jp11),jp11i=imag(jp11);
+
+        if (pole.active()) {
+            const auto& direction = m_sphere.directions[0][m_sphere.nZenith];
+            const auto& basis = m_sphere.vf[0][m_sphere.nZenith];
+            ReciprocalPoleFields::Path path;
+            if (!isExternal) Tracks::RecoverTrack(beam, m_particle->nFacets, path);
+            const bool visible = !path.empty() && m_particle->facets[path.back()].in_normal.cz < 0;
+            auto& visibleField = pole.record(path, visible);
+            matrixC rotation(2, 2);
+            RotateJones(beam, info, basis, direction, rotation);
+            matrixC incident = beam.J * complex(1., 0.);
+            matrixC amplitude = rotation * incident;
+            const double sign = SurfaceOrientationSign(*m_particle, beam, info.normal);
+            const double delay = info.projLenght - DotProductD(direction, info.center);
+            for (size_t n = 0; n < pole.ratios().size(); ++n) {
+                // Geometric similarity at fixed physical wavelength. Evaluating at
+                // r*k on the reference polygon leaves one linear size factor outside.
+                const double r = pole.ratios()[n], k = m_waveIndex * r;
+                const complex factor = DiffractIncline(info, beam, direction, k)
+                    * exp_im(k * delay) * (r * sign);
+                ReciprocalPoleFields::Jones field;
+                for (int j = 0; j < 4; ++j) field[j] = amplitude[j/2][j%2] * factor;
+                pole.add(n, field, visibleField);
+            }
+        }
 
         std::string coherenceTrack;
         if (coherenceAudit.is_open() && !isExternal)
@@ -1751,6 +1782,8 @@ void HandlerPO::HandleBeams(std::vector<Beam> &beams, double sinZenith)
 #endif
         ++coherenceBeamIndex;
     }
+
+    if (pole.active()) pole.write();
 
     auto beam_loop_end = std::chrono::high_resolution_clock::now();
     g_time_beamLoop_us += std::chrono::duration<double, std::micro>(beam_loop_end - beam_loop_start).count();

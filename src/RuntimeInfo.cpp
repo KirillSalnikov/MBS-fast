@@ -114,6 +114,7 @@ bool IsExperimentalEnvironmentName(const std::string &name)
     static const char *const exact[] = {
         "MBS_DISABLE_TRACK_IDS", "MBS_FORCE_TRACK_IDS", "MBS_GPU_EPS1",
         "MBS_GPU_MULTI_K_FULL", "MBS_MONTE_SEED",
+        "MBS_RECIPROCAL_POLE_SCALES", "MBS_RECIPROCAL_POLE_FIELDS",
         "MBS_SHARED_GPU_EXPLICIT_SCALE", "MBS_SHARED_PIPELINE",
         "MBS_TRACE_CPU_PREFILTER_MARGIN", "MBS_TRACE_MIN_GAMMA"
     };

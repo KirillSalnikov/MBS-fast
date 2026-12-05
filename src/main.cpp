@@ -1814,6 +1814,14 @@ int RunCalculation(int argc, const char* argv[])
     const bool useGpu = config.useGpu;
     const bool useFft = config.useFft;
 
+    const bool poleFieldsRequested = std::getenv("MBS_RECIPROCAL_POLE_SCALES")
+        || std::getenv("MBS_RECIPROCAL_POLE_FIELDS");
+    if (poleFieldsRequested && (!args.IsCatched("fixed") || args.IsCatched("fullauto")
+            || useGpu || useFft || config.method != RunMethod::PhysicalOptics)) {
+        PrintCommandLineError("reciprocal pole fields require a fixed-orientation CPU PO calculation");
+        return 2;
+    }
+
     if (args.IsCatched("fullauto"))
     {
         try {
@@ -1845,6 +1853,10 @@ int RunCalculation(int argc, const char* argv[])
     if (mpi_rank == 0 && config.adaptive.loadedFromFile)
         std::cout << DescribeAdaptiveConvergenceLimits(config.adaptive);
 
+    if (poleFieldsRequested && mpi_size > 1) {
+        if (mpi_rank == 0) PrintCommandLineError("use one MPI rank for each reciprocal pole output file");
+        return 2;
+    }
     const RuntimeEnvironmentSnapshot runtimeEnvironment =
         QueryRuntimeEnvironmentSnapshot();
     if (!runtimeEnvironment.experimental.empty()

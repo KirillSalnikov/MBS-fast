@@ -23,6 +23,8 @@ against Maxwell's equations, and not a simultaneous 95% guarantee over a curve.
 [Краткие примеры HTML](docs/MINI_FULLAUTO_RU.html) ·
 [Complete reference](docs/MANUAL.md) · [Справочник](docs/MANUAL_RU.md)
 
+[Experimental CPU comparison at 180°: reciprocal ray paths, SciIce column, and IITM reference](benchmarks/reciprocal_pole/README.md)
+
 ## Build once
 
 Linux, GNU Make, a C++11 compiler and OpenMP are required. The CPU target also
