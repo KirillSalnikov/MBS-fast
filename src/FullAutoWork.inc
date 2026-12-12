@@ -59,6 +59,17 @@ class AdditionalWork {
     struct LeadingCoverage {int count=0;bool stopped=false;};
     std::map<std::tuple<int,int,int,double>,LeadingCoverage> leadingCoverage;
     std::map<int,std::unique_ptr<AdditionalWork>> phiWork;
+    // The physical command is unpruned whenever balanced correction is on
+    // (Engine::Calibrate sets balancedCorrection only with selectedCutoff off).
+    bool BalancedBoundedByPhysical()const{return e.balancedCorrection&&e.selectedCutoff=="off";}
+    std::map<Depth,Profile>::const_iterator PhysicalProfile(int depth,int paired)const{
+        auto profile=profiles.find(Depth{depth,paired,0});
+        if(profile==profiles.end())profile=profiles.find(Depth{depth,paired,2});
+        return profile;
+    }
+    bool HasBalancedProfile(int depth,int paired)const{
+        return profiles.count(Depth{depth,paired,1})||(BalancedBoundedByPhysical()&&PhysicalProfile(depth,paired)!=profiles.end());
+    }
     void NativeCost(WorkForecast& result,int count,int depth,int paired,size_t rows,int role,int offset)const{
         auto profile=profiles.find(Depth{depth,paired,role});
         // The off child runs the same physical command. Reuse its timings,
@@ -68,6 +79,13 @@ class AdditionalWork {
         // correction child trace the same rays. Prefer the role's own timings.
         if(profile==profiles.end()&&role==2&&e.balancedCorrection&&e.selectedCutoff=="off")
             profile=profiles.find(Depth{depth,paired,0});
+        // A balanced (pruned) child traces the same unpruned physical command
+        // and drops weak beams, so it never does more work. Before its first
+        // timing, price it with the unpruned profile at the same depths: an
+        // upper bound. Without it a row that first reaches the correction
+        // threshold leaves the round unpriced, and BoundRoundWork then grows
+        // one row per round to time the recipe (plan 02, stage B).
+        if(profile==profiles.end()&&role==1&&BalancedBoundedByPhysical())profile=PhysicalProfile(depth,paired);
         ++result.jobs;
         if(profile==profiles.end()){result.profiled=false;return;}
         const auto& p=profile->second;const double trace=count*p.trace;
@@ -101,7 +119,7 @@ class AdditionalWork {
         // used five legs; retain that estimate if paired balanced timings are
         // absent instead of silently treating their base work as free.
         for(int n:{count,m}){
-            if(paired&&!profiles.count(Depth{depth,paired,1})){
+            if(paired&&!HasBalancedProfile(depth,paired)){
                 NativeCost(result,n,depth,0,rows,1,offset);NativeCost(result,n,paired,0,rows,1,offset);
             }else NativeCost(result,n,depth,paired,rows,1,offset);
         }
