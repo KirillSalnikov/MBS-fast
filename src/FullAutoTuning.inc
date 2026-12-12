@@ -116,7 +116,10 @@ void TuneResources(const std::vector<double>& x){
         for(const auto& entry:speed)if(entry.first<=2*speed.front().first)gpus.push_back(entry.second);
     }else gpus=allowed;
     const auto selected=gpus;const int baselineThreads=workerThreads,baselineChunk=workerChunk;
-    const int cap=std::max(1,QueryRuntimeResourceSnapshot().physicalCores/int(selected.size()));
+    // With several workers per GPU each worker owns dispatchThreads cores; a
+    // larger thread candidate would oversubscribe the CPU the workers share.
+    int cap=std::max(1,QueryRuntimeResourceSnapshot().physicalCores/int(selected.size()));
+    if(dispatchThreads>0)cap=std::min(cap,dispatchThreads);
     gpus={selected.front()};auto baseline=DirectStage(n,seedSet,2,target,x,controls);
     reference=baseline[0].matrix;scale=pilotScale(baseline[0]);double best=baseline[0].seconds+baseline[1].seconds;int chosenThreads=workerThreads,chosenChunk=workerChunk;
     report<<"],\"resource_candidates\":[{\"threads\":"<<workerThreads<<",\"chunk\":"<<workerChunk<<",\"seconds\":"<<Number(best)<<",\"all16_difference\":0}";

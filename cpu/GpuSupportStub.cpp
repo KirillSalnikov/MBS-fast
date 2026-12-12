@@ -38,6 +38,14 @@ bool QueryVisibleGpuMemory(int,long long& freeBytes,long long& totalBytes,std::s
     freeBytes=totalBytes=0;error="CPU binary has no CUDA devices";return false;
 }
 
+bool QueryVisibleGpuMemoryTransient(int device,long long& freeBytes,long long& totalBytes,std::string& error){
+    return QueryVisibleGpuMemory(device,freeBytes,totalBytes,error);
+}
+
+bool VisibleGpuAllowsSharedProcesses(int){
+    return false;
+}
+
 std::string FormatGpuInfo(const GpuDeviceInfo &/*info*/)
 {
     return "CUDA unavailable in CPU MPI/OpenMP binary";

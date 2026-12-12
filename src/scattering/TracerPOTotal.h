@@ -21,6 +21,9 @@ public:
     unsigned int m_sobolOffset = 0;
     int m_pairedDepth = 0;
     std::vector<int> m_orientationPrefixCounts;
+    // --phi-subrules: smaller azimuth rules written from the same cells.
+    std::vector<int> m_phiSubrules;
+    bool m_phiSubrulesWritten = false;
 	bool m_analyticFacetAverage = false;
 	bool m_analyticFacetSamples = false;
 	bool m_analyticAzimuthGaussian = false;

@@ -2,6 +2,7 @@
 #include "BulletRosette.h"
 #include "ScatteringNonConvex.h"
 #include "PreparedReuse.h"
+#include "DevTimeline.h"
 #include "PreparedMemoryProfile.h"
 #include "HostMemoryReserve.h"
 #include "TracerPOTotal.h"
@@ -53,6 +54,7 @@
 #include <memory>
 #include <mutex>
 #include <sys/stat.h>
+#include <cerrno>
 
 #if defined(__GNUC__)
 #define MBS_MAYBE_UNUSED __attribute__((unused))
@@ -817,8 +819,9 @@ public:
             m_safeBytesPerOrientation, observedSafe);
         // Resident-device output has no host beam allocation. Do not learn a
         // misleading zero-cost estimate from those successful GPU chunks.
-        if(maximumBytes>static_cast<long long>(sizeof(PreparedOrientation)))
+        if(maximumBytes>static_cast<long long>(sizeof(PreparedOrientation))){
             PreparedMemoryProfile::Observe(m_profileKey,observedSafe,prepared.size());
+            m_lastObservedSafe=observedSafe;}
 
         // Only count initialized beam descriptors in the packet currently held
         // by the CUDA consumer. Reserve capacity and pointed-to allocations
@@ -854,6 +857,18 @@ public:
         return occupiedBytes;
     }
 
+    // Paired depth with deferred lower lists (lowerDeferred): the lower update
+    // above sees empty lists and learns nothing. Count those orientations as
+    // the eager copy did, with the size just learned from their upper lists,
+    // which is never smaller than a lower list of the same orientations. The
+    // memory profile keeps a maximum, so only its observation count changes,
+    // and it changes back to the count of the eager copy.
+    void ObserveDeferredLower(size_t count)
+    {
+        if (count && m_lastObservedSafe > 0)
+            PreparedMemoryProfile::Observe(m_profileKey, m_lastObservedSafe, count);
+    }
+
 private:
     long long PacketBudget(long long occupiedBytes) const
     {
@@ -865,6 +880,7 @@ private:
     long long m_safeBytesPerOrientation;
     std::string m_profileKey;
     bool m_reported = false;
+    long long m_lastObservedSafe = 0;
 };
 
 struct AutoFullThetaWorkKey
@@ -5992,6 +6008,7 @@ void TracerPOTotal::TraceWeightedOrientations(
     const std::vector<WeightedOrientation> &orientations,
     const std::string &label, double betaSym, double gammaSym)
 {
+    DevTimeline::Mark("t_begin");
     int nOrient = (int)orientations.size();
     if (nOrient <= 0)
         throw std::invalid_argument("orientation list must be non-empty");
@@ -6031,6 +6048,17 @@ void TracerPOTotal::TraceWeightedOrientations(
     }
     if(m_pairedDepth&&(m_particle->IsConcave()||m_particle->isAggregated||m_mpiSize!=1||computeNoShadow||m_analyticFacetSamples||m_analyticBackscatter||m_analyticAzimuthGaussian))
         throw std::runtime_error("paired-depth cache unsupported for this geometry/pruning/diagnostic mode; use independent traces");
+    m_phiSubrulesWritten=false;
+    if(!m_phiSubrules.empty()){
+        // RunConfig refuses the other options; these depend on run state.
+        if(m_mpiSize!=1||lastPrefix||m_pairedDepth||computeNoShadow||m_analyticBackscatter||m_analyticFacetSamples
+           ||m_analyticAzimuthGaussian||handlerPO->IsFftEnabled()||handlerPO->FftPhiFactor()>1)
+            throw std::runtime_error("--phi-subrules supports only one-rank unpaired native PO requests without FFT, prefixes, no-shadow or diagnostic outputs");
+        const int requestPhi=handlerPO->m_sphere.nAzimuth;
+        for(int rule:m_phiSubrules){const int stride=rule>0?requestPhi/rule:0;
+            if(rule<=0||rule>=requestPhi||requestPhi%rule!=0||(stride&(stride-1))!=0)
+                throw std::runtime_error("--phi-subrules does not divide this request's azimuth grid by a power of two");}
+    }
 
 
     std::unique_ptr<AnalyticBackscatter::ReturnControl> analyticControl;
@@ -6298,10 +6326,26 @@ void TracerPOTotal::TraceWeightedOrientations(
     const bool profileOrientation = m_profilePhases || EnvEnabled("MBS_ORIENTATION_TIMING");
     double controlSeconds=0.0,diffractionSeconds=0.0,residentTraceKernelSeconds=0.0;
     double pairedLowerDiffractionSeconds=0.0,memoryAccountingSeconds=0.0,progressReportSeconds=0.0;
+    // CUDA paired depth: orientations whose lower depth came from the shared
+    // pass and orientations that needed the separate lower pass.
+    long long pairedSharedOrientations=0,pairedSeparateOrientations=0;
     double consumerReleaseSeconds=0.0,producerReleaseSeconds=0.0,retireWaitSeconds=0.0;
     double analyticPackOverlapSeconds=0.0;size_t analyticPackOverlapChunks=0;
     double preparedWaitSeconds=0.0,producerWaitSeconds=0.0;
     const auto processingStarted=std::chrono::steady_clock::now();
+    DevTimeline::Mark("t_proc_begin");
+    // Paired depth: copy the lower-depth beams during the parallel preparation
+    // (the old behaviour) when a shared pass cannot use the upper beams in this
+    // request anyway, so the copy stays off the diffraction thread; otherwise
+    // fill them only for the rare batch that needs a separate lower pass.
+    // The conditions mirror sharePairedCpu and sharedLowerGpu in processBlock.
+    // MBS_PO_PAIRED_EAGER_COPY=1 always copies.
+    const bool pairedSeparateForced=EnvEnabled("MBS_PO_PAIRED_SEPARATE");
+    const bool sharedLowerPassPossible=handlerPO->IsGpuEnabled()
+        ?(handlerPO->isCoh&&!computeNoShadow&&!handlerPO->IsFftEnabled()&&!m_analyticFacetSamples&&!analyticControl
+          &&!pairedSeparateForced&&!EnvEnabled("MBS_GPU_OVERLAP_ANALYTIC_PACK"))
+        :!pairedSeparateForced;
+    const bool eagerLowerCopy=m_pairedDepth&&(EnvEnabled("MBS_PO_PAIRED_EAGER_COPY")||!sharedLowerPassPossible);
     double rotationCpuSeconds = 0.0;
     double traceCpuSeconds = 0.0;
     double prepareCpuSeconds = 0.0;
@@ -6552,6 +6596,9 @@ void TracerPOTotal::TraceWeightedOrientations(
             HandlerPO localHandler(&localParticle, &m_incidentLight,
                                    handlerPO->nTheta, m_scattering->m_wave);
             localHandler.ConfigureForThreadLocalPrepare(*handlerPO, localScatter);
+            // The shared lower subset below takes its forward extinction from
+            // the same pass that prepares the upper beams.
+            localHandler.m_pairedLowerDepth=m_pairedDepth;
 
             std::vector<Beam> localBeams;
             ReturnedBeams packed;
@@ -6721,8 +6768,16 @@ void TracerPOTotal::TraceWeightedOrientations(
                     else
                         localHandler.PrepareBeams(localBeams, weight, chunkPrepared[i]);
                     if(m_pairedDepth&&reusePrepared){auto& lower=block.lower[i];lower.sinZenith=weight;
-                        for(const auto& beam:chunkPrepared[i].beams)if(beam.nActs<=m_pairedDepth||beam.isExternal)lower.beams.push_back(beam);
-                        lower.extinctionOt=localHandler.ComputeForwardExtinctionOt(lower);}
+                        // Exactly PairedDepthSelect::Lower of the upper beams: the CPU
+                        // diffraction of these beams is shared by both depths below.
+                        // The beams are not copied here: the shared passes read the
+                        // upper beams, and a separate lower pass fills them first
+                        // (MaterializeLowerBeams). MBS_PO_PAIRED_EAGER_COPY=1 copies now.
+                        lower.lowerSharesUpper=true;lower.lowerDeferred=true;lower.beams.clear();
+                        if(eagerLowerCopy)MaterializeLowerBeams(chunkPrepared[i],lower,m_pairedDepth);
+                        // Summed over exactly these beams, in this order, while
+                        // the upper beams were prepared (PrepareBeamRange).
+                        lower.extinctionOt=localHandler.m_pairedLowerExtinctionOt;}
                     block.outputEnergies[i] = localHandler.m_outputEnergy - beforeOutput;
                 }
                 else
@@ -6817,6 +6872,8 @@ void TracerPOTotal::TraceWeightedOrientations(
         const auto started=std::chrono::steady_clock::now();
         if(m_pairedDepth)memoryChunks.Update(block.lower,"Paired depth",m_mpiRank);
         const auto occupied = memoryChunks.Update(block.prepared,"Orientation average",m_mpiRank,credit);
+        if(m_pairedDepth){size_t deferred=0;for(const auto& lower:block.lower)deferred+=lower.lowerDeferred;
+            memoryChunks.ObserveDeferredLower(deferred);}
         block.memoryAccounted=true;
         memoryAccountingSeconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
         return occupied;
@@ -6910,6 +6967,31 @@ void TracerPOTotal::TraceWeightedOrientations(
             ResidentFacetControl::Accumulate(reflection, shadow,
                 facetReflectionCells, facetShadowCells, prefixReflection, prefixShadow, collectPrefix);
         };
+        // Paired depth on the CPU: one diffraction pass per orientation gives
+        // both depths (docs/PAIRED_DEPTH_SHARED_PASS.md). The upper loop below
+        // collects the lower-depth sum of the orientations whose lower beam
+        // set is a filtered copy of the upper one; the others keep the
+        // separate lower pass. MBS_PO_PAIRED_SEPARATE=1 restores two passes.
+        const bool sharePairedCpu = m_pairedDepth && !block.residentFull
+            && !handlerPO->IsGpuEnabled() && !EnvEnabled("MBS_PO_PAIRED_SEPARATE");
+        std::unique_ptr<Arr2D> sharedLower;
+        if(sharePairedCpu){sharedLower.reset(new Arr2D(nAz+1,nZen+1,4,4));sharedLower->ClearArr();}
+        // The same on CUDA: a batch of the upper GPU loop whose orientations
+        // all have lowerSharesUpper is offered to the paired kernel, which
+        // adds the lower-depth sum to sharedLowerGpu; sharedGpu marks those
+        // orientations and the lower GPU loop skips them. Batches the kernel
+        // declines, diagnostics, FFT, no-shadow output and incoherent PO keep
+        // the two plain passes.
+        std::unique_ptr<Arr2D> sharedLowerGpu;
+        std::vector<char> sharedGpu;
+#ifdef USE_CUDA
+        if(m_pairedDepth && !block.residentFull && !block.residentLower && handlerPO->IsGpuEnabled() && handlerPO->isCoh
+            && !computeNoShadow && !handlerPO->IsFftEnabled() && !m_analyticFacetSamples && !analyticControl
+            && !EnvEnabled("MBS_PO_PAIRED_SEPARATE")){
+            sharedLowerGpu.reset(new Arr2D(nAz+1,nZen+1,4,4));sharedLowerGpu->ClearArr();
+            sharedGpu.assign(thisChunk,0);
+        }
+#endif
         if(block.residentFull){
             if (facetControl) {
                 if (!residentFacetControl)
@@ -7023,7 +7105,20 @@ void TracerPOTotal::TraceWeightedOrientations(
                     }
                 }
                 int gpuEnd = std::min(gpuStart + gpuBatchSize, thisChunk);
-                bool ok = handlerPO->IsFftEnabled()
+                bool ok = true, pairedUsed = false;
+#ifdef USE_CUDA
+                if(sharedLowerGpu){
+                    bool shareable=true;
+                    for(int i=gpuStart;i<gpuEnd&&shareable;++i)shareable=block.lower[i].lowerSharesUpper;
+                    if(shareable){
+                        ok=handlerPO->TryHandleOrientationsToLocalGpuPaired(chunkPrepared,gpuStart,gpuEnd-gpuStart,
+                            m_pairedDepth,localM,*sharedLowerGpu,pairedUsed);
+                        if(pairedUsed)for(int i=gpuStart;i<gpuEnd;++i)sharedGpu[i]=1;
+                    }
+                }
+#endif
+                if (ok && !pairedUsed)
+                    ok = handlerPO->IsFftEnabled()
                     ? handlerPO->HandleOrientationsToLocalGpuFftPhi(
                         chunkPrepared, gpuStart, gpuEnd - gpuStart,
                         localM, localM_ns)
@@ -7093,12 +7188,42 @@ void TracerPOTotal::TraceWeightedOrientations(
                     tmp2.ClearArr();
                     localJ_ns.push_back(tmp2);
                 }
+                // Lower-depth Mueller sum of this thread's shared orientations.
+                std::unique_ptr<Arr2D> localLower;
+                if(sharePairedCpu){localLower.reset(new Arr2D(nAz+1,nZen+1,4,4));localLower->ClearArr();}
 
                 #pragma omp for schedule(dynamic, 1)
                 for (int i = 0; i < thisChunk; ++i)
                 {
                     if(sampledIncoherent)sampledIncoherent->ClearArr();
-                    if (!chunkPrepared[i].beams.empty())
+                    const bool shareLower = sharePairedCpu && block.lower[i].lowerSharesUpper;
+                    if (chunkPrepared[i].beams.empty())
+                    {
+                    }
+                    else if (shareLower && handlerPO->isCoh)
+                    {
+                        // Field of the lower-depth beams, its Mueller matrix for
+                        // the lower depth, then the remaining beams are added to
+                        // the same field: the upper depth is formed further down
+                        // from the complete field, as in the single-depth case.
+                        handlerPO->HandleBeamsToLocal(chunkPrepared[i], localM, localJ, nullptr,
+                                                       PairedDepthSelect::Lower, m_pairedDepth);
+                        HandlerPO::AddToMuellerLocal(localJ, chunkPrepared[i].sinZenith, *localLower, nAz, nZen);
+                        handlerPO->HandleBeamsToLocal(chunkPrepared[i], localM, localJ, nullptr,
+                                                       PairedDepthSelect::Extra, m_pairedDepth);
+                    }
+                    else if (shareLower)
+                    {
+                        // Incoherent sum of per-beam Mueller matrices: the lower
+                        // beams go to the lower sum, the remaining beams to the
+                        // upper sum; the lower sum is added to the upper one
+                        // after the loop.
+                        handlerPO->HandleBeamsToLocal(chunkPrepared[i], *localLower, localJ, nullptr,
+                                                       PairedDepthSelect::Lower, m_pairedDepth);
+                        handlerPO->HandleBeamsToLocal(chunkPrepared[i], localM, localJ, nullptr,
+                                                       PairedDepthSelect::Extra, m_pairedDepth);
+                    }
+                    else
                         handlerPO->HandleBeamsToLocal(chunkPrepared[i], sampledIncoherent?*sampledIncoherent:localM, localJ,
                                                        handlerPO->isCoh ? &localJ_ns : nullptr);
                     // C is an intensity-valued orientation function. Sample it
@@ -7161,8 +7286,19 @@ void TracerPOTotal::TraceWeightedOrientations(
                     }
                 }
 
+                // Incoherent shared orientations: the upper sum is the lower
+                // sum plus the remaining beams collected in localM.
+                if(localLower && !handlerPO->isCoh)
+                    for (int p = 0; p < nAz; ++p)
+                        for (int t = 0; t <= nZen; ++t)
+                            localM.insert(p, t, (*localLower)(p, t));
+
                 #pragma omp critical
                 {
+                    if(localLower)
+                        for (int p = 0; p < nAz; ++p)
+                            for (int t = 0; t <= nZen; ++t)
+                                sharedLower->insert(p, t, (*localLower)(p, t));
                     if(facetControl)
                         for(size_t cell=0;cell<facetReflectionCells.size();++cell)
                         {facetReflectionCells[cell]+=localFacetRef[cell];facetShadowCells[cell]+=localFacetShadow[cell];
@@ -7186,10 +7322,24 @@ void TracerPOTotal::TraceWeightedOrientations(
             Arr2D lower(nAz+1,nZen+1,4,4),dummy(nAz+1,nZen+1,4,4);lower.ClearArr();dummy.ClearArr();
             if(handlerPO->IsGpuEnabled()){
                 const auto lowerStarted=std::chrono::steady_clock::now();
-                for(int start=0;start<thisChunk;){const int count=handlerPO->SelectGpuOrientationBatchSize(block.lower,start,thisChunk-start);
-                    if(!handlerPO->HandleOrientationsToLocalGpu(block.lower,start,count,lower,dummy))throw std::runtime_error("paired-depth GPU diffraction failed");
-                    start+=count;
-                    }
+                // Orientations already in sharedLowerGpu are skipped: the
+                // remaining ones are processed in runs of consecutive
+                // orientations, batched as before (one run of the whole
+                // chunk when nothing was shared).
+                int separate=0;
+                for(int run=0;run<thisChunk;){
+                    if(!sharedGpu.empty()&&sharedGpu[run]){++run;continue;}
+                    int runEnd=run;while(runEnd<thisChunk&&(sharedGpu.empty()||!sharedGpu[runEnd]))++runEnd;
+                    separate+=runEnd-run;
+                    for(int i=run;i<runEnd;++i)MaterializeLowerBeams(chunkPrepared[i],block.lower[i],m_pairedDepth);
+                    for(int start=run;start<runEnd;){const int count=handlerPO->SelectGpuOrientationBatchSize(block.lower,start,runEnd-start);
+                        if(!handlerPO->HandleOrientationsToLocalGpu(block.lower,start,count,lower,dummy))throw std::runtime_error("paired-depth GPU diffraction failed");
+                        start+=count;
+                        }
+                    run=runEnd;
+                }
+                if(sharedLowerGpu)for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)lower.insert(p,t,(*sharedLowerGpu)(p,t));
+                pairedSeparateOrientations+=separate;pairedSharedOrientations+=thisChunk-separate;
                 const double lowerSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-lowerStarted).count();
                 pairedLowerDiffractionSeconds+=lowerSeconds;diffractionSeconds+=lowerSeconds;
             }else{
@@ -7198,11 +7348,16 @@ void TracerPOTotal::TraceWeightedOrientations(
                     Arr2D local(nAz+1,nZen+1,4,4);local.ClearArr();std::vector<Arr2DC> fields;
                     Arr2DC field(nAz+1,nZen+1,2,2);field.ClearArr();fields.push_back(field);
                     #pragma omp for schedule(dynamic,1)
-                    for(int i=0;i<thisChunk;++i){handlerPO->HandleBeamsToLocal(block.lower[i],local,fields,nullptr);
+                    for(int i=0;i<thisChunk;++i){
+                        // Already in sharedLower from the upper loop.
+                        if(sharedLower&&block.lower[i].lowerSharesUpper)continue;
+                        MaterializeLowerBeams(chunkPrepared[i],block.lower[i],m_pairedDepth);
+                        handlerPO->HandleBeamsToLocal(block.lower[i],local,fields,nullptr);
                         HandlerPO::AddToMuellerLocal(fields,block.lower[i].sinZenith,local,nAz,nZen);fields[0].ClearArr();}
                     #pragma omp critical
                     {for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)lower.insert(p,t,local(p,t));}
                 }
+                if(sharedLower)for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)lower.insert(p,t,(*sharedLower)(p,t));
             }
             for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t){pairedMatrices->insert(p,t,lower(p,t));
                 if(collectPrefix)prefixLowerMatrices->insert(p,t,lower(p,t));}
@@ -7294,6 +7449,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                         if(m_pairedDepth){
                             block.residentLower.reset(new Arr2D(nAz+1,nZen+1,4,4));block.residentLower->ClearArr();
                             Arr2D lowerNS(nAz+1,nZen+1,4,4);lowerNS.ClearArr();
+                            for(int i=0;i<size;++i)MaterializeLowerBeams(block.prepared[i],block.lower[i],m_pairedDepth);
                             for(int first=0;first<size;){
                                 const int batch=handlerPO->SelectGpuOrientationBatchSize(block.lower,first,size-first);
                                 if(!handlerPO->HandleOrientationsToLocalGpu(block.lower,first,batch,*block.residentLower,lowerNS)){
@@ -7409,9 +7565,24 @@ void TracerPOTotal::TraceWeightedOrientations(
             {std::lock_guard<std::mutex> lock(mutex);stop=true;condition.notify_all();}
             producer.get();
         };
+        // Overlap needs several packets per request. A persistent worker
+        // remembers its memory profile and would otherwise prepare a request
+        // as one or two large packets, so the GPU waits for almost all of the
+        // tracing. Cap a packet at about 1/8 of the request, but keep at least
+        // 32 orientations per GPU batch. The memory bound still applies.
+        // MBSDEV_PIPELINE_PACKETS / MBSDEV_PIPELINE_MIN_CHUNK: development
+        // tuning only (no MBS_ prefix: not in run signatures); 1 packet
+        // restores the uncapped packets.
+        const int overlapPackets=EnvInt("MBSDEV_PIPELINE_PACKETS",8);
+        const int overlapMinimum=EnvInt("MBSDEV_PIPELINE_MIN_CHUNK",32);
+        const int overlapCap=std::max(overlapMinimum,(myEnd-myStart+overlapPackets-1)/overlapPackets);
+        const auto pipelineChunk=[&](int remaining,long long occupied=0)
+        {
+            return std::min(memoryChunks.Next(remaining,occupied),overlapCap);
+        };
         try
         {
-            int nextStart=myStart;const int initial=prefixBoundedChunk(nextStart,memoryChunks.Next(myEnd-nextStart));
+            int nextStart=myStart;const int initial=prefixBoundedChunk(nextStart,pipelineChunk(myEnd-nextStart));
             request(nextStart,initial);nextStart+=initial;
             double initialWait = 0.0, consumerSeconds = 0.0;
             size_t consumerPackets = 0;
@@ -7435,7 +7606,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 const long long occupied = accountPreparedBlock(*block, waitingForTrace);
                 const bool more=nextStart<myEnd;
                 const bool orderedFacet = more && orderedResidentFacet;
-                const int nextSize = more ? prefixBoundedChunk(nextStart,memoryChunks.Next(myEnd-nextStart,occupied)) : 0;
+                const int nextSize = more ? prefixBoundedChunk(nextStart,pipelineChunk(myEnd-nextStart,occupied)) : 0;
                 if(more && !orderedFacet)
                 {
                     request(nextStart,nextSize);nextStart+=nextSize;
@@ -7478,6 +7649,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         std::cout<<log.str()<<std::endl;AppendTextLog(log.str()+"\n");
     }
     const double processingWall=std::chrono::duration<double>(std::chrono::steady_clock::now()-processingStarted).count();
+    DevTimeline::Mark("t_proc_end");
 
     if(lastPrefix){
         if(prefixCollected!=lastPrefix)
@@ -7561,6 +7733,11 @@ void TracerPOTotal::TraceWeightedOrientations(
         if(!revision)throw std::runtime_error("cannot write paired-depth integral revision");
         std::cout<<"Paired depth "<<m_pairedDepth<<": "<<(handlerPO->isCoh?"coherent field":"incoherent per-beam Mueller sum")<<" recomputed from shared convex trace; "<<lowerName<<".dat"<<std::endl;
     }
+    // --phi-subrules: keep the mirrored cells before the facet correction
+    // below changes M in place. Each rule repeats that correction on its own
+    // subgrid with the same formulas and summation order as a request at N.
+    std::unique_ptr<Arr2D> phiSubruleCells;
+    if(!m_phiSubrules.empty())phiSubruleCells.reset(new Arr2D(handlerPO->M));
     std::vector<double> facetRawMeans,facetHybridMeans;
     if(facetControl)
     {
@@ -7709,6 +7886,10 @@ void TracerPOTotal::TraceWeightedOrientations(
                   << (handlerPO->IsGpuEnabled() ? "CUDA" : "OpenMP")
                   << "): " << phase2_total << " s" << std::endl;
         std::cout << "Total: " << phase1_total + phase2_total << " s" << std::endl;
+        if (m_pairedDepth && handlerPO->IsGpuEnabled())
+            std::cout << "Paired depth CUDA diffraction: shared pass orientations="
+                      << pairedSharedOrientations << " separate lower pass orientations="
+                      << pairedSeparateOrientations << std::endl;
         if (profileOrientation)
         {
             const double accounted = rotationCpuSeconds + traceCpuSeconds
@@ -7733,6 +7914,8 @@ void TracerPOTotal::TraceWeightedOrientations(
                 << "gpu_diffraction_including_packing\t" << diffractionSeconds << "\tstage_wall_sum\n"
                 << "gpu_diffraction_profile_version\t2\tversion\n"
                 << "gpu_paired_lower_diffraction_including_packing\t" << pairedLowerDiffractionSeconds << "\twall_subset_of_gpu_diffraction\n"
+                << "gpu_paired_shared_orientations\t" << pairedSharedOrientations << "\tcount\n"
+                << "gpu_paired_separate_orientations\t" << pairedSeparateOrientations << "\tcount\n"
                 << "gpu_resident_trace_kernel\t" << residentTraceKernelSeconds << "\tdevice_elapsed_subset_of_trace_prepare\n"
                 << "analytic_controls\t" << controlSeconds << "\tstage_wall_sum\n"
                 << "analytic_pack_overlap\t" << analyticPackOverlapSeconds << "\tshared_wall_subset_of_analytic_and_gpu_diffraction\n"
@@ -7753,7 +7936,18 @@ void TracerPOTotal::TraceWeightedOrientations(
                 << "beam_preparation\t" << prepareCpuSeconds << "\tsummed_cpu_wall\n";
             profile.flush();if(!profile)throw std::runtime_error("cannot write phase timings");
         }
+        // Development profiling only (see MBSDEV_COMMAND_LOG in FullAutoWorkers.inc).
+        if(const char* devLog=getenv("MBSDEV_COMMAND_LOG")){
+            const auto& reuse=PreparedReuse::Cache();
+            std::ofstream dev(devLog,std::ios::app);dev<<std::setprecision(6)
+                <<"#WORKER "<<m_resultDirName<<" orientations="<<nOrient<<" trace_prepare_s="<<phase1_total
+                <<" diffraction_s="<<phase2_total<<" rotation_cpu_s="<<rotationCpuSeconds<<" trace_cpu_s="<<traceCpuSeconds
+                <<" prepare_cpu_s="<<prepareCpuSeconds<<" reuse_key="<<(m_preparedReuseKey.empty()?0:1)
+                <<" reuse_hits="<<reuse.hits<<" reuse_misses="<<reuse.misses<<" reuse_entries="<<reuse.entries.size()<<" reuse_MiB="<<reuse.bytes/1048576.
+                <<" reuse_limit_MiB="<<reuse.limit/1048576.<<"\n";
+        }
 
+        DevTimeline::Mark("t_write_begin");
         m_handler->WriteTotalMatricesToFile(m_resultDirName);
         m_handler->WriteMatricesToFile(m_resultDirName, m_incomingEnergy);
 
@@ -7765,8 +7959,81 @@ void TracerPOTotal::TraceWeightedOrientations(
             std::swap(handlerPO->M, handlerPO->M_noshadow);
         }
 
+        if (phiSubruleCells)
+        {
+            // OUTPUT/BASE -> OUTPUT/phi_N/BASE.dat, _analytic_facets.tsv and
+            // _integrals.tsv: the files a separate request at N would write.
+            const size_t slash = m_resultDirName.rfind('/');
+            const std::string folder = slash == std::string::npos ? std::string(".") : m_resultDirName.substr(0, slash);
+            const std::string base = slash == std::string::npos ? m_resultDirName : m_resultDirName.substr(slash + 1);
+            const int requestAz = handlerPO->m_sphere.nAzimuth;
+            const double requestStep = handlerPO->m_sphere.azinuthStep;
+            const bool textReports = handlerPO->m_writeTextReports;
+            const auto restore = [&](){
+                handlerPO->m_sphere.nAzimuth = requestAz;
+                handlerPO->m_sphere.azinuthStep = requestStep;
+                handlerPO->m_writeTextReports = textReports;
+                handlerPO->m_quietIntegralLog = false;
+            };
+            for (int rule : m_phiSubrules)
+            {
+                const int stride = nAz / rule;
+                const std::string directory = folder + "/phi_" + std::to_string(rule);
+                if (mkdir(directory.c_str(), 0755) != 0 && errno != EEXIST)
+                    throw std::runtime_error("cannot create phi subrule folder '" + directory + "': " + std::strerror(errno));
+                std::string name = directory + "/" + base;
+                Arr2D rows(rule + 1, nZen + 1, 4, 4);
+                rows.ClearArr();
+                for (int p = 0; p < rule; ++p)
+                    for (int t = 0; t <= nZen; ++t)
+                        rows.replace(p, t, (*phiSubruleCells)(static_cast<unsigned>(p * stride), t));
+                if (facetControl)
+                {
+                    // Same expression as the request's own summary above:
+                    // the division by the rule count stays inside each term.
+                    std::ofstream file((name + "_analytic_facets.tsv").c_str());
+                    file << std::setprecision(17)
+                         << "theta_deg\traw_M11\treflection_mean\tshadow_mean\tsampled_reflection\tsampled_shadow\tresidual_mean\thybrid_M11\trefinement\tsetup_seconds\treflection_weight\tshadow_weight" << boundColumn;
+                    for (int t = 0; t < facetRows; ++t)
+                    {
+                        const auto known = facetControl->Mean(t);
+                        const double wr = facetWeights[t][0], ws = facetWeights[t][1];
+                        double raw = 0, ref = 0, shadow = 0;
+                        for (int p = 0; p < rule; ++p)
+                        {
+                            const size_t cell = static_cast<size_t>(p) * stride * facetRows + t;
+                            raw += rows(p, t, 0, 0) / rule; ref += facetReflectionCells[cell] / rule; shadow += facetShadowCells[cell] / rule;
+                            rows(p, t, 0, 0) += wr * (known.reflection - facetReflectionCells[cell])
+                                + (shadowOff ? 0 : ws * (known.shadow - facetShadowCells[cell]));
+                        }
+                        const double sampled = wr * ref + (shadowOff ? 0 : ws * shadow), mean = wr * known.reflection + (shadowOff ? 0 : ws * known.shadow);
+                        file << RadToDeg(facetTheta[t]) << '\t' << raw << '\t' << known.reflection << '\t'
+                             << (shadowOff ? 0 : known.shadow) << '\t' << ref << '\t' << (shadowOff ? 0 : shadow)
+                             << '\t' << raw - sampled << '\t' << raw + mean - sampled << '\t'
+                             << facetControl->RefinementError() << '\t' << facetSetupSeconds << '\t' << wr << '\t' << ws << '\t' << facetControl->RowRefinementError(t) << '\n';
+                    }
+                    file.flush();
+                    if (!file) throw std::runtime_error("cannot write phi subrule facet summary '" + name + "_analytic_facets.tsv'");
+                }
+                handlerPO->m_sphere.nAzimuth = rule;
+                handlerPO->m_sphere.azinuthStep = 2.0 * M_PI / rule;
+                handlerPO->m_writeTextReports = false;
+                handlerPO->m_quietIntegralLog = true;
+                handlerPO->M.Swap(rows);  // pointer exchange: no copy, cannot throw
+                try { handlerPO->WriteMatricesToFile(name, m_incomingEnergy); }
+                catch (...) { handlerPO->M.Swap(rows); restore(); throw; }
+                handlerPO->M.Swap(rows);
+                restore();
+            }
+            m_phiSubrulesWritten = true;
+            std::cout << "Phi subrules: " << m_phiSubrules.size() << " azimuth rules written from the same "
+                      << nAz << "-point cells under " << folder << "/phi_N" << std::endl;
+        }
+
+        DevTimeline::Mark("t_stats_begin");
         OutputStatisticsPO(timer, nOrient, m_resultDirName);
     }
+    DevTimeline::Mark("t_end");
 }
 
 double TracerPOTotal::TraceFromSobolVariablePhi(int nOrient, double betaSym,

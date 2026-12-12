@@ -59,6 +59,7 @@
 #endif
 #include "PreparedReuse.h"
 #include "TraceCachePolicy.h"
+#include "DevTimeline.h"
 #ifdef USE_CUDA
 #include "cuda/GpuTraceCapacity.h"
 #endif
@@ -517,6 +518,11 @@ void PrintVersion()
     std::cout << " fp32-diffraction-storage trace-geometry-fp64";
 #ifdef MBS_GPU_PHASE_DS
     std::cout << " phase-build-double-single phase-trig-double-single phase-trig-fallback-fp64 moments-double-single reduction-double-single";
+#if !defined(MBS_GPU_LOCAL_PHASE_EDGES) && !defined(MBS_GPU_DS_LEGACY_PHASE)
+    // Fused vertex-phase arithmetic (docs/DS_FUSED_PHASE.md); a distinct
+    // token keeps it from being bridged to checkpoints of the previous kernel.
+    std::cout << " vertex-phase-fused";
+#endif
 #elif defined(MBS_GPU_PHASE_FP32)
     std::cout << " phase-build-mixed phase-trig-fp32";
 #elif defined(MBS_GPU_PHASE_REDUCED)
@@ -1693,7 +1699,7 @@ AngleRange GetRange(const ArgPP &parser, const std::string &key,
 
 static std::string PreparedRecipe(const ArgPP& args,bool memoryProfile=false){
     // Observation coordinates and output destinations cannot affect a beam.
-    const std::set<std::string> omit={"o","close","log","no_text_reports","profile_phases","grid","tgrid","nphi","trace_cache_mb","po_prepare_threads","threads","chunk","orientation_pipeline","orientation_prefix_output",
+    const std::set<std::string> omit={"o","close","log","no_text_reports","profile_phases","grid","tgrid","nphi","trace_cache_mb","po_prepare_threads","threads","chunk","orientation_pipeline","orientation_prefix_output","phi_subrules",
         // These files/threads affect the control estimator after beam
         // preparation. In fullauto each angular packet has another weight
         // file; including its path discarded otherwise identical CPU traces.
@@ -1761,8 +1767,10 @@ int RunCalculation(int argc, const char* argv[])
     RunConfig config;
     try
     {
+        DevTimeline::Mark("m_parse_begin");
         args.Parse(argc, argv);
         config = RunConfig::FromCommandLine(args, defaultGpu, cudaCompiled);
+        DevTimeline::Mark("m_parse_end");
     }
     catch (const std::bad_alloc &)
     {
@@ -1802,7 +1810,10 @@ int RunCalculation(int argc, const char* argv[])
         persistentWorker, explicitCache, explicitCache ? args.GetIntValue("trace_cache_mb") : 0,
         resources.ramAvailableKb, hostBudget != nullptr, hostBudget ? std::atoll(hostBudget) : 0,
         traceBufferPool);
-    const long long cacheMb = cacheLimits.hostMiB;
+    // MBSDEV_TRACE_CACHE_MIB: development measurement of the host prepared-beam
+    // cache size only (no MBS_ prefix: not in run signatures).
+    const char* devCacheMib = std::getenv("MBSDEV_TRACE_CACHE_MIB");
+    const long long cacheMb = devCacheMib ? std::atoll(devCacheMib) : cacheLimits.hostMiB;
     PreparedReuse::Configure(size_t(cacheMb) * 1024 * 1024);
 #ifdef USE_CUDA
     GpuConvexQueue::SetCacheLimit(size_t(cacheLimits.gpuRawMiB) * 1024 * 1024);
@@ -1916,7 +1927,10 @@ int RunCalculation(int argc, const char* argv[])
     if (useGpu)
     {
         std::string gpuError;
-        if (!CheckGpuRuntime(gpuInfo, gpuError))
+        DevTimeline::Mark("m_gpu_check_begin");
+        const bool gpuReady = CheckGpuRuntime(gpuInfo, gpuError);
+        DevTimeline::Mark("m_gpu_check_end");
+        if (!gpuReady)
         {
             std::cerr << "ERROR: CUDA GPU backend is unavailable: "
                       << gpuError << "\n"
@@ -1973,8 +1987,10 @@ int RunCalculation(int argc, const char* argv[])
 
     // TODO: AggregateBuilder
 
+    DevTimeline::Mark("m_particle_begin");
     std::unique_ptr<Particle> particleOwner = CreateConfiguredParticle(args,refrIndex,wave,additionalSummary);
     Particle* particle = particleOwner.get();
+    DevTimeline::Mark("m_particle_end");
 
     additionalSummary += "\tRefractive index: " + to_string(re);
 
@@ -2996,6 +3012,7 @@ int RunCalculation(int argc, const char* argv[])
             tracer->m_haarAlpha = args.IsCatched("haar_alpha") || args.IsCatched("so3_rule");
             tracer->m_pairedDepth = args.IsCatched("paired_depth")?args.GetIntValue("paired_depth"):0;
             tracer->m_orientationPrefixCounts=config.orientationPrefixCounts;
+            tracer->m_phiSubrules=config.phiSubrules;
             tracer->m_haarMirrorAudit = args.IsCatched("haar_mirror_audit");
             tracer->m_haarRotationAudit = args.IsCatched("haar_rotation_audit")?args.GetStringValue("haar_rotation_audit"):"";
             tracer->m_sobolOffset = args.IsCatched("sobol_offset")
@@ -3419,7 +3436,11 @@ int RunCalculation(int argc, const char* argv[])
                         if (tgridEps <= 0) tgridEps = 0.05;
                         tracer->TraceAdaptiveTheta(std::max(64, nOrient), betaSym, gammaSym, tgridEps, 8, true);
                     }
+                    DevTimeline::Mark("m_trace_call");
                     tracer->TraceFromSobolSeed(nOrient, seed, betaSym, gammaSym);
+                    if (!tracer->m_phiSubrules.empty() && mpi_rank == 0 && !tracer->m_phiSubrulesWritten)
+                        throw std::runtime_error("--phi-subrules outputs were not written by this request path");
+                    DevTimeline::Mark("m_trace_return");
                 }
                 else if (useSobolRing)
                 {
@@ -3910,6 +3931,7 @@ static int RunWorkerService(int fd,const char* executable) {
     PersistentWorkerMemory::TrimPolicy trimPolicy;
     std::vector<std::string> request;
     while(WorkerProtocol::Receive(fd,request)&&!request.empty()) {
+        DevTimeline::Mark("w_recv");
         const bool streamRequest=request.front()==WorkerProtocol::MemoryStreamRequestTag();
         const bool memoryRequest=streamRequest||request.front()==WorkerProtocol::MemoryRequestTag();
         std::unique_ptr<WorkerMemoryStage::Request> memoryStage;
@@ -3962,7 +3984,9 @@ static int RunWorkerService(int fd,const char* executable) {
         std::vector<const char*> args{executable};for(size_t i=3;i<request.size();++i)args.push_back(request[i].c_str());
         args.push_back(nullptr);
         int rc=0;
+        DevTimeline::Mark("w_calc_begin");
         {WorkerMemoryStage::IdentityScope identity(memoryStage.get());rc=RunCalculation(int(args.size()-1),args.data());}
+        DevTimeline::Mark("w_calc_end");
 #if defined(__GLIBC__)
         // Physics objects have been destroyed. Keep a bounded amount of
         // reusable arena memory between short requests. Pressure still forces
@@ -3983,6 +4007,7 @@ static int RunWorkerService(int fd,const char* executable) {
         }
 #endif
         std::cout.flush();std::cerr.flush();fflush(nullptr);
+        DevTimeline::Mark("w_trimmed");
         if(memoryRequest){
             // Close the two references to stdout.log before unlinking the RAM
             // tree. Otherwise an idle persistent worker would retain its pages.
@@ -3998,10 +4023,12 @@ static int RunWorkerService(int fd,const char* executable) {
                     if(WorkerProtocol::RelativeFilePath(memoryLog))diagnostic.push_back({memoryLog,std::string("ERROR: ")+error.what()+"\n"});
                     memoryStage.reset();WorkerProtocol::ReplyMemoryStreamSmall(fd,collectStatus,diagnostic);break;
                 }
+                DevTimeline::Mark("w_collected");
                 bool sent=false;
                 try{sent=WorkerProtocol::ReplyMemoryStream(fd,rc,files,[&](const WorkerProtocol::StreamFile& file,const WorkerProtocol::StreamWriter& writer){memoryStage->StreamFile(file.path,writer);});}
                 catch(const std::exception&){sent=false;} // A partial frame cannot receive a second status/diagnostic frame.
-                memoryStage.reset();if(!sent||rc!=0)break;continue;
+                DevTimeline::Mark("w_replied");
+                memoryStage.reset();DevTimeline::Mark("w_stage_freed");if(!sent||rc!=0)break;continue;
             }
             int replyCode=rc;std::vector<WorkerProtocol::File> files;
             try{files=memoryStage->Collect();}

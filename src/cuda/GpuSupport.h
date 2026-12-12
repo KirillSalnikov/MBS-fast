@@ -32,4 +32,6 @@ bool QueryActiveGpuMemory(long long &freeBytes, long long &totalBytes,
                           std::string &error);
 int VisibleGpuDeviceCount();
 bool QueryVisibleGpuMemory(int device,long long& freeBytes,long long& totalBytes,std::string& error);
+bool QueryVisibleGpuMemoryTransient(int device,long long& freeBytes,long long& totalBytes,std::string& error);
+bool VisibleGpuAllowsSharedProcesses(int device);
 std::string FormatGpuInfo(const GpuDeviceInfo &info);

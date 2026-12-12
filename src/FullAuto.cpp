@@ -1,6 +1,7 @@
 #include "OrientationPrefixCounts.h"
 #include "FullAutoBinaryProfile.h"
 #include "FullAutoRoundPath.h"
+#include "DevTimeline.h"
 #include <memory>
 #include <functional>
 #include <exception>
@@ -904,13 +905,115 @@ struct Engine {
                     "explicit MBS_HOST_MEM_BUDGET_MB exceeds per-worker shared RAM budget or is invalid");}
         }
     }
+    // Default number of worker processes per GPU for CUDA PO when
+    // --fullauto-gpu-workers is not given: 2 where the machine has room, else 1.
+    // Two workers share the card: one traces on the CPU while the other's
+    // diffraction runs on the GPU, and the many small calibration requests
+    // overlap. Measured on an RTX 4070 Laptop with 8 physical cores (README
+    // column at 5%): median 44 s against 68 s with one worker, answers equal to
+    // GPU rounding. Every request is the same independent job either way; only
+    // its placement changes. Anything set by hand (thread pools, placement,
+    // memory limits, automatic GPU selection) keeps one worker, as before, and
+    // so do bullets, droxtals and joined rosettes. A new run decides from the machine as it is at the
+    // start and stores the decision in its result folder; a resumed run (also a
+    // compatible resume with a newer binary) reads it back, so the run identity
+    // (which contains the thread count) is repeated.
+    int AutomaticGpuWorkers(const std::vector<int>& devices,int& threadsPerWorker){
+        threadsPerWorker=0;
+        std::ostringstream report;report<<"{\"policy\":\"auto\"";
+        auto finish=[&](int workers,const std::string& reason){
+            report<<",\"workers_per_gpu\":"<<workers<<",\"threads_per_worker\":"<<threadsPerWorker<<",\"reason\":"<<Quoted(reason)<<"}";
+            automaticGpuWorkersReport=report.str();return workers;};
+        // The decision file is a plain file of the result folder. After a depth
+        // promotion Init runs again while the run's in-memory store is active,
+        // which would hide it, so look at the disk directly.
+        PhysicalStorageScope physical;
+        const std::string path=root+"/gpu_workers_auto_v1.txt",header="workers_per_gpu threads_per_worker";
+        auto readSaved=[&](int& threads){
+            std::istringstream saved(Read(path));std::string line;int workers=0;threads=-1;
+            Require(std::getline(saved,line)&&line==header&&bool(saved>>workers>>threads)&&(workers==1||workers==2)&&threads>=0,"invalid "+path);
+            if(workers>1)Require(threads>0&&size_t(threads)*gpus.size()*2<=size_t(FullAutoPreparation::AllowedPhysicalCores()),
+                "the two GPU workers saved in this result folder exceed the allowed physical CPU cores; resume with the CPU affinity of the first run");
+            return workers;};
+        // A compatible resume keeps the first run's decision; Init then applies
+        // it like the dispatch overrides that compatible resume allows.
+        if(args.IsCatched("fullauto_resume_compatible")){
+            if(!Exists(path))return finish(1,"--fullauto-resume-compatible of a run without an automatic decision");
+            int threads=0;const int workers=readSaved(threads);threadsPerWorker=threads;
+            return finish(workers,"decision saved in this result folder (compatible resume)");
+        }
+        // Explicit settings: these depend only on the command and environment,
+        // which a resume must repeat anyway, so nothing is stored for them.
+        for(const char* key:{"threads","po_prepare_threads","analytic_mean_threads","fullauto_dispatch_threads",
+                "fullauto_dispatch_gpus","fullauto_dispatch_pipeline"})
+            if(args.IsCatched(key))return finish(1,std::string("--")+key+" given");
+        for(const char* name:{"MBS_GPU_MEM_FRACTION","MBS_HOST_MEM_BUDGET_MB"}){
+            const char* value=getenv(name);if(value&&*value)return finish(1,std::string(name)+" is set");}
+        if(autoGpus)return finish(1,"--fullauto-gpus auto");
+        // Bullets, droxtals and joined rosettes can use GPU tracing paths that
+        // run only with one worker per GPU (packet-hybrid tracing,
+        // PacketTracingCandidate, tiled phi pilots). Keep them on one worker.
+        const bool gpuTracingShape=args.IsCatched("rosette_joined")||(args.IsCatched("p")&&(args.GetIntValue("p")==2||args.GetIntValue("p")==4)
+            &&!args.IsCatched("incoh")&&config.refractiveImag==0&&tracePolicy=="auto");
+        if(gpuTracingShape)return finish(1,"particle that may use one-worker GPU tracing (bullet, droxtal, joined rosette)");
+        Require(devices.size()==gpus.size(),"GPU device list mismatch");
+        if(Exists(path)){
+            int threads=0;const int workers=readSaved(threads);threadsPerWorker=threads;
+            return finish(workers,"decision saved in this result folder");
+        }
+        // A folder with a run but without a saved decision was started without
+        // this rule; keep its single worker.
+        if(Exists(root+"/configuration.txt")||Exists(root+"/memory_storage_v1.txt"))
+            return finish(1,"existing result folder without an automatic decision");
+        auto decide=[&](int workers,const std::string& reason){
+            Atomic(path,header+"\n"+Number(workers)+" "+Number(threadsPerWorker)+"\n");return finish(workers,reason);};
+        const int allowed=FullAutoPreparation::AllowedPhysicalCores(),slots=int(gpus.size())*2;
+        report<<",\"allowed_physical_cores\":"<<allowed<<",\"gpus\":"<<gpus.size();
+        if(slots>8)return decide(1,"more than four GPUs selected");
+        // Measured: 2 x 4 threads on 8 cores. One worker gained nothing from 8
+        // threads over 4, so a worker gets at most 8.
+        const int threads=std::min(8,allowed/slots);
+        if(threads<4)return decide(1,"fewer than 4 physical cores per worker");
+        // fullauto gives each worker 65% of the available RAM divided by the
+        // number of workers (hostBudgetMb); keep at least 2 GiB each.
+        const long long availableMib=QueryRuntimeResourceSnapshot().ramAvailableKb/1024;
+        report<<",\"ram_available_mib\":"<<availableMib;
+        if(availableMib*65/100/slots<2048)return decide(1,"less than 2 GiB host memory budget per worker");
+        // Each worker sizes its GPU batches from 0.44 of the free memory it sees
+        // (0.88 shared by two), so a large particle gets smaller batches, not a
+        // failure. Require a card of 8 GB class and one that no other job holds:
+        // upstream left this mode off by default because extra workers only add
+        // contention on a GPU that other calculations already use.
+        report<<",\"devices\":[";
+        for(size_t i=0;i<devices.size();++i){
+            long long freeBytes=0,totalBytes=0;std::string error;
+            // Exclusive-process mode would refuse the second worker's context.
+            const bool shared=VisibleGpuAllowsSharedProcesses(devices[i]);
+            const bool ok=shared&&QueryVisibleGpuMemoryTransient(devices[i],freeBytes,totalBytes,error);
+            report<<(i?",":"")<<"{\"device\":"<<Quoted(gpus[i])<<",\"shared_compute_mode\":"<<(shared?"true":"false")
+                <<",\"total_mib\":"<<totalBytes/1048576<<",\"free_mib\":"<<freeBytes/1048576<<"}";
+            const std::string problem=!shared?"GPU not in the default (shared) compute mode"
+                :!ok?"GPU memory query failed: "+error
+                :totalBytes<7680LL*1048576?"GPU with less than 7.5 GiB of memory"
+                :(freeBytes<4096LL*1048576||freeBytes<totalBytes/2)?"GPU memory held by other work (less than half or 4 GiB free)":"";
+            if(!problem.empty()){report<<"]";return decide(1,problem);}
+        }
+        report<<"]";threadsPerWorker=threads;
+        return decide(2,"enough physical cores, host memory and free GPU memory");
+    }
     std::string WorkerIdentity(const std::string& gpu)const{
         return exe+"\n"+gpu+"\n"+Number(hostBudgetMb)+"\n"+Number(WorkersOnGpu(gpu))+"\n"+Number(WorkerGpuFraction(gpu));
     }
     void ConfigureWorkerEnvironment(const std::string& gpu)const{
         if(config.useGpu){setenv("CUDA_VISIBLE_DEVICES",gpu.c_str(),1);unsetenv("MBS_GPU_DEVICE");
             if(WorkersOnGpu(gpu)>1&&(!getenv("MBS_GPU_MEM_FRACTION")||!*getenv("MBS_GPU_MEM_FRACTION")))
-                setenv("MBS_GPU_MEM_FRACTION",Number(WorkerGpuFraction(gpu)).c_str(),1);}
+                setenv("MBS_GPU_MEM_FRACTION",Number(WorkerGpuFraction(gpu)).c_str(),1);
+            // A CUDA worker's OpenMP team runs short packing regions between GPU
+            // calls while its own tracing threads do the CPU work. Spinning idle
+            // team threads took about a third of all worker CPU and slowed the
+            // tracing threads on a busy machine; sleeping threads change no result.
+            // An explicit user setting is kept.
+            if(!getenv("OMP_WAIT_POLICY"))setenv("OMP_WAIT_POLICY","PASSIVE",1);}
         if(!getenv("MBS_HOST_MEM_BUDGET_MB"))setenv("MBS_HOST_MEM_BUDGET_MB",Number(hostBudgetMb).c_str(),1);
     }
     std::string WorkerResourceFields(const std::string& gpu)const{
@@ -1025,6 +1128,9 @@ struct Engine {
     int maxTheta=2147483647,stablePasses=1,minPhi=1,maxPhi=2147483647;
     int prepareThreadCap=1;std::map<std::string,FullAutoPreparation::Profile> preparationProfiles;
     int workerThreads=4,workerChunk=0,analyticMeanThreads=1;long long hostBudgetMb=0;
+    // Workers per GPU chosen by AutomaticGpuWorkers (1 when it was not used) and
+    // its report, recorded once the result folder's storage is configured.
+    int automaticGpuWorkers=1;std::string automaticGpuWorkersReport;
     std::string resourcePolicy="auto",rotationPolicy="auto",cutoffPolicy="auto",selectedCutoff="requested";
     bool cutoffUpgrade=false;
     bool tuneCutoffs=false,autoGpus=false;int rotationBeta=1,rotationGamma=1;double rotationError=0,cutoffError=0;
@@ -1099,7 +1205,10 @@ struct Engine {
                 ||event=="worker_dispatch_summary"||event=="prefix_assembly_profile"||event=="work_queue_lookahead"
                 ||(event=="parameter_snapshot"&&(payload.find("orientation_progress.json")!=std::string::npos
                     ||payload.find("execution_progress.json")!=std::string::npos));
-            if(noisy){const auto previous=memoryLogTimes.find(event);const double now=Seconds();
+            // MBSDEV_LOG_ALL=1 keeps every event for profiling; it changes no decision.
+            // The name deliberately lacks the MBS_ prefix, so it stays out of run signatures.
+            static const bool logAll=[]{const char* v=getenv("MBSDEV_LOG_ALL");return v&&std::string(v)=="1";}();
+            if(noisy&&!logAll){const auto previous=memoryLogTimes.find(event);const double now=Seconds();
                 if(previous!=memoryLogTimes.end()&&now-previous->second<10)return;memoryLogTimes[event]=now;}
         }
         if(!journal.is_open()){
@@ -1218,7 +1327,12 @@ struct Engine {
         coherent=!go&&!args.IsCatched("incoh");
         nonconvexGeometry=nonconvex;depthSharing=DepthSharingRequested();
         fixedPhi=args.IsCatched("nphi")?args.GetIntValue("nphi"):(args.IsCatched("grid")?args.GetIntValue("grid",args.GetArgNumber("grid")-2):0);
-        fixedPipeline=args.IsCatched("orientation_pipeline");kernel.pipeline=fixedPipeline;
+        // CUDA PO starts from the orientation pipeline (CPU tracing overlaps GPU
+        // diffraction; its two host packets share the same memory budget).
+        // Kernel calibration still times the plain layout and can select it;
+        // when its soft budget ends early the default is kept, so the default
+        // is what most short runs use. A resumed run restores its saved layout.
+        fixedPipeline=args.IsCatched("orientation_pipeline");kernel.pipeline=fixedPipeline||(config.useGpu&&!go);
         if(const char* v=getenv("MBS_GPU_BLOCK")){int n=std::atoi(v);Require(std::string(v)==std::to_string(n)&&(n==64||n==128||n==256),"MBS_GPU_BLOCK must be 64, 128 or 256");kernel.block=n;fixedBlock=true;}
         if(const char* v=getenv("MBS_GPU_WARP_BEAMS")){Require(std::string(v)=="0"||std::string(v)=="1","MBS_GPU_WARP_BEAMS must be 0 or 1");kernel.warp=std::string(v)=="1"?"warp":"thread";fixedWarp=true;}
         if(args.IsCatched("analytic_mean_cache"))requestedMeanCache=args.GetStringValue("analytic_mean_cache");
@@ -1384,11 +1498,12 @@ struct Engine {
         // refinement gives the same values for every requested subset; a
         // large reference grid no longer forces a cold calculation of all rows.
         sharedMeans=controls;
+        std::vector<int> gpuDevices; // visible device index of each entry of gpus
         if(config.useGpu){int count=VisibleGpuDeviceCount();Require(count>0,"no visible CUDA GPU");
             std::vector<std::string> visible;const char* env=getenv("CUDA_VISIBLE_DEVICES");if(env){std::istringstream f(env);std::string v;while(std::getline(f,v,','))visible.push_back(v);}
             std::string list=args.IsCatched("fullauto_gpus")?args.GetStringValue("fullauto_gpus"):"0";autoGpus=list=="auto";if(autoGpus){list="";for(int i=0;i<std::min(count,8);++i)list+=(i?",":"")+std::to_string(i);}
             std::istringstream f(list);std::string v;std::set<int> used;
-            while(std::getline(f,v,',')){size_t pos=0;int id=std::stoi(v,&pos);Require(pos==v.size()&&id>=0&&id<count&&used.insert(id).second,"invalid/duplicate visible GPU index");gpus.push_back(visible.empty()?v:visible.at(id));}
+            while(std::getline(f,v,',')){size_t pos=0;int id=std::stoi(v,&pos);Require(pos==v.size()&&id>=0&&id<count&&used.insert(id).second,"invalid/duplicate visible GPU index");gpus.push_back(visible.empty()?v:visible.at(id));gpuDevices.push_back(id);}
         Require(!gpus.empty(),"empty GPU list");
         if(args.IsCatched("fullauto_dispatch_gpus")){
             Require(args.IsCatched("fullauto_resume_compatible"),"dispatch override requires --fullauto-resume-compatible and an existing checkpoint");
@@ -1397,12 +1512,28 @@ struct Engine {
             Require(!dispatchGpus.empty()&&dispatchGpus.size()<=8,"dispatch GPU list must contain 1..8 worker slots");
         }
         }else{Require(!args.IsCatched("fullauto_gpus")&&!args.IsCatched("fullauto_dispatch_gpus"),"GPU list requires CUDA backend");gpus.assign(size_t(Int("fullauto_cpu_workers",1)),"");}
-        const int gpuWorkers=Int("fullauto_gpu_workers",1);
+        int gpuWorkers=Int("fullauto_gpu_workers",1);
         Require(gpuWorkers==1||gpuWorkers==2||gpuWorkers==4,"fullauto GPU workers must be 1, 2 or 4");
         if(args.IsCatched("fullauto_gpu_workers")){
             Require(config.useGpu&&!go,"fullauto GPU workers require CUDA physical optics");
             Require(dispatchGpus.empty()&&!args.IsCatched("fullauto_resume_compatible"),
                 "GPU workers conflict with compatible dispatch overrides");
+        }
+        int automaticIdentityThreads=0;
+        if(!args.IsCatched("fullauto_gpu_workers")&&config.useGpu&&!go){
+            int threads=0;automaticGpuWorkers=AutomaticGpuWorkers(gpuDevices,threads);
+            if(automaticGpuWorkers>1&&args.IsCatched("fullauto_resume_compatible")){
+                // The run identity keeps the first run's threads per worker. Its
+                // two-worker layout is repeated as a dispatch override unless the
+                // command gives its own (--fullauto-dispatch-gpus/-threads).
+                automaticIdentityThreads=threads;
+                if(dispatchGpus.empty()){
+                    if(!dispatchThreads)dispatchThreads=threads;
+                    for(const auto& gpu:gpus)for(int slot=0;slot<2;++slot)dispatchGpus.push_back(gpu);
+                    Require(size_t(dispatchThreads)*dispatchGpus.size()<=size_t(FullAutoPreparation::AllowedPhysicalCores()),
+                        "GPU workers exceed allowed physical CPU cores; reduce workers/threads or widen CPU affinity");
+                }
+            }else if(automaticGpuWorkers>1){gpuWorkers=2;dispatchThreads=threads;}
         }
         if(gpuWorkers>1){
             Require(!autoGpus&&dispatchGpus.empty()&&!args.IsCatched("fullauto_resume_compatible"),
@@ -1415,6 +1546,7 @@ struct Engine {
         }
         workerThreads=config.threads>0?config.threads:std::max(1,std::min(16,QueryRuntimeResourceSnapshot().physicalCores/int(gpus.size())));
         if(gpuWorkers>1)workerThreads=dispatchThreads;
+        if(automaticIdentityThreads>0)workerThreads=automaticIdentityThreads;
         // A shared mean cache has one CPU owner per controller, not per GPU.
         // Reserve the selected GPUs' share of host cores for its independent
         // theta rows. Small GPU-pilot thread tuning must not shrink this pool.
@@ -1505,6 +1637,9 @@ struct Engine {
         fingerprint<<FormatRuntimeEnvironmentReport(opticalEnvironment);
         char host[256]={};Require(gethostname(host,sizeof(host)-1)==0,"cannot determine host identity");
         fingerprint<<"host="<<host<<"\nthreads="<<workerThreads<<"\nanalytic_mean_threads="<<analyticMeanThreads<<'\n';
+        // Only the automatic two-worker layout adds a line, so single-worker
+        // identities stay as they were (compatible resume compares them).
+        if(automaticGpuWorkers>1)fingerprint<<"automatic_gpu_workers="<<automaticGpuWorkers<<'\n';
         const char* visible=getenv("CUDA_VISIBLE_DEVICES");fingerprint<<"visible="<<(visible?visible:"")<<'\n';
         for(const auto& gpu:gpus)fingerprint<<"gpu="<<gpu<<'\n';
         if(capNonconvexDepth)fingerprint<<"\nnonconvex-finite-ceiling-12";
@@ -1867,9 +2002,15 @@ struct Engine {
         return FullAutoScheduling::ShortPacketCandidate(rows,false);
 #endif
     }
+    // Pipeline workers now cap every packet at 1/8 of the request themselves
+    // (TracerPOTotal.cpp, "Overlap needs several packets per request"). The
+    // narrow-packet trial below validates on 2048-orientation pilots, where that
+    // cap (256) is already below both candidate sizes (512/1024): its baseline
+    // and candidate would run identical packets, so it could only add work.
+    static constexpr bool WorkerCapsPipelinePackets=true;
     int ShortPacketChunk(const Job& job)const{
         const int cap=ShortPacketCandidate(job.inputAngles.size());
-        if(shortPacketVerifying||shortPacketPolicy=="off"||!config.useGpu||go||!kernel.pipeline||resourcePolicy!="auto"||!FullAutoScheduling::ShortPacket(job.inputAngles.size(),job.phi,job.count,workerChunk,args.IsCatched("chunk"),cap))return 0;
+        if(WorkerCapsPipelinePackets||shortPacketVerifying||shortPacketPolicy=="off"||!config.useGpu||go||!kernel.pipeline||resourcePolicy!="auto"||!FullAutoScheduling::ShortPacket(job.inputAngles.size(),job.phi,job.count,workerChunk,args.IsCatched("chunk"),cap))return 0;
         return cap; // cap the adaptive memory chunk; never bypass its memory guard
     }
     static double PacketIntegralDifference(const std::string& first,const std::string& second){
@@ -3158,6 +3299,8 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
     if(controller->config.useGpu&&controller->coherent&&controller->compatibleHash.empty())
         controller->Record(controller->root+"/coherent_cuda_planning_v1.txt","1\n");
     controller->RecordFinalChecksPolicy();
+    if(!controller->automaticGpuWorkersReport.empty())
+        controller->Record(controller->root+"/gpu_workers_decision.json",controller->automaticGpuWorkersReport);
     controller->Record(controller->root+"/worker_output_policy.json",
         "{\"policy\":\"no-duplicate-worker-text-v1\",\"new_workers_only\":true,"
         "\"omitted\":[\"*_log.txt\",\"*_out.txt\"],\"stdout_preserved\":true,"

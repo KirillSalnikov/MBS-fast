@@ -12,10 +12,13 @@ int main(int argc,char**argv){try{
  Job job;e.SetSampling(job,4096,71,e.target,e.theta,false);job.weightHash=Hash("");
  if(std::find(command.begin(),command.end(),"--paired-depth")!=command.end())job.pairedDepth=std::stoi(value("--paired-depth"));
 #ifdef MBS_GPU_FP32
- Require(e.ShortPacketChunk(job)==512,"float cap not selected");
+ Require(e.ShortPacketCandidate(job.inputAngles.size())==512,"float cap not selected");
 #else
- Require(e.ShortPacketChunk(job)==(job.inputAngles.size()<=8?512:1024),"double packet cap incorrect");
+ Require(e.ShortPacketCandidate(job.inputAngles.size())==(job.inputAngles.size()<=8?512:1024),"double packet cap incorrect");
 #endif
+ // Pipeline workers cap every packet at 1/8 of the request themselves, so the
+ // narrow-packet trial is not scheduled; the validation itself still works.
+ Require(e.ShortPacketChunk(job)==0,"narrow-packet trial scheduled although workers cap pipeline packets");
  const bool accepted=e.VerifyShortPacketChunk(job,command);const auto history=Read(e.root+"/fullauto_history.jsonl");
  Require(e.VerifyShortPacketChunk(job,command)==accepted,"cached decision changed");Require(Read(e.root+"/fullauto_history.jsonl")==history,"cached decision launched work");
  Require(history.find("short_packet_validation")!=std::string::npos,"validation not logged");

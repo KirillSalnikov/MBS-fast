@@ -2029,7 +2029,11 @@ void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrienta
         }
     }
 
-    out.extinctionOt = ComputeForwardExtinctionOt(out);
+    if (m_pairedLowerDepth > 0)
+        out.extinctionOt = ForwardExtinctionOt<true>(
+            out, m_pairedLowerDepth, &m_pairedLowerExtinctionOt);
+    else
+        out.extinctionOt = ComputeForwardExtinctionOt(out);
     m_extinctionCrossSectionOt += out.extinctionOt;
     m_hasExtinctionOt = true;
     m_outputEnergy += localEnergy;
@@ -2051,8 +2055,20 @@ void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrienta
 double HandlerPO::ComputeForwardExtinctionOt(
     const PreparedOrientation &prepared) const
 {
+    return ForwardExtinctionOt<false>(prepared, 0, nullptr);
+}
+
+template<bool Paired>
+double HandlerPO::ForwardExtinctionOt(
+    const PreparedOrientation &prepared, int lowerDepth,
+    double *lowerExtinction) const
+{
     complex f00(0.0, 0.0), f01(0.0, 0.0);
     complex f10(0.0, 0.0), f11(0.0, 0.0);
+    // Lower-depth subset sums (Paired only). Each beam adds exactly the
+    // same term as to f00/f11, in the same order as a separate pass over
+    // the subset would (PairedDepthSelect::Lower keeps the upper order).
+    complex l00(0.0, 0.0), l11(0.0, 0.0);
 
     const double cos_t = 1.0;
     const double cp = 1.0;
@@ -2068,6 +2084,8 @@ double HandlerPO::ComputeForwardExtinctionOt(
     {
         if (m_otPhaseAverage && !pb.isExternal)
             continue;
+        const bool inLower = Paired
+            && (pb.nActs <= lowerDepth || pb.isExternal);
         if (!pb.edgeData.valid && pb.fallback)
         {
             const matrixC amplitude = ApplyPreparedFallback(
@@ -2075,8 +2093,15 @@ double HandlerPO::ComputeForwardExtinctionOt(
             const double reference = pb.isExternal
                 ? pb.opticalPath : m_otFarReferencePath;
             const complex phase = exp_im(-m_waveIndex * reference);
-            f00 += amplitude[0][0] * phase;
-            f11 += amplitude[1][1] * phase;
+            const complex a00 = amplitude[0][0] * phase;
+            const complex a11 = amplitude[1][1] * phase;
+            f00 += a00;
+            f11 += a11;
+            if (Paired && inLower)
+            {
+                l00 += a00;
+                l11 += a11;
+            }
             continue;
         }
         if (!pb.edgeData.valid
@@ -2214,10 +2239,11 @@ double HandlerPO::ComputeForwardExtinctionOt(
         const double jp10r = pb.jp10r, jp10i = pb.jp10i;
         const double jp11r = pb.jp11r, jp11i = pb.jp11i;
 
-        f00 += complex(sr00r * jp00r - sr00i * jp00i
-                       + sr01r * jp10r - sr01i * jp10i,
-                       sr00r * jp00i + sr00i * jp00r
-                       + sr01r * jp10i + sr01i * jp10r);
+        const complex a00(sr00r * jp00r - sr00i * jp00i
+                          + sr01r * jp10r - sr01i * jp10i,
+                          sr00r * jp00i + sr00i * jp00r
+                          + sr01r * jp10i + sr01i * jp10r);
+        f00 += a00;
         f01 += complex(sr00r * jp01r - sr00i * jp01i
                        + sr01r * jp11r - sr01i * jp11i,
                        sr00r * jp01i + sr00i * jp01r
@@ -2226,10 +2252,16 @@ double HandlerPO::ComputeForwardExtinctionOt(
                        + sr11r * jp10r - sr11i * jp10i,
                        sr10r * jp00i + sr10i * jp00r
                        + sr11r * jp10i + sr11i * jp10r);
-        f11 += complex(sr10r * jp01r - sr10i * jp01i
-                       + sr11r * jp11r - sr11i * jp11i,
-                       sr10r * jp01i + sr10i * jp01r
-                       + sr11r * jp11i + sr11i * jp11r);
+        const complex a11(sr10r * jp01r - sr10i * jp01i
+                          + sr11r * jp11r - sr11i * jp11i,
+                          sr10r * jp01i + sr10i * jp01r
+                          + sr11r * jp11i + sr11i * jp11r);
+        f11 += a11;
+        if (Paired && inLower)
+        {
+            l00 += a00;
+            l11 += a11;
+        }
     }
 
     // Canonical optical-theorem amplitude: this is the object-centered
@@ -2237,18 +2269,24 @@ double HandlerPO::ComputeForwardExtinctionOt(
     // far-screen field amplitude.  Therefore the physical default is Im(S).
     // --ot_ping is kept only to reproduce legacy files where the reported
     // forward amplitude still carried an exp(i k (r-z)) far-reference phase.
-    const complex forward = f00 + f11;
-    double forwardExtinctionAmplitude = imag(forward);
-    if (m_otPingDistance != 0.0)
+    const auto extinction = [&](const complex &s00, const complex &s11)
     {
-        const double phase = 2.0 * m_waveIndex * m_otPingDistance;
-        double sn = 0.0, cs = 1.0;
-        fast_sincos(phase, sn, cs);
-        forwardExtinctionAmplitude = imag(forward) * cs - real(forward) * sn;
-    }
-    const double cext = m_wavelength * forwardExtinctionAmplitude
-        * prepared.sinZenith;
-    return std::isfinite(cext) ? cext : 0.0;
+        const complex forward = s00 + s11;
+        double forwardExtinctionAmplitude = imag(forward);
+        if (m_otPingDistance != 0.0)
+        {
+            const double phase = 2.0 * m_waveIndex * m_otPingDistance;
+            double sn = 0.0, cs = 1.0;
+            fast_sincos(phase, sn, cs);
+            forwardExtinctionAmplitude = imag(forward) * cs - real(forward) * sn;
+        }
+        const double cext = m_wavelength * forwardExtinctionAmplitude
+            * prepared.sinZenith;
+        return std::isfinite(cext) ? cext : 0.0;
+    };
+    if (Paired && lowerExtinction)
+        *lowerExtinction = extinction(l00, l11);
+    return extinction(f00, f11);
 }
 
 double HandlerPO::ComputeForwardExtinctionOtScaled(
@@ -2830,7 +2868,9 @@ void HandlerPO::DiffractAtThetas(const PreparedOrientation &prepared,
 void HandlerPO::HandleBeamsToLocal(const PreparedOrientation &prepared,
                                     Arr2D &localM,
                                     std::vector<Arr2DC> &localJ,
-                                    std::vector<Arr2DC> *localJ_noshadow)
+                                    std::vector<Arr2DC> *localJ_noshadow,
+                                    PairedDepthSelect select,
+                                    int pairedDepth)
 {
     if (!ComputeNoShadow())
         localJ_noshadow = nullptr;
@@ -2909,6 +2949,13 @@ void HandlerPO::HandleBeamsToLocal(const PreparedOrientation &prepared,
 
     for (const PreparedBeam &pb : prepared.beams)
     {
+        if (select != PairedDepthSelect::All)
+        {
+            // Same rule as the tracer uses to build the lower-depth set.
+            const bool lowerBeam = pb.nActs <= pairedDepth || pb.isExternal;
+            if (lowerBeam != (select == PairedDepthSelect::Lower))
+                continue;
+        }
         const PreparedEdgeData &edgeData = pb.edgeData;
         double bdx = pb.bdx, bdy = pb.bdy, bdz = pb.bdz;
         double horAx = pb.horAx, horAy = pb.horAy, horAz = pb.horAz;

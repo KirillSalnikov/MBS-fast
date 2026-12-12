@@ -115,6 +115,8 @@ void HandlerPOTotal::WriteMatricesToFile(std::string &destName, double nrg)
     const std::string log = FormatIntegralCharacteristicsLog(
         characteristics, label);
     WriteIntegralCharacteristicsTsv(destName, label, characteristics);
+    if (m_quietIntegralLog)
+        return;
     if (m_writeTextReports) AppendIntegralCharacteristicsLog(destName, log);
     std::cerr << log;
     if (label == "full")

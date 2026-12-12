@@ -270,7 +270,40 @@ struct PreparedOrientation
     std::vector<PreparedBeam> beams;
     double sinZenith;  // weight for this orientation
     double extinctionOt = 0.0;
+    // Set on the lower orientation of a paired-depth request when its beams
+    // are exactly the upper orientation's beams with nActs <= paired depth or
+    // isExternal, in the same order (PairedDepthSelect::Lower of the upper
+    // set). The diffraction of those beams can then be shared by both depths.
+    bool lowerSharesUpper = false;
+    // With lowerSharesUpper: the beams are not copied yet (beams is empty).
+    // A separate lower-depth pass fills them from the upper orientation with
+    // MaterializeLowerBeams first; the shared passes read the upper beams.
+    bool lowerDeferred = false;
 };
+
+/// Fill a deferred lower orientation (lowerDeferred) with the beams of its upper
+/// orientation that have nActs <= depth or are external, in the same order:
+/// exactly the list the preparation used to copy. Does nothing otherwise.
+inline void MaterializeLowerBeams(const PreparedOrientation &upper,
+                                  PreparedOrientation &lower, int depth)
+{
+    if (!lower.lowerDeferred)
+        return;
+    size_t count = 0;
+    for (const auto &beam : upper.beams)
+        count += beam.nActs <= depth || beam.isExternal;
+    lower.beams.clear();
+    lower.beams.reserve(count);
+    for (const auto &beam : upper.beams)
+        if (beam.nActs <= depth || beam.isExternal)
+            lower.beams.push_back(beam);
+    lower.lowerDeferred = false;
+}
+
+/// Which beams of a prepared orientation HandleBeamsToLocal processes.
+/// Lower and Extra split the set at a paired reflection depth: Lower keeps
+/// beams with nActs <= depth and the external (shadow) beam, Extra the rest.
+enum class PairedDepthSelect { All, Lower, Extra };
 
 #ifdef USE_CUDA
 // Same-thread hooks surround only the existing pure CPU packing loop. CUDA
@@ -314,6 +347,12 @@ public:
                       PreparedOrientation &out);
     void PrepareBeams(ReturnedBeams &beams, double sinZenith, PreparedOrientation &out);
     double ComputeForwardExtinctionOt(const PreparedOrientation &prepared) const;
+    /// Paired depth: PrepareBeams also sums the forward extinction of the
+    /// lower-depth subset (beams with nActs <= m_pairedLowerDepth and external
+    /// beams), in the same beam order as a separate pass over that subset.
+    /// The result is left in m_pairedLowerExtinctionOt. 0 disables it.
+    int m_pairedLowerDepth = 0;
+    double m_pairedLowerExtinctionOt = 0.0;
 #ifdef USE_CUDA
     // Native-request boundary only, before producers start. Frees capacity
     // retained by the opt-in bounded resident path; legacy TLS is untouched.
@@ -339,10 +378,15 @@ public:
     /// Process prepared beams into a LOCAL Mueller accumulator.
     /// Thread-safe: reads only from handler's immutable data (sphere, wave constants)
     /// and writes only to the provided localM.
+    /// With select != All only the chosen part of the beams is processed and
+    /// accumulated; the caller combines the parts (fields add up coherently,
+    /// per-beam Mueller sums add up incoherently).
     void HandleBeamsToLocal(const PreparedOrientation &prepared,
                             Arr2D &localM,
                             std::vector<Arr2DC> &localJ,
-                            std::vector<Arr2DC> *localJ_noshadow = nullptr);
+                            std::vector<Arr2DC> *localJ_noshadow = nullptr,
+                            PairedDepthSelect select = PairedDepthSelect::All,
+                            int pairedDepth = 0);
     bool HandleBeamsToLocalGpu(const PreparedOrientation &prepared,
                                Arr2D &localM,
                                Arr2D &localM_noshadow);
@@ -361,6 +405,15 @@ public:
     // Once used=true, a failure is fatal: callers must not repeat the batch.
     bool TryHandleOrientationsWithPackingWork(const std::vector<PreparedOrientation>&prepared,
         Arr2D&localM,Arr2D&localM_noshadow,GpuPackingWork&work,bool&used);
+    /// Paired-depth shared pass (docs/PAIRED_DEPTH_SHARED_PASS.md): one CUDA
+    /// kernel over the upper-depth orientations [start, start+count) adds the
+    /// upper Mueller matrix to localM and the matrix of the lower-depth beams
+    /// (nActs <= pairedDepth or isExternal) to localLower. Coherent PO,
+    /// single device, no no-shadow output, no FFT, beam4+8 thread layout only.
+    /// Unsupported batches return true with used=false and leave both
+    /// accumulators intact; the caller then runs the two plain passes.
+    bool TryHandleOrientationsToLocalGpuPaired(const std::vector<PreparedOrientation> &prepared,
+        int start, int count, int pairedDepth, Arr2D &localM, Arr2D &localLower, bool &used);
 #endif
     bool HandleOrientationsToLocalGpuOnDevice(
                                       const std::vector<PreparedOrientation> &prepared,
@@ -544,5 +597,10 @@ public:
 private:
     template<class Range>
     void PrepareBeamRange(Range &beams, double sinZenith, PreparedOrientation &out);
+    /// Body of ComputeForwardExtinctionOt. Paired=true also accumulates the
+    /// lower-depth subset into *lowerExtinction (same terms, same order).
+    template<bool Paired>
+    double ForwardExtinctionOt(const PreparedOrientation &prepared, int lowerDepth,
+                               double *lowerExtinction) const;
     void WriteGroupMatrices(Arr2D &matrices, const std::string &name);
 };

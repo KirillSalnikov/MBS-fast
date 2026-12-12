@@ -80,6 +80,17 @@ GPU_PHASE_DEFINES += -DMBS_GPU_LOCAL_PHASE_EDGES
 GPU_PHASE_SUFFIX := $(GPU_PHASE_SUFFIX)_local_edges
 endif
 
+# Double-single vertex-phase arithmetic: fused (default) or legacy (the
+# general two-word operators used before; kept for A/B comparisons).
+GPU_DS_PHASE ?= fused
+ifeq ($(filter fused legacy,$(GPU_DS_PHASE)),)
+$(error GPU_DS_PHASE must be fused or legacy)
+endif
+ifeq ($(GPU_DS_PHASE)/$(GPU_PHASE_TRIG),legacy/double_single)
+GPU_PHASE_DEFINES += -DMBS_GPU_DS_LEGACY_PHASE
+GPU_PHASE_SUFFIX := $(GPU_PHASE_SUFFIX)_legacy_phase
+endif
+
 FAST_SUFFIX := $(if $(filter 1,$(GPU_FAST_MATH)),_fast,)
 MPI_SUFFIX := $(if $(filter 1,$(USE_MPI)),_mpi,)
 LTO_SUFFIX := $(if $(filter 1,$(GPU_LTO)),_lto,)
@@ -210,6 +221,11 @@ float_ds:
 
 fp32_ds: float_ds
 
+# The double-single profile with the previous vertex-phase arithmetic, under
+# its own binary name, for A/B comparisons with the fused default.
+float_ds_legacy:
+	$(MAKE) GPU_PRECISION=float GPU_PHASE_TRIG=double_single GPU_DS_PHASE=legacy GPU_FAST_MATH=0 TARGET=bin/mbs_po_gpu_float_ds_legacy all
+
 float_reduced:
 	$(MAKE) GPU_PRECISION=float GPU_PHASE_TRIG=reduced GPU_FAST_MATH=0 TARGET=bin/mbs_po_gpu_float_reduced all
 
@@ -254,7 +270,7 @@ double_debug:
 clean:
 	rm -rf build bin
 
-.PHONY: float_ds fp32_ds all cuda_check float float_consumer float_reduced double float_fast double_fast fp32 fp32_consumer fp32_reduced fp64 fp32_fast fp64_fast \
+.PHONY: float_ds fp32_ds float_ds_legacy all cuda_check float float_consumer float_reduced double float_fast double_fast fp32 fp32_consumer fp32_reduced fp64 fp32_fast fp64_fast \
 	precision_matrix double_fast_mpi float_debug double_debug clean
 
 -include $(DEPS)

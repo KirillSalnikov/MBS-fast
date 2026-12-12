@@ -372,8 +372,9 @@ bool HandlerPO::HandleResidentConvexGpu(const GpuConvexQueue::Input* inputs,
         ||!alloc.make(matrix,mCount,true)||(ComputeNoShadow()&&!alloc.make(matrixNS,mCount,true)))return false;
     const auto copy=[](void* dst,const void* src,size_t bytes){return cudaMemcpy(dst,src,bytes,cudaMemcpyHostToDevice)==cudaSuccess;};
     std::vector<GpuReal> hw(weights.begin(),weights.end()),hst(nZen+1),hct(nZen+1),hsp(nAz),hcp(nAz),hvf(gridCount*3);
-    for(int t=0;t<=nZen;++t){const GpuReal theta=gpu_theta(m_sphere,t);hst[t]=sin(theta);hct[t]=cos(theta);}
-    for(int p=0;p<nAz;++p){const GpuReal phi=p*m_sphere.azinuthStep;hsp[p]=sin(phi);hcp[p]=cos(phi);
+    // Sine and cosine of the unrounded angles, rounded once (see GpuDiffraction.cu).
+    for(int t=0;t<=nZen;++t){const double theta=gpu_theta(m_sphere,t);hst[t]=GpuReal(sin(theta));hct[t]=GpuReal(cos(theta));}
+    for(int p=0;p<nAz;++p){const double phi=p*m_sphere.azinuthStep;hsp[p]=GpuReal(sin(phi));hcp[p]=GpuReal(cos(phi));
         for(int t=0;t<=nZen;++t){const size_t g=size_t(p)*(nZen+1)+t;const auto& v=m_sphere.vf[p][t];
             hvf[3*g]=v.x;hvf[3*g+1]=v.y;hvf[3*g+2]=v.z;}}
     if(!copy(w,hw.data(),count*sizeof(GpuReal))||!copy(st,hst.data(),hst.size()*sizeof(GpuReal))

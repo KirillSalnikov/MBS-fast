@@ -42,7 +42,9 @@ int main(int argc,const char* argv[]){try{
     Require(FullAutoOptionPolicy("fullauto_dispatch_threads")==FullAutoOptionPolicy("fullauto_gpus"),"dispatch threads leaked into native physics");
     e.dispatchThreads=0;
     Job shortJob;shortJob.count=8192;shortJob.phi=64;shortJob.inputAngles.resize(7);e.kernel.pipeline=true;
-    Require(e.ShortPacketChunk(shortJob)==512,"very narrow native packet was not capped");
+    // Pipeline workers cap every packet at 1/8 of the request themselves; the
+    // narrow-packet trial is retired (FullAuto.cpp, WorkerCapsPipelinePackets).
+    Require(e.ShortPacketChunk(shortJob)==0,"narrow-packet trial scheduled although workers cap pipeline packets");
     e.workerChunk=512;Require(e.ShortPacketChunk(shortJob)==0,"existing candidate cap was revalidated");e.workerChunk=0;
     e.resourcePolicy="off";Require(e.ShortPacketChunk(shortJob)==0,"disabled resource policy was overridden");e.resourcePolicy="auto";
     shortJob.inputAngles.resize(44);Require(e.ShortPacketChunk(shortJob)==0,"wide packet chunk changed");

@@ -3,6 +3,8 @@
 #include "GpuAnalyticFacet.h"
 
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <sstream>
 
 #ifdef USE_CUDA
@@ -25,6 +27,29 @@ bool EvaluateAnalyticAzimuthGaussianGpu(
     const std::vector<double>&,const std::vector<double>&,int,
     std::vector<double>&,std::vector<double>&,
     std::vector<AnalyticAzimuthGaussian::Values>*) { return false; }
+#endif
+
+#ifdef USE_CUDA
+// cudaGetDeviceProperties fills every attribute of a device and takes
+// milliseconds; a persistent fullauto worker asked for it on every request.
+// Device properties cannot change while a process runs, so keep each device's
+// first successful answer. Free memory is still queried on every call.
+static cudaError_t CachedDeviceProperties(cudaDeviceProp &prop, int device)
+{
+    static std::mutex mutex;
+    static std::map<int, cudaDeviceProp> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto found = cache.find(device);
+    if (found != cache.end())
+    {
+        prop = found->second;
+        return cudaSuccess;
+    }
+    const cudaError_t err = cudaGetDeviceProperties(&prop, device);
+    if (err == cudaSuccess)
+        cache.emplace(device, prop);
+    return err;
+}
 #endif
 
 bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
@@ -64,7 +89,7 @@ bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
     for (int index = 0; index < count; ++index)
     {
         cudaDeviceProp visibleProp;
-        err = cudaGetDeviceProperties(&visibleProp, index);
+        err = CachedDeviceProperties(visibleProp, index);
         if (err != cudaSuccess)
         {
             error = std::string("cudaGetDeviceProperties failed for device ")
@@ -81,7 +106,7 @@ bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
     }
 
     cudaDeviceProp prop;
-    err = cudaGetDeviceProperties(&prop, deviceId);
+    err = CachedDeviceProperties(prop, deviceId);
     if (err != cudaSuccess)
     {
         error = std::string("cudaGetDeviceProperties failed: ") + cudaGetErrorString(err);
@@ -93,6 +118,22 @@ bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
     {
         error = std::string("cudaSetDevice failed: ") + cudaGetErrorString(err);
         return false;
+    }
+    // Development experiment: how the host thread waits for the GPU
+    // (MBSDEV_GPU_SYNC=spin|yield|blocking; unset keeps the CUDA default,
+    // which spins when there are more CPU cores than GPUs).
+    if (const char *sync = std::getenv("MBSDEV_GPU_SYNC"))
+    {
+        const std::string mode(sync);
+        const unsigned flags = mode == "blocking" ? cudaDeviceScheduleBlockingSync
+            : mode == "yield" ? cudaDeviceScheduleYield
+            : mode == "spin" ? cudaDeviceScheduleSpin : cudaDeviceScheduleAuto;
+        err = cudaSetDeviceFlags(flags);
+        if (err != cudaSuccess)
+        {
+            error = std::string("cudaSetDeviceFlags failed: ") + cudaGetErrorString(err);
+            return false;
+        }
     }
 
     GpuProcessLock processLock(deviceId);
@@ -174,6 +215,38 @@ bool QueryVisibleGpuMemory(int device,long long& freeBytes,long long& totalBytes
     size_t freeValue=0,totalValue=0;const auto result=cudaMemGetInfo(&freeValue,&totalValue);cudaSetDevice(previous);
     if(result!=cudaSuccess){error=cudaGetErrorString(result);return false;}
     freeBytes=freeValue;totalBytes=totalValue;error.clear();return true;
+#endif
+}
+
+// Same as QueryVisibleGpuMemory, for a process that holds no CUDA state yet
+// (the fullauto controller before it starts workers): reading free memory
+// creates a CUDA context, which would otherwise keep a few hundred MiB of the
+// card for the whole run, and on an exclusive-process GPU would lock the
+// workers out. The context is destroyed again here. The previous device is
+// not selected again: since CUDA 12 cudaSetDevice creates that device's
+// context at once.
+bool QueryVisibleGpuMemoryTransient(int device,long long& freeBytes,long long& totalBytes,std::string& error){
+#ifndef USE_CUDA
+    (void)device;freeBytes=totalBytes=0;error="CUDA support is not compiled";return false;
+#else
+    const auto selected=cudaSetDevice(device);
+    if(selected!=cudaSuccess){error=cudaGetErrorString(selected);return false;}
+    size_t freeValue=0,totalValue=0;const auto result=cudaMemGetInfo(&freeValue,&totalValue);
+    cudaDeviceReset();
+    if(result!=cudaSuccess){error=cudaGetErrorString(result);return false;}
+    freeBytes=freeValue;totalBytes=totalValue;error.clear();return true;
+#endif
+}
+
+// True when several processes may use the device at once (the default compute
+// mode). Exclusive-process and prohibited modes refuse a second worker. Reads a
+// device attribute only, so no CUDA context is created.
+bool VisibleGpuAllowsSharedProcesses(int device){
+#ifndef USE_CUDA
+    (void)device;return false;
+#else
+    int mode=-1;
+    return cudaDeviceGetAttribute(&mode,cudaDevAttrComputeMode,device)==cudaSuccess&&mode==cudaComputeModeDefault;
 #endif
 }
 

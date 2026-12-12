@@ -9,6 +9,7 @@
 #include <immintrin.h>
 #endif
 #include <type_traits>
+#include <utility>
 
 static_assert(std::is_trivially_copyable<complex>::value,
 	          "packed matrix accumulation requires a trivial complex type");
@@ -74,6 +75,13 @@ public:
 	Arr2D operator=(const Arr2D &);
 	Arr2D operator+=(const Arr2D &);
 	Arr2D operator*(double);
+	/// Exchanges storage and dimensions with another array: no copy, cannot throw.
+	void Swap(Arr2D &other)
+	{
+		std::swap(this->N, other.N); std::swap(this->M, other.M);
+		std::swap(this->n, other.n); std::swap(this->m, other.m);
+		std::swap(this->ptr, other.ptr);
+	}
 
 	/**
 	@brief The function clears all elements of all matrixes in the array.		

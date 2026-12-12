@@ -425,6 +425,9 @@ public:
     bool m_otPhaseAverage = false;
     std::string m_integralSummary;
     bool m_writeTextReports = true; // Human-readable duplicates; numeric products stay enabled.
+    // Extra outputs of one request (--phi-subrules) keep the console log and
+    // the run's integral summary to the request's own result.
+    bool m_quietIntegralLog = false;
 
     std::ofstream *betaFile = nullptr;
     int m_fixedItr = -1;

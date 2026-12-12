@@ -1,5 +1,6 @@
 #include "RunConfig.h"
 #include "OrientationPrefixCounts.h"
+#include "PhiSubrules.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1309,6 +1310,22 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
         if(config.orientationPrefixCounts.size()>1&&(args.IsCatched("paired_depth")||
            args.IsCatched("analytic_facet_average")||args.IsCatched("incoh")))
             Fail("Multiple prefixes require coherent PO without paired depth or facet controls.","request a single prefix for this worker mode.");
+    }
+    if(args.IsCatched("phi_subrules")){
+        // Only the plain write path of TraceWeightedOrientations splits its
+        // azimuth cells. Every other output path refuses the option.
+        if(mode!=OrientationMode::SobolSeed||!args.IsCatched("haar_alpha")||
+           config.method!=RunMethod::PhysicalOptics||args.IsCatched("fullauto")||!args.IsCatched("nphi"))
+            Fail("--phi-subrules requires a native PO seeded Haar Sobol worker with explicit --phi-points.",
+                 "use --sobol-seed N SEED --haar-alpha --phi-points P.");
+        for(const char* key:{"paired_depth","orientation_prefix_output","analytic_backscatter","analytic_facet_samples",
+                             "analytic_azimuth_gaussian","noshadow_output","fft","fft_factor","fft_tolerance",
+                             "haar_mirror_audit","haar_rotation_audit","auto_tgrid","multigrid"})
+            if(args.IsCatched(key))
+                Fail("--phi-subrules cannot be combined with "+CliCanonicalFlag(key)+".",
+                     "run that request without --phi-subrules.");
+        try{config.phiSubrules=PhiSubrules(args.GetStringValue("phi_subrules"),IntValue(args,"nphi"));}
+        catch(const std::invalid_argument& error){Fail(error.what(),"list increasing counts N with --phi-points/N a power of two.");}
     }
     if(args.IsCatched("paired_depth")){
         RequirePositiveInt(args,"paired_depth");

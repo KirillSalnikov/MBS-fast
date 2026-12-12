@@ -93,6 +93,7 @@ struct RunConfig
     std::string cutoffProfile;
     AdaptiveConvergenceLimits adaptive;
     std::vector<int> orientationPrefixCounts;
+    std::vector<int> phiSubrules;
     std::vector<std::string> warnings;
 };
 

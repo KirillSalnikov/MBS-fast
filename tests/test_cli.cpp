@@ -1092,6 +1092,19 @@ int main()
     auto queueNoCache=localAuto;queueNoCache.insert(queueNoCache.end(),{"--fullauto-work-queue","on","--fullauto-angular-cache","off"});ExpectFailure("queue requires angle cache",queueNoCache,"requires --fullauto-angular-cache on");
     auto joint=std::vector<std::string>{"--method","po","--backend","cpu","--particle","1","1","1","--ri","1.3116","0","--wavelength-um","1","--max-reflections","4","--sobol-seed","64","11","--haar-alpha","--paired-depth","2"};
     ExpectSuccess("coherent depth sharing CLI",joint);joint.back()="4";ExpectFailure("paired depth must be lower",joint,"LOWER <");
+    // --phi-subrules: smaller azimuth rules from one request's cells. The
+    // request count divided by each rule must be a power of two.
+    const auto subrules=std::vector<std::string>{"--method","po","--backend","cpu","--particle","1","1","1","--ri","1.3116","0","--wavelength-um","1","--max-reflections","4","--sobol-seed","64","11","--haar-alpha","--phi-points","64"};
+    for(const std::string good:{"1,2,4,8,16,32","32","8"}){auto a=subrules;a.insert(a.end(),{"--phi-subrules",good});ExpectSuccess("phi subrules "+good,a);}
+    {auto a=subrules;a[a.size()-1]="48";a.insert(a.end(),{"--phi-subrules","3,6,12,24"});ExpectSuccess("phi subrules of 48",a);
+     a.back()="16";ExpectFailure("phi subrule stride not a power of two",a,"power of two");}
+    for(const std::string bad:{"64","0","3","8,4","2,,4","4,4","x"}){auto a=subrules;a.insert(a.end(),{"--phi-subrules",bad});ExpectFailure("invalid phi subrules "+bad,a,"--phi-subrules");}
+    for(const auto& extra:std::vector<std::vector<std::string>>{{"--paired-depth","2"},{"--orientation-prefix-output","8"},
+        {"--analytic-backscatter"},{"--no-shadow-output"},{"--haar-mirror-audit"}}){
+        auto a=subrules;a.insert(a.end(),extra.begin(),extra.end());a.insert(a.end(),{"--phi-subrules","2"});
+        ExpectFailure("phi subrules refuse "+extra[0],a,"--phi-subrules");}
+    {auto a=subrules;a.erase(a.end()-2,a.end());a.insert(a.end(),{"--phi-subrules","2"});ExpectFailure("phi subrules need explicit phi points",a,"--phi-points");}
+    {auto a=subrules;a.erase(std::find(a.begin(),a.end(),"--haar-alpha"));a.insert(a.end(),{"--phi-subrules","2"});ExpectFailure("phi subrules need Haar alpha",a,"--haar-alpha");}
     for(const std::string mode:{"auto","persistent","process"}){auto a=localAuto;a.insert(a.end(),{"--fullauto-workers",mode});ExpectSuccess("worker lifetime "+mode,a);}
     for(const std::string mode:{"auto","cpu","resident","hybrid"}){auto a=gpuAuto;a.insert(a.end(),{"--fullauto-trace-backend",mode});ExpectSuccessForBuild("GPU trace policy "+mode,a,false,true);}
     auto conflict=gpuAuto;conflict.insert(conflict.end(),{"--fullauto-trace-backend","resident","--po-trace-backend","hybrid"});ExpectFailureForBuild("conflicting trace choices",conflict,false,true,"conflicting explicit");
