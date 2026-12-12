@@ -7565,20 +7565,22 @@ void TracerPOTotal::TraceWeightedOrientations(
             {std::lock_guard<std::mutex> lock(mutex);stop=true;condition.notify_all();}
             producer.get();
         };
-        // Overlap needs several packets per request. A persistent worker
-        // remembers its memory profile and would otherwise prepare a request
-        // as one or two large packets, so the GPU waits for almost all of the
-        // tracing. Cap a packet at about 1/8 of the request, but keep at least
-        // 32 orientations per GPU batch. The memory bound still applies.
-        // MBSDEV_PIPELINE_PACKETS / MBSDEV_PIPELINE_MIN_CHUNK: development
-        // tuning only (no MBS_ prefix: not in run signatures); 1 packet
-        // restores the uncapped packets.
-        const int overlapPackets=EnvInt("MBSDEV_PIPELINE_PACKETS",8);
-        const int overlapMinimum=EnvInt("MBSDEV_PIPELINE_MIN_CHUNK",32);
-        const int overlapCap=std::max(overlapMinimum,(myEnd-myStart+overlapPackets-1)/overlapPackets);
+        // A persistent worker can start with a large saved memory allowance.
+        // Feed the first GPU batch early, then limit growth while CPU tracing
+        // is on the critical path. Keep deterministic prefix and RAM bounds.
+        const int overlapPackets=ReadEnvInt("MBSDEV_PIPELINE_PACKETS",8,1,4096);
+        const int overlapMinimum=ReadEnvInt("MBSDEV_PIPELINE_MIN_CHUNK",32,1,65536);
+        const int overlapCap=std::max(overlapMinimum,1+(myEnd-myStart-1)/overlapPackets);
+        const bool feed=EnvEnabled("MBS_GPU_STREAM_BEAMS") && !heavyRosette && !orderedResidentFacet;
+        const int firstTarget=std::max(overlapMinimum,4*preparationThreads);
+        int target=feed?std::min(firstTarget,overlapCap):overlapCap;
         const auto pipelineChunk=[&](int remaining,long long occupied=0)
         {
-            return std::min(memoryChunks.Next(remaining,occupied),overlapCap);
+            const int limit=std::min(memoryChunks.Next(remaining,occupied),target);
+            // Do not leave a handful of orientations for the last GPU launch.
+            if(feed && remaining>limit && remaining-limit<limit/2)
+                return remaining/2+remaining%2;
+            return limit;
         };
         try
         {
@@ -7601,9 +7603,19 @@ void TracerPOTotal::TraceWeightedOrientations(
                 // Otherwise both startup chunks use the unmeasured pilot size.
                 // Exclude the startup pilot: every consumer waits for packet one.
                 if (consumerPackets == 0) initialWait = preparedWaitSeconds;
-                const bool waitingForTrace = creditLivePacket && consumerPackets > 0 &&
+                const bool waitingForTrace = (creditLivePacket || feed) && consumerPackets > 0 &&
                     3.0 * (preparedWaitSeconds - initialWait) > consumerSeconds;
-                const long long occupied = accountPreparedBlock(*block, waitingForTrace);
+                const long long occupied = accountPreparedBlock(*block, creditLivePacket && waitingForTrace);
+                if(feed) {
+                    // Grow gradually. If the producer misses deadlines, avoid
+                    // ever larger bubbles and shorten the final draining phase.
+                    const int cap=std::min(512,overlapCap);
+                    const int floor=std::min(firstTarget,cap);
+                    if(waitingForTrace && consumerPackets>1)
+                        target=std::max(floor,std::min(target,128));
+                    else
+                        target=std::min(cap,std::max(floor,block->count+block->count/2));
+                }
                 const bool more=nextStart<myEnd;
                 const bool orderedFacet = more && orderedResidentFacet;
                 const int nextSize = more ? prefixBoundedChunk(nextStart,pipelineChunk(myEnd-nextStart,occupied)) : 0;
@@ -7611,10 +7623,10 @@ void TracerPOTotal::TraceWeightedOrientations(
                 {
                     request(nextStart,nextSize);nextStart+=nextSize;
                 }
-                const auto consumerStart = creditLivePacket ? std::chrono::steady_clock::now()
+                const auto consumerStart = (creditLivePacket || feed) ? std::chrono::steady_clock::now()
                                                            : std::chrono::steady_clock::time_point();
                 processBlock(*block);
-                if (creditLivePacket) {
+                if (creditLivePacket || feed) {
                     consumerSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - consumerStart).count();
                     ++consumerPackets;
                 }

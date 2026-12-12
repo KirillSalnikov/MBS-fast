@@ -249,7 +249,10 @@ void ExportMemoryPublic(bool force=false){
 }
 void MaybeMemoryCheckpoint(bool force=false){
     if(!memoryMode||checkpointInterval<=0)return;
-    if(!force&&Seconds()-memoryCheckpointAt<checkpointInterval)return;
+    // A queue can ask for the next safe handoff. This marker belongs to
+    // the scheduler, outside the in-memory file namespace and run identity.
+    const bool yield=!force && ::access((root+"/yield_after_checkpoint").c_str(),F_OK)==0;
+    if(!force&&!yield&&Seconds()-memoryCheckpointAt<checkpointInterval)return;
     // Called only on the controller thread between complete transactions.
     // A dispatched worker may still be running; its unfinished request has no
     // completion marker and will be recomputed after a restart.
@@ -262,6 +265,7 @@ void MaybeMemoryCheckpoint(bool force=false){
     Log("memory_checkpoint_timing","{\"seconds\":"+Number(memoryCheckpointAt-checkpointStarted)+",\"written_bytes\":"+Number(cost.written)+",\"reused_payload_bytes\":"+Number(cost.reused)+",\"compaction_deferred_reason\":"+(cost.deferredReason?Quoted(cost.deferredReason):"null")+",\"compacted\":"+std::string(cost.compacted?"true":"false")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
     Log("memory_checkpoint","{\"file\":"+Quoted(root+"/fullauto_checkpoint.bin")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
     ExportMemoryPublic(true);
+    if(yield)throw CheckpointYield{};
 }
 void FinishMemoryRun(){MaybeMemoryCheckpoint(true);ExportMemoryPublic(true);ExportCompactResults(true);}
 std::vector<std::string> MemoryWorkerInputPaths(const std::vector<std::string>& command)const{

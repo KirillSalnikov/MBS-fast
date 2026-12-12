@@ -209,3 +209,34 @@ PO supports `--fullauto-cutoffs staged --orientation-pipeline`. The paired
 fast/balanced/unpruned correction retains the unpruned expectation. See
 [the staged pruning guide](docs/STAGED_CUTOFF_RU.md) for measured timings,
 accuracy limits, and certified continuation of existing checkpoints.
+
+### Feeding the GPU and sharing a workstation
+
+CUDA physical optics starts fullauto with overlapping CPU beam preparation
+and device diffraction. On eligible columns and plates the controller can
+use two persistent workers on the same GPU. See `gpu_workers_decision.json`
+for the actual choice and `execution_progress.json` for aggregate phase
+times. Worker wait times overlap across processes. Their sum does not
+measure how long the device was idle.
+
+Set `MBS_GPU_STREAM_BEAMS=1` to test smaller initial batches and adapt
+later batches to the observed preparation delay. This setting is optional.
+Keep it the same when resuming. It was useful on a 3090 Ti column test.
+Leave it unset on droxtals unless a local timing comparison supports it.
+The orientation sequence, memory guard and convergence tests are unchanged.
+
+```bash
+seq 0 180 > theta181.txt
+MBS_GPU_STREAM_BEAMS=1 gpu/bin/mbs_po_gpu_float_ds \
+  --backend cuda --method po --particle 1 1.4285714285714286 1 \
+  --ri 1.3116 0 --wavelength-um 0.532 --k-eq 200 \
+  --theta-grid-file theta181.txt --fullauto 0.04 --checkpoint \
+  --fullauto-checkpoint-seconds 300 --close --output results/column200
+```
+
+With memory storage and periodic checkpoints enabled, a scheduler can create
+`results/column200/yield_after_checkpoint`. The controller publishes a durable
+snapshot at the next safe transaction boundary and returns **75**. Remove the
+marker and repeat the original command to continue. Only completed worker
+transactions are reusable. An in-flight request may be repeated. Check
+`fullauto_status.json` for `converged` before using the final matrix.

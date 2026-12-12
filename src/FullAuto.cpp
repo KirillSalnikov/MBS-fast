@@ -843,6 +843,7 @@ const char* BudgetPolicy();
 struct UnavailableCachedWork : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+struct CheckpointYield {};
 struct Engine {
     const ArgPP& args;const RunConfig& config;std::string exe,root,signature,binaryHash,weightFile;
     std::string compatibleBinary,compatibleHash;
@@ -3359,6 +3360,11 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
             PrepareDepthStartup(e);if(!SelectAutomaticDepth(e)){e.FinishMemoryRun();return 4;}e.Record(e.root+"/fullauto_parameters.json",e.Parameters("{}"));
             const int result=e.go?RunGO(e):RunAdaptive(e);
             if(!PromoteAutomaticDepth(e,result)){e.FinishMemoryRun();return result;}
+        }catch(const CheckpointYield&) {
+            // The on-disk generation is already durable. Leave public accuracy
+            // and status unchanged, so a resumption can continue normally.
+            std::cerr<<"fullauto: yielded GPU after checkpoint in "<<e.root<<std::endl;
+            return 75;
         }catch(...) {
             const auto failure=std::current_exception();
             try{
