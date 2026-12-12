@@ -486,6 +486,9 @@ struct Job {
     double gpuDiffractionSeconds=-1,analyticControlSeconds=-1;uint64_t pipelineChunks=0;pid_t pid=-1;
     int count=0,depth=0,phi=0,block=0;unsigned seed=0;
     bool pipeline=false,mirrored=false,paired=false,assembled=false,hasControls=false;std::string warp;
+    // Smaller azimuth rules this native request also writes (--phi-subrules,
+    // result/phi_N/). Only the receipt of a new request reads it.
+    std::vector<int> phiSubrules;
     // Phase sums overlap in the producer/consumer pipeline. Only the measured
     // processing wall clock can separate worker launch/output costs from work.
     double NativeWall()const{return processingSeconds>=0?processingSeconds:traceSeconds+diffractionSeconds;}
@@ -1147,6 +1150,10 @@ struct Engine {
     std::string controlPolicy="auto";int thetaAuditCount=0;
     bool extendCutoffChild=false,reuseCutoffDepth=false,shareMiddleDepth=false;
     bool phiScoreFloor=false,unknownRoundFeedback=false,pricedSubround=false;
+    // One request at the largest phi candidate for the other candidates'
+    // calibration scrambles (FullAutoSharedPhi.inc). MBS_FULLAUTO_PHI_SHARED=0
+    // restores one request per candidate and scramble.
+    bool phiShared=false;std::vector<int> requestPhiSubrules;
     bool costedInterpolationKnots=false;
 
     static bool PlanningOption(const char* name,bool fallback){
@@ -1579,6 +1586,13 @@ struct Engine {
         const bool newDefaults=config.useGpu&&coherent&&!go&&(compatibleHash.empty()
             ||(Exists(planningReceipt)&&Read(planningReceipt)=="1\n"));
         ConfigurePlanning(newDefaults);
+        // The run keeps the setting it started with (phi_shared_request_v1.txt);
+        // a compatible resume of an older run, which has no such file, keeps
+        // the old path. The fingerprint line, not the variable, records it.
+        const auto phiReceipt=root+"/phi_shared_request_v1.txt";
+        const bool phiDefault=Exists(phiReceipt)?Read(phiReceipt)=="1\n":compatibleHash.empty();
+        phiShared=PlanningOption("MBS_FULLAUTO_PHI_SHARED",phiDefault)&&!go;
+        if(phiShared)fingerprint<<"phi-shared-request-v1\n";
         if(extendCutoffChild)fingerprint<<"native-cutoff-window-extension-v2\n";
         if(reuseCutoffDepth)fingerprint<<"paired-native-cutoff-window-v1\n";
         if(shareMiddleDepth)fingerprint<<"shared-middle-depth-v1\n";
@@ -1633,7 +1647,8 @@ struct Engine {
         auto opticalEnvironment=environment;
         opticalEnvironment.active.erase(std::remove_if(opticalEnvironment.active.begin(),opticalEnvironment.active.end(),
             [](const std::pair<std::string,std::string>& entry){
-                return entry.first=="MBS_FULLAUTO_PACK_JOBS" || entry.first=="MBS_FULLAUTO_INTERPOLATION_KNOT_COST";
+                return entry.first=="MBS_FULLAUTO_PACK_JOBS" || entry.first=="MBS_FULLAUTO_INTERPOLATION_KNOT_COST"
+                    || entry.first=="MBS_FULLAUTO_PHI_SHARED";
             }),opticalEnvironment.active.end());
         fingerprint<<FormatRuntimeEnvironmentReport(opticalEnvironment);
         char host[256]={};Require(gethostname(host,sizeof(host)-1)==0,"cannot determine host identity");
@@ -1976,9 +1991,11 @@ struct Engine {
             if(workerChunk>0){command.push_back("--orientation-chunk");command.push_back(Number(workerChunk));}
             if(kernel.pipeline)command.push_back("--orientation-pipeline");
             if(!wf.empty()){command.push_back("--analytic-control-weights");command.push_back(wf);}
+            if(!requestPhiSubrules.empty()){std::string rules;for(int rule:requestPhiSubrules)rules+=(rules.empty()?"":",")+std::to_string(rule);
+                command.push_back("--phi-subrules");command.push_back(rules);}
             std::ostringstream identity;identity<<signature<<ExecutionHash()<<'\n'<<kernel.block<<'\n'<<kernel.warp<<'\n';for(const auto& v:command)identity<<v<<'\n';if(!wf.empty())identity<<Read(wf);
             if(!kernelTrialNonce.empty())identity<<"\nfresh kernel timing request "<<kernelTrialNonce<<'\n';
-            Job j;SetSampling(j,n,seedSet[s],depth,x,pairedMirror);j.offset=offset;j.pairedDepth=pairedDepth;j.weightHash=Hash(wf.empty()?"":Read(wf));j.identity=Hash(identity.str());j.folder=root+(kernelTrialNonce.empty()?"/jobs/j":"/kernel_trials/t")+j.identity;j.data=j.folder+"/result/result.dat";j.summary=j.folder+"/result/result_analytic_facets.tsv";Directory(j.folder);
+            Job j;SetSampling(j,n,seedSet[s],depth,x,pairedMirror);j.offset=offset;j.pairedDepth=pairedDepth;j.phiSubrules=requestPhiSubrules;j.weightHash=Hash(wf.empty()?"":Read(wf));j.identity=Hash(identity.str());j.folder=root+(kernelTrialNonce.empty()?"/jobs/j":"/kernel_trials/t")+j.identity;j.data=j.folder+"/result/result.dat";j.summary=j.folder+"/result/result_analytic_facets.tsv";Directory(j.folder);
             auto correctAngles=[&](const Job& job){Require(job.angles.size()==x.size(),"wrong theta count");for(size_t r=0;r<x.size();++r)Require(std::fabs(job.angles[r]-x[r])<1e-10,"worker theta grid differs");};
             if(cache.count(j.identity)){result[s]=Materialize(cache.at(j.identity));correctAngles(result[s]);continue;}
             const std::string meta=j.folder+"/complete.txt";
@@ -2113,6 +2130,7 @@ struct Engine {
         if(tracePolicy!="auto"||shortPacketPolicy=="off"||shortPacketVerifying||!config.useGpu||go||args.IsCatched("incoh")
            ||config.refractiveImag!=0||config.geometry==GeometryClassification::Nonconvex
            ||!args.IsCatched("p")||(args.GetIntValue("p")!=2&&args.GetIntValue("p")!=4)
+           ||!job.phiSubrules.empty() // phi subrules are not checked on packet tracing
            ||workerThreads<2||WorkerGpus().size()!=1||job.count<8192||job.depth<6||job.depth>18
            ||job.inputAngles.empty()||job.inputAngles.size()>8||job.paired
            ||args.IsCatched("no_gpu_trace")||args.IsCatched("trace_cache_mb")
@@ -3079,6 +3097,7 @@ struct Engine {
 #include "FullAutoPhiScoreFloor.inc"
 #include "FullAutoTiledPhi.inc"
 #include "FullAutoRawPhi.inc"
+#include "FullAutoSharedPhi.inc"
     void Calibrate(const std::vector<double>& x,bool working=false,bool kernelOnly=false,bool screenMean=false) {
         const int previousPhi=phi;weightTheta=x;weights.clear();polarWeights.clear();phi=fixedPhi?fixedPhi:std::max(minPhi,std::min(maxPhi,4));
         if(config.useGpu&&!working&&!startupKernel)CalibrateKernel(x);
@@ -3116,6 +3135,9 @@ struct Engine {
         const bool haveRaw=!controls&&std::any_of(phiCandidates.begin(),phiCandidates.end(),
             [&](int rule){return FindRawPhi(rule,pilot,depth,x)!=nullptr;});
         const bool useTiles=!haveRaw&&CanTilePhi(phiCandidates) && BuildTiledPhi(phiCandidates,depth,x,tiled);
+        // Both fill the same table: cold standalone timing on validation
+        // scrambles 0 and 1, the other scrambles from shared work.
+        const bool useShared=!useTiles&&!haveRaw&&CanSharePhi(phiCandidates,depth,x)&&BuildSharedPhi(phiCandidates,depth,x,tiled);
         for(int candidate:phiCandidates){Require(candidate>=minPhi&&candidate<=maxPhi,"phi outside configured limits");phi=candidate;
             int calibrationCount=pilot;
             const int pilotLimit=FullAutoScheduling::PilotLimit(pilot,maxCount,fixedPhi||args.IsCatched("fullauto_pilot")||config.adaptive.loadedFromFile);
@@ -3123,11 +3145,22 @@ struct Engine {
             // Training fits control coefficients only. With controls disabled
             // its eight native solves were discarded; keep the independent
             // validation scrambles and the complete accuracy contract.
-            const bool prepared=useTiles&&calibrationCount==pilot;
+            const bool prepared=(useTiles||useShared)&&calibrationCount==pilot;
             const bool screen=scoreFloor&&bestResolved;
-            const bool trained=prepared && !tiled.fit.empty();
+            const bool trained=prepared && tiled.fit.count(candidate);
+            // Shared path with the score floor: training is planned lazily
+            // (SharedPhiTraining); otherwise the table holds it or none does.
+            auto trainingJobs=[&]()->std::vector<Job>{
+                if(trained)return tiled.fit.at(candidate);
+                if(prepared&&useShared&&scoreFloor){
+                    const auto at=std::find(phiCandidates.begin(),phiCandidates.end(),candidate);
+                    return SharedPhiTraining(candidate,std::vector<int>(at+1,phiCandidates.end()),
+                        best<std::numeric_limits<double>::max(),bestResolved,best,depth,x,tiled);
+                }
+                return Stage(calibrationCount,training,8,depth,x,false);
+            };
             std::vector<Job> train;
-            if(controls&&!screen)train=trained?tiled.fit.at(candidate):Stage(calibrationCount,training,8,depth,x,false);
+            if(controls&&!screen)train=trainingJobs();
             double plainSeconds=0;
             Samples adjusted;
             if(!controls){
@@ -3150,11 +3183,14 @@ struct Engine {
                 if(finite&&floor>best*(1+1e-8)){
                     const std::string info="{\"phi\":"+Number(phi)+",\"pilot_count\":"+Number(calibrationCount)
                         +",\"depth\":"+Number(depth)+",\"score_lower_bound\":"+Number(floor)
-                        +",\"incumbent_score\":"+Number(best)+",\"training_skipped\":true}";
+                        +",\"incumbent_score\":"+Number(best)+",\"training_skipped\":"+(trained?"false":"true")
+                        +",\"control_fit_skipped\":true}";
                     Log("phi_score_floor",info);candidatesJson<<(first?"":",")<<info;first=false;
                     break;
                 }
-                train=Stage(calibrationCount,training,8,depth,x,false);
+                // The shared path already holds every candidate's training
+                // scrambles; the tiled path fits only after this screen.
+                train=trainingJobs();
             }
             std::vector<std::array<double,2>> fitted(x.size(),{{0.,0.}});
             std::vector<std::array<Mueller,2>> fittedPolar(x.size());std::array<int,16> accepted{};
@@ -3240,7 +3276,7 @@ struct Engine {
                 +",\"pointwise_multiplier\":"+Number(pointwiseMultiplier)+",\"angular_multiplier\":"+Number(angularMultiplier)
                 +",\"candidate_resolved\":"+(candidateResolved?"true":"false")
                 +angularDetails+",\"angular_extra_optical_jobs\":0,\"accuracy_accepted\":false}");
-            candidatesJson<<(first?"":",")<<"{\"phi\":"<<phi<<",\"native_seconds\":"<<Number(seconds)<<",\"seconds_estimated_from_two_plain_seeds\":"<<(reusedRaw?"true":"false")<<",\"analytic_setup_once_seconds\":"<<Number(setup)<<",\"score\":"<<Number(score)<<",\"validation95\":"<<Number(stats.maxInterval)<<",\"ratio95\":"<<Number(stats.maxRatioInterval)<<",\"count_per_seed\":"<<calibrationCount<<",\"interval_resolved\":"<<(resolved?"true":"false")<<",\"accepted_control_rows\":[";
+            candidatesJson<<(first?"":",")<<"{\"phi\":"<<phi<<",\"native_seconds\":"<<Number(seconds)<<",\"seconds_estimated_from_two_plain_seeds\":"<<(reusedRaw||prepared?"true":"false")<<",\"analytic_setup_once_seconds\":"<<Number(setup)<<",\"score\":"<<Number(score)<<",\"validation95\":"<<Number(stats.maxInterval)<<",\"ratio95\":"<<Number(stats.maxRatioInterval)<<",\"count_per_seed\":"<<calibrationCount<<",\"interval_resolved\":"<<(resolved?"true":"false")<<",\"accepted_control_rows\":[";
             for(int j=0;j<16;++j)candidatesJson<<(j?",":"")<<accepted[j];
             candidatesJson<<"],\"angular_cost_enabled\":"<<(angularCostEnabled?"true":"false")
                 <<",\"angular_pilot_resolved\":"<<(angularCost.resolved?"true":"false")
@@ -3258,7 +3294,7 @@ struct Engine {
         for(size_t r=0;r<x.size();++r){polar<<x[r];for(int j=0;j<16;++j)polar<<' '<<(j?selectedPolar[r][0][j]:selected[r][0])<<' '<<(j?selectedPolar[r][1][j]:selected[r][1]);polar<<'\n';}
         Record(root+"/polarization_weights.tsv",polar.str());const std::string weightPath=WriteWeights(x);
         std::ostringstream c;c<<"{\"selected_phi\":"<<phi<<",\"block\":"<<kernel.block<<",\"pipeline\":"<<(kernel.pipeline?"true":"false")<<",\"warp\":"<<Quoted(kernel.warp)<<",\"pilot_count\":"<<(solePlainPhi?0:pilot)<<",\"score\":"<<(solePlainPhi?"null":Number(best))<<",\"weights\":"<<Quoted(weightPath)<<",\"phi_candidates\":"<<candidatesJson.str()
-          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"single_phi_without_controls\":"<<(solePlainPhi?"true":"false")<<",\"score_model\":"<<Quoted(solePlainPhi?"single allowed phi; no fit or ranking":!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
+          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"shared_phi_request\":"<<(useShared?"true":"false")<<",\"single_phi_without_controls\":"<<(solePlainPhi?"true":"false")<<",\"score_model\":"<<Quoted(solePlainPhi?"single allowed phi; no fit or ranking":!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
           <<",\"control_training_required\":"<<(controls?"true":"false")<<",\"training_scrambles_per_phi\":"<<(controls?8:0)
           <<",\"validation_scrambles_per_phi\":"<<(solePlainPhi?0:8)<<",\"independent_training_validation\":"<<(solePlainPhi?"false":"true")<<",\"mirror_gamma\":"<<(mirror?"true":"false")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)<<"}";
         Record(root+"/calibration.json",c.str());
@@ -3299,6 +3335,8 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
     if(Exists(identity))Require(Read(identity)==controller->signature+"\n","resume inputs/binary/environment changed; choose a new output directory");else Atomic(identity,controller->signature+"\n");
     if(controller->config.useGpu&&controller->coherent&&controller->compatibleHash.empty())
         controller->Record(controller->root+"/coherent_cuda_planning_v1.txt","1\n");
+    if(!Exists(controller->root+"/phi_shared_request_v1.txt"))
+        controller->Record(controller->root+"/phi_shared_request_v1.txt",controller->phiShared?"1\n":"0\n");
     controller->RecordFinalChecksPolicy();
     if(!controller->automaticGpuWorkersReport.empty())
         controller->Record(controller->root+"/gpu_workers_decision.json",controller->automaticGpuWorkersReport);

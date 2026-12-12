@@ -298,7 +298,8 @@ uint64_t MemoryWorkerOutputBudget(const Job& job)const{
     // summaries, scalar diagnostics and logs. It selects temporary staging,
     // never the numerical theta/orientation grid. Large jobs use ordinary
     // reclaimable disk cache instead of consuming unbounded tmpfs RAM.
-    const uint64_t fixed=8ULL*1024*1024,bytesPerRow=6144;
+    // Each --phi-subrules rule writes the same files again under phi_N.
+    const uint64_t fixed=8ULL*1024*1024,bytesPerRow=6144*(1+uint64_t(job.phiSubrules.size()));
     Require(job.inputAngles.size()<=(WorkerProtocol::MaximumStreamBytes-fixed)/bytesPerRow,"native angular output exceeds the 8 GiB streaming safety limit");
     return fixed+uint64_t(job.inputAngles.size())*bytesPerRow;
 }
