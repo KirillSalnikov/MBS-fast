@@ -189,8 +189,32 @@ std::vector<int> AllocateRow(const Engine& e,const AdaptiveData& data,const Budg
 #include "FullAutoRoundWork.inc"
 struct AdaptiveState {int round=0,streak=0,interpolationPhi=0;unsigned auditSerial=0;std::vector<size_t> knots;Budgets counts,interpolationCounts;Matrix previous;std::vector<bool> valid,coarse;};
 #include "FullAutoResidualBudget.inc"
+// The same production sources can feed a spline and a direct output. A
+// passing interpolated snapshot must never certify the latter on resume.
+std::string ProductionOutputIdentity(const Engine& e,const AdaptiveState& state){
+    if(e.go)return OutputDecisionPolicyIdentity(e);
+    std::ostringstream support;
+    for(size_t id:state.knots)support<<id<<' ';
+    return OutputDecisionPolicyIdentity(e)+"\npo-support-v1 "+Hash(support.str());
+}
+void PromoteCoveredPOIntervals(Engine& e,AdaptiveState& state,const std::vector<size_t>& ids){
+    // A gap of two grid indices has exactly one interior output. It is
+    // already scheduled by AdaptiveGuards with its own eight scrambles.
+    // Making it a support adds no new midpoint to either child interval.
+    if(e.go||state.knots.size()==ids.size())return;
+    const size_t previous=state.knots.size();
+    auto support=FullAutoAuditPlan::WithCoveredMidpoints(state.knots);
+    if(support.size()==previous)return;
+    Require(AdaptiveGuards(support,e.theta.size())==ids,"direct support changed the production grid");
+    state.knots.swap(support);
+    state.streak=0;
+    e.independentPassed=false;
+    e.Log("direct_theta_grid","{\"round\":"+Number(state.round)+",\"previous_support\":"+Number(previous)
+        +",\"direct_rows\":"+Number(state.knots.size())+",\"evaluated_rows\":"+Number(ids.size())
+        +",\"production_counts_preserved\":true,\"accuracy_accepted\":false}");
+}
 std::string SaveRoundDiagnostics(Engine& e,const AdaptiveState& state,const AdaptiveData& stage,const Statistics& stats,const std::vector<size_t>& ids,const std::vector<double>& errors,const std::vector<double>& x){
-    const std::string folder=e.root+"/round_snapshots/round"+Number(state.round)+"_"+Hash(stage.sources+"\n"+OutputDecisionPolicyIdentity(e));
+    const std::string folder=e.root+"/round_snapshots/round"+Number(state.round)+"_"+Hash(stage.sources+"\n"+ProductionOutputIdentity(e,state));
     Directory(folder);ResidualBudgetFile(e,state,ids,folder);WriteMatrix(folder+"/mueller_evaluated.dat",x,stats.mean);WriteGrid(folder+"/theta_support.csv",Angles(e.theta,state.knots));
     Atomic(folder+"/stage_sources.tsv",stage.sources);
     std::ostringstream table;table<<"theta_deg,is_support,interpolation_residual95,previous_available,half_prefix_stable";
@@ -211,7 +235,7 @@ std::string SaveRoundDiagnostics(Engine& e,const AdaptiveState& state,const Adap
 const char* BudgetPolicy();
 const char* PrefixStabilityPolicy(const Engine&);
 void UpdatePassStreak(Engine& e,AdaptiveState& state,bool passed,const AdaptiveData& data,const std::string& snapshot){
-    const std::string key=Hash(e.ExecutionHash()+data.sources+Number(e.statistical)+" "+Number(e.interpolation)+" "+BudgetPolicy()+" "+OutputDecisionPolicyIdentity(e)+" "+PrefixStabilityPolicy(e)+" "+Number(passed));
+    const std::string key=Hash(e.ExecutionHash()+data.sources+Number(e.statistical)+" "+Number(e.interpolation)+" "+BudgetPolicy()+" "+ProductionOutputIdentity(e,state)+" "+PrefixStabilityPolicy(e)+" "+Number(passed));
     const std::string path=e.root+"/production_validation_receipt.tsv";bool reused=false;int result=std::min(state.streak,e.stablePasses);
     if(Exists(path)){const auto text=Read(path);const auto end=text.find('\n');Require(end!=std::string::npos&&Hash(text.substr(end+1))==text.substr(0,end),"production validation receipt changed");
         std::istringstream in(text.substr(end+1));std::string signature,savedKey,extra;int count;bool savedPass;
@@ -825,9 +849,12 @@ int RunAdaptive(Engine& e){
     }
     double lastCI=0,lastInterpolation=0;size_t lastNodes=0;
     for(;state.round<e.roundLimit;++state.round){
+        const auto ids=AdaptiveGuards(state.knots,e.theta.size());
+        Require(ids.size()<=size_t(e.maxTheta),"theta budget exhausted");
+        PromoteCoveredPOIntervals(e,state,ids);
         BoundInitialProduction(e,state,depths);
         PrepareResidualBudget(e,state);
-        const auto ids=AdaptiveGuards(state.knots,e.theta.size());Require(ids.size()<=size_t(e.maxTheta),"theta budget exhausted");const auto x=Angles(e.theta,ids);lastNodes=ids.size();SaveAdaptive(e,state);
+        const auto x=Angles(e.theta,ids);lastNodes=ids.size();SaveAdaptive(e,state);
         e.State("evaluating",state.round,PeakBudgets(state.counts),ids.size(),lastCI,lastInterpolation,state.streak);
         bool mirrorRecalibrated=false;
         try{if(!e.VerifyMirror(x)){e.SetMirror(false);e.Calibrate(WorkingGrid(e,ids),true);mirrorRecalibrated=true;}}

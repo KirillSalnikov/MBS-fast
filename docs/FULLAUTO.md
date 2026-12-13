@@ -269,7 +269,21 @@ angles grew. This changes work ordering, not the accuracy criterion.
 
 ## Angular interpolation and acceptance
 
-The output grid, interpolation supports and guard angles are distinct.
+The output grid, interpolation supports and guard angles can differ.
+Before each PO round the controller checks the requested grid indices. If
+two supports enclose exactly one requested angle, that angle is already
+scheduled as a direct guard. It becomes a support without adding a direction
+or changing its orientation count. This also applies to nonuniform grids.
+For example, supports at 88° and 90° on a 1° grid already require a direct
+estimate at 89°. Using it avoids retracing the beams to check a spline there.
+
+The `direct_theta_grid` history event reports support changes. When the
+supports cover the grid, every row comes from the direct calculation and
+there is no interpolation residual to sample. Zero interpolation error
+does not imply zero orientation uncertainty. The controller still checks
+the Mueller elements, enabled ratios, prefix stability and configured final
+checks. Wider gaps retain the usual matched residual checks.
+
 For fixed supports local cubic interpolation $I$ is linear in their matrix
 values. The check is $\Delta=M(\theta)-I[M_{support}](\theta)$ on matched
 orientations. A separate checkpointed residual budget prevents a difficult

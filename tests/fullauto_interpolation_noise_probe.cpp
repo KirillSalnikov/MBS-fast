@@ -177,6 +177,41 @@ int main(int argc,char** argv){try{
     const std::string root=argv[1];Directory(root);
     ArgPP args;RunConfig config;const std::vector<size_t> ids={0,1,2,3,4};
     size_t passed=0;
+    // At 181 requested angles a 129-knot grid already evaluates all rows.
+    // Do not retrace millions of orientations to validate an unused spline.
+    {
+        std::vector<size_t> knots;
+        for(size_t i=0;i<129;++i)knots.push_back(i*180/128);
+        const auto evaluated=AdaptiveGuards(knots,181);
+        Require(FullAutoAuditPlan::AllRowsAreKnots(evaluated,181),"incomplete dense fixture");
+        Require(FullAutoAuditPlan::WithCoveredMidpoints(knots)==evaluated,"missed direct rows");
+        const std::vector<size_t> sparse={0,2,5,9,11};
+        const auto partial=FullAutoAuditPlan::WithCoveredMidpoints(sparse);
+        Require(partial==std::vector<size_t>({0,1,2,5,9,10,11}),"promoted an unresolved interval");
+        Require(AdaptiveGuards(partial,12)==AdaptiveGuards(sparse,12),"added production samples");
+        ++passed;
+    }
+    for(bool coherent:{false,true}){
+        Engine e(args,config);AdaptiveState state;Init(e,state,root+(coherent?"/direct":"/direct_incoherent"));
+        e.coherent=coherent;e.theta={0,.01,45,91,180};state.streak=1;e.independentPassed=true;
+        const auto before=state.counts;
+        e.go=true;PromoteCoveredPOIntervals(e,state,ids);
+        Require(state.knots==std::vector<size_t>({0,2,4})&&state.streak==1,"GO bins changed");
+        e.go=false;PrepareResidualBudget(e,state);
+        const auto receipt=ProductionOutputIdentity(e,state);
+        PromoteCoveredPOIntervals(e,state,ids);PrepareResidualBudget(e,state);
+        Require(state.knots==ids&&state.interpolationCounts.empty()&&state.counts==before,"unexpected direct budget");
+        Require(state.streak==0&&!e.independentPassed&&receipt!=ProductionOutputIdentity(e,state),"stale pass reused");
+        state.streak=1;PromoteCoveredPOIntervals(e,state,ids);
+        Require(state.streak==1,"direct pass reset twice");
+        auto data=Quiet();
+        for(int s=0;s<8;++s)data.levels[0][s][1][15]+=20*signs[s];
+        const auto samples=Combine(data.levels);
+        const auto result=InterpolateBudget(e,state.knots,ids,samples,&data,&state.counts);
+        Require(result.output==samples&&result.maximum==0,"direct measurements changed");
+        Require(StatisticalError(e,Estimate(result.output))>e.eps,"noisy direct row escaped statistical test");
+        ++passed;
+    }
     // Every Mueller component must retain its acceptance bound while noisy
     // residuals grow the cheap correction rather than the quiet large base.
     for(int j=0;j<16;++j){

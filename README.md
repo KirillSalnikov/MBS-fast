@@ -105,8 +105,8 @@ A cone calculation does not supply full-sphere scattering integrals.
 | Orientation samples | Eight Owen-scrambled Sobol replicas; size-dependent start and local refinement | `--fullauto-initial N` fixes the start; `--max-orientations N` limits growth |
 | Internal reflection depth | Paired search starting at 6, up to 18 | `--max-reflections N` fixes the physical target |
 | Azimuth samples | Selects the cost/variance tradeoff; Haar alpha is sampled | `--phi-points N` fixes phi |
-| Scattering angles | Builds support and check angles, interpolates the requested output grid | `--fullauto-theta-range A B` or `--theta-grid-file FILE` |
-| Interpolation | Target `EPS/4`; separate matched-sample residual | A 2% run therefore has a 0.5% interpolation allowance |
+| Scattering angles | PO uses direct values on fully sampled intervals and interpolates wider gaps | `--fullauto-theta-range A B` or `--theta-grid-file FILE` |
+| Interpolation | Checks interpolated rows on matched orientations with target `EPS/4` | A 2% run has a 0.5% interpolation allowance |
 | Beam pruning, coherent/incoherent PO | Balanced estimator with a coupled uncut correction; completed uncut blocks remain reusable on resume | `--cutoff-profile off` disables pruning; an explicit preset changes this automatic policy |
 | Analytic controls, coherent/incoherent PO | Trains and validates facet intensity controls; rejects unsuitable controls | `--fullauto-analytic-controls off` |
 | Symmetry and resources | Verifies supported shape symmetries; tunes execution | Explicit flags take precedence; see the guide |
