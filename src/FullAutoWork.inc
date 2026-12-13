@@ -84,8 +84,9 @@ class AdditionalWork {
         // timing, price it with the unpruned profile at the same depths: an
         // upper bound. Without it a row that first reaches the correction
         // threshold leaves the round unpriced, and BoundRoundWork then grows
-        // one row per round to time the recipe (plan 02, stage B).
-        if(profile==profiles.end()&&role==1&&BalancedBoundedByPhysical())profile=PhysicalProfile(depth,paired);
+        // one row per round to time the recipe (plan 02, stage B). Role 3, the
+        // staged balanced child, is pruned the same way.
+        if(profile==profiles.end()&&(role==1||role==3)&&BalancedBoundedByPhysical())profile=PhysicalProfile(depth,paired);
         ++result.jobs;
         if(profile==profiles.end()){result.profiled=false;return;}
         const auto& p=profile->second;const double trace=count*p.trace;
