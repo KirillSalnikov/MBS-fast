@@ -1154,6 +1154,18 @@ struct Engine {
     // calibration scrambles (FullAutoSharedPhi.inc). MBS_FULLAUTO_PHI_SHARED=0
     // restores one request per candidate and scramble.
     bool phiShared=false;std::vector<int> requestPhiSubrules;
+    // Narrower phi re-check at the chosen depth (plan 02 stage C, design in
+    // docs/PHI_SHARED_REQUEST.md). The last non-working Calibrate with the
+    // score floor leaves what the floor ruled out; only the next Calibrate may
+    // read it, only a working re-check with the same previous phi, mirror and
+    // controls uses it, and the adaptive startup block clears it after its
+    // re-check. MBS_FULLAUTO_PHI_RECHECK_NARROW=0 restores the four candidates.
+    struct PhiFloorEvidence {
+        bool valid=false,mirror=false,controls=false;int chosen=0,depth=0;
+        std::map<int,std::array<double,2>> floored;   // phi -> {score lower bound, incumbent score}
+    };
+    PhiFloorEvidence phiFloorEvidence;
+    bool phiRecheckNarrow=false;
     bool costedInterpolationKnots=false;
 
     static bool PlanningOption(const char* name,bool fallback){
@@ -1603,6 +1615,22 @@ struct Engine {
             if(costedInterpolationKnots)fingerprint<<"interpolation_knot_work_v1=1\n";
         }
         if(phiScoreFloor)fingerprint<<"phi_validation_score_floor_v1=1\n";
+        // Narrower phi re-check (plan 02 stage C): the run keeps the setting
+        // it started with, off for a compatible resume of an older run. Its
+        // receipt is a plain file of the result folder, written here before
+        // configuration.txt can exist, so no interruption leaves a run
+        // without it (as gpu_workers_auto_v1.txt; the memory store would hide
+        // it after a depth promotion's re-Init).
+        {
+            PhysicalStorageScope physical;
+            const auto narrowReceipt=root+"/phi_recheck_narrow_v1.txt";
+            const bool saved=Exists(narrowReceipt);
+            if(saved)Require(Read(narrowReceipt)=="1\n"||Read(narrowReceipt)=="0\n","invalid "+narrowReceipt);
+            const bool narrowDefault=saved?Read(narrowReceipt)=="1\n":compatibleHash.empty();
+            phiRecheckNarrow=PlanningOption("MBS_FULLAUTO_PHI_RECHECK_NARROW",narrowDefault)&&phiScoreFloor;
+            if(!saved)Atomic(narrowReceipt,phiRecheckNarrow?"1\n":"0\n");
+        }
+        if(phiRecheckNarrow)fingerprint<<"phi-recheck-narrow-v1\n";
         const bool fingerprintMemory=MemoryPath(root)||Exists(root+"/memory_storage_v1.txt")
             ||((!args.IsCatched("fullauto_storage")||args.GetStringValue("fullauto_storage")!="legacy")
                 &&((args.IsCatched("fullauto_storage")&&args.GetStringValue("fullauto_storage")=="memory")
@@ -1648,7 +1676,7 @@ struct Engine {
         opticalEnvironment.active.erase(std::remove_if(opticalEnvironment.active.begin(),opticalEnvironment.active.end(),
             [](const std::pair<std::string,std::string>& entry){
                 return entry.first=="MBS_FULLAUTO_PACK_JOBS" || entry.first=="MBS_FULLAUTO_INTERPOLATION_KNOT_COST"
-                    || entry.first=="MBS_FULLAUTO_PHI_SHARED";
+                    || entry.first=="MBS_FULLAUTO_PHI_SHARED" || entry.first=="MBS_FULLAUTO_PHI_RECHECK_NARROW";
             }),opticalEnvironment.active.end());
         fingerprint<<FormatRuntimeEnvironmentReport(opticalEnvironment);
         char host[256]={};Require(gethostname(host,sizeof(host)-1)==0,"cannot determine host identity");
@@ -3099,7 +3127,11 @@ struct Engine {
 #include "FullAutoRawPhi.inc"
 #include "FullAutoSharedPhi.inc"
     void Calibrate(const std::vector<double>& x,bool working=false,bool kernelOnly=false,bool screenMean=false) {
-        const int previousPhi=phi;weightTheta=x;weights.clear();polarWeights.clear();phi=fixedPhi?fixedPhi:std::max(minPhi,std::min(maxPhi,4));
+        const int previousPhi=phi;
+        // Evidence of the calibration just before this one; any Calibrate
+        // consumes it, also one that throws or stops early.
+        const PhiFloorEvidence evidence=phiFloorEvidence;phiFloorEvidence=PhiFloorEvidence();
+        weightTheta=x;weights.clear();polarWeights.clear();phi=fixedPhi?fixedPhi:std::max(minPhi,std::min(maxPhi,4));
         if(config.useGpu&&!working&&!startupKernel)CalibrateKernel(x);
         if(kernelOnly){Log("startup_kernel_only","{\"phi\":"+Number(phi)+",\"full_phi_search_deferred\":true}");return;}
         double best=std::numeric_limits<double>::max();bool bestResolved=false;int chosen=4;std::vector<std::array<double,2>> selected;
@@ -3111,6 +3143,28 @@ struct Engine {
         }
         const bool scoreFloor=phiScoreFloor&&controls;
         size_t meanRejected=0;
+        // Plan 02 stage C: previous*2 that the floor ruled out just before
+        // this re-check is not tried again (it rarely returns at the deeper
+        // depth, where doubling phi costs relatively more).
+        int recheckDropped=0;
+        if(working&&!fixedPhi&&phiRecheckNarrow&&scoreFloor&&evidence.valid&&evidence.chosen==previousPhi
+           &&evidence.mirror==mirror&&evidence.controls==controls&&phiCandidates.size()>1){
+            const int up=previousPhi*2;const auto ruled=evidence.floored.find(up);
+            const auto at=std::find(phiCandidates.begin(),phiCandidates.end(),up);
+            std::vector<int> narrowed=phiCandidates;
+            if(at!=phiCandidates.end())narrowed.erase(narrowed.begin()+(at-phiCandidates.begin()));
+            // A joined rosette needs three candidates for its tiled path; never
+            // trade that path for one fewer candidate.
+            const bool keepsTiles=!CanTilePhi(phiCandidates)||CanTilePhi(narrowed);
+            if(ruled!=evidence.floored.end()&&at!=phiCandidates.end()&&keepsTiles){
+                phiCandidates=narrowed;recheckDropped=up;
+                Log("phi_recheck_candidates","{\"dropped_phi\":"+Number(up)+",\"previous_phi\":"+Number(previousPhi)
+                    +",\"evidence_depth\":"+Number(evidence.depth)+",\"evidence_score_lower_bound\":"+Number(ruled->second[0])
+                    +",\"evidence_incumbent_score\":"+Number(ruled->second[1])+",\"depth\":"+Number(target)
+                    +",\"theta_rows\":"+Number(x.size())+",\"candidates\":"+Number(phiCandidates.size())+"}");
+            }
+        }
+        std::map<int,std::array<double,2>> flooredNow;
         if(scoreFloor&&working){
             const auto prior=std::find(phiCandidates.begin(),phiCandidates.end(),previousPhi);
             if(prior!=phiCandidates.end())std::rotate(phiCandidates.begin(),prior,prior+1);
@@ -3138,14 +3192,25 @@ struct Engine {
         // Both fill the same table: cold standalone timing on validation
         // scrambles 0 and 1, the other scrambles from shared work.
         const bool useShared=!useTiles&&!haveRaw&&CanSharePhi(phiCandidates,depth,x)&&BuildSharedPhi(phiCandidates,depth,x,tiled);
-        for(int candidate:phiCandidates){Require(candidate>=minPhi&&candidate<=maxPhi,"phi outside configured limits");phi=candidate;
+        bool recheckRestored=false;
+        for(size_t candidateIndex=0;;++candidateIndex){
+            if(candidateIndex==phiCandidates.size()){
+                // The dropped previous*2 comes back when the kept candidates
+                // give no resolved winner or all fail the analytic-mean screen.
+                if(!recheckDropped||recheckRestored||phiCandidates.empty()||(bestResolved&&meanRejected<phiCandidates.size()))break;
+                recheckRestored=true;phiCandidates.push_back(recheckDropped);
+                Log("phi_recheck_restored","{\"phi\":"+Number(recheckDropped)+",\"best_resolved\":"+(bestResolved?"true":"false")
+                    +",\"analytic_mean_rejected\":"+Number(meanRejected)+",\"depth\":"+Number(depth)+"}");
+            }
+            const int candidate=phiCandidates[candidateIndex];
+            Require(candidate>=minPhi&&candidate<=maxPhi,"phi outside configured limits");phi=candidate;
             int calibrationCount=pilot;
             const int pilotLimit=FullAutoScheduling::PilotLimit(pilot,maxCount,fixedPhi||args.IsCatched("fullauto_pilot")||config.adaptive.loadedFromFile);
             for(;;){
             // Training fits control coefficients only. With controls disabled
             // its eight native solves were discarded; keep the independent
             // validation scrambles and the complete accuracy contract.
-            const bool prepared=(useTiles||useShared)&&calibrationCount==pilot;
+            const bool prepared=(useTiles||useShared)&&calibrationCount==pilot&&tiled.validation.count(candidate);
             const bool screen=scoreFloor&&bestResolved;
             const bool trained=prepared && tiled.fit.count(candidate);
             // Shared path with the score floor: training is planned lazily
@@ -3186,6 +3251,7 @@ struct Engine {
                         +",\"incumbent_score\":"+Number(best)+",\"training_skipped\":"+(trained?"false":"true")
                         +",\"control_fit_skipped\":true}";
                     Log("phi_score_floor",info);candidatesJson<<(first?"":",")<<info;first=false;
+                    flooredNow[phi]={{floor,best}};
                     break;
                 }
                 // The shared path already holds every candidate's training
@@ -3290,11 +3356,15 @@ struct Engine {
         if(meanRejected && meanRejected==phiCandidates.size())
             throw std::runtime_error("fullauto: analytic mean numerical budget exceeded for all calibration candidates");
         phi=chosen;if(controls){weights=selected;polarWeights=selectedPolar;}candidatesJson<<']';
+        if(!working&&scoreFloor&&!solePlainPhi){
+            phiFloorEvidence.valid=true;phiFloorEvidence.chosen=chosen;phiFloorEvidence.depth=depth;
+            phiFloorEvidence.mirror=mirror;phiFloorEvidence.controls=controls;phiFloorEvidence.floored=flooredNow;
+        }
         std::ostringstream polar;polar<<"theta_deg";for(int j=0;j<16;++j)polar<<" R_M"<<j/4+1<<j%4+1<<" S_M"<<j/4+1<<j%4+1;polar<<'\n'<<std::setprecision(17);
         for(size_t r=0;r<x.size();++r){polar<<x[r];for(int j=0;j<16;++j)polar<<' '<<(j?selectedPolar[r][0][j]:selected[r][0])<<' '<<(j?selectedPolar[r][1][j]:selected[r][1]);polar<<'\n';}
         Record(root+"/polarization_weights.tsv",polar.str());const std::string weightPath=WriteWeights(x);
         std::ostringstream c;c<<"{\"selected_phi\":"<<phi<<",\"block\":"<<kernel.block<<",\"pipeline\":"<<(kernel.pipeline?"true":"false")<<",\"warp\":"<<Quoted(kernel.warp)<<",\"pilot_count\":"<<(solePlainPhi?0:pilot)<<",\"score\":"<<(solePlainPhi?"null":Number(best))<<",\"weights\":"<<Quoted(weightPath)<<",\"phi_candidates\":"<<candidatesJson.str()
-          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"shared_phi_request\":"<<(useShared?"true":"false")<<",\"single_phi_without_controls\":"<<(solePlainPhi?"true":"false")<<",\"score_model\":"<<Quoted(solePlainPhi?"single allowed phi; no fit or ranking":!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
+          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"shared_phi_request\":"<<(useShared?"true":"false")<<",\"single_phi_without_controls\":"<<(solePlainPhi?"true":"false")<<",\"score_model\":"<<Quoted(solePlainPhi?"single allowed phi; no fit or ranking":!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"recheck_dropped_phi\":"<<recheckDropped<<",\"recheck_dropped_phi_restored\":"<<(recheckRestored?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
           <<",\"control_training_required\":"<<(controls?"true":"false")<<",\"training_scrambles_per_phi\":"<<(controls?8:0)
           <<",\"validation_scrambles_per_phi\":"<<(solePlainPhi?0:8)<<",\"independent_training_validation\":"<<(solePlainPhi?"false":"true")<<",\"mirror_gamma\":"<<(mirror?"true":"false")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)<<"}";
         Record(root+"/calibration.json",c.str());
