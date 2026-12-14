@@ -91,6 +91,19 @@ GPU_PHASE_DEFINES += -DMBS_GPU_DS_LEGACY_PHASE
 GPU_PHASE_SUFFIX := $(GPU_PHASE_SUFFIX)_legacy_phase
 endif
 
+# Checkpoint compatibility for legacy double-single binaries which rounded
+# grid coordinates to float before evaluating the trigonometric functions.
+GPU_GRID_ANGLES ?= precise
+GPU_GRID_TAG :=
+ifneq ($(GPU_GRID_ANGLES),precise)
+ifneq ($(GPU_GRID_ANGLES)/$(GPU_PHASE_TRIG)/$(GPU_DS_PHASE)/$(GPU_PHASE_EDGES),legacy_fp32/double_single/legacy/polygon)
+$(error GPU_GRID_ANGLES must be precise, or legacy_fp32 with GPU_PHASE_TRIG=double_single GPU_DS_PHASE=legacy GPU_PHASE_EDGES=polygon)
+endif
+GPU_PHASE_DEFINES += -DMBS_GPU_LEGACY_GRID_ANGLES
+GPU_PHASE_SUFFIX := $(GPU_PHASE_SUFFIX)_legacy_grid
+GPU_GRID_TAG := -grid-fp32
+endif
+
 FAST_SUFFIX := $(if $(filter 1,$(GPU_FAST_MATH)),_fast,)
 MPI_SUFFIX := $(if $(filter 1,$(USE_MPI)),_mpi,)
 LTO_SUFFIX := $(if $(filter 1,$(GPU_LTO)),_lto,)
@@ -109,7 +122,7 @@ GIT_DESCRIBE ?= $(shell git -C $(ROOT) describe --tags --always --dirty --long 2
 OPT_FLAGS ?= -O3 -funroll-loops
 CXXFLAGS ?= $(OPT_FLAGS) $(ARCH_FLAGS) -std=gnu++11 -fopenmp
 CXXFLAGS += -DUSE_CUDA -DMBS_GPU_DEFAULT_ON -DMBS_GPU_BUILD_ARCH=$(GPU_ARCH) \
-            -DMBS_GIT_DESCRIBE=\"$(GIT_DESCRIBE)\" -I$(CUDA_PATH)/include
+            -DMBS_GIT_DESCRIBE=\"$(GIT_DESCRIBE)$(GPU_GRID_TAG)\" -I$(CUDA_PATH)/include
 EXTRA_CXXFLAGS ?=
 CXXFLAGS += $(EXTRA_CXXFLAGS)
 ifeq ($(USE_MPI),1)
@@ -184,6 +197,7 @@ $(TARGET): $(OBJECTS)
 	@echo "GPU_PRECISION: $(GPU_PRECISION_LABEL) ($(GPU_PRECISION_CANON) storage)"
 	@echo "GPU_PHASE_TRIG: $(GPU_PHASE_TRIG)"
 	@echo "GPU_PHASE_EDGES: $(GPU_PHASE_EDGES)"
+	@echo "GPU_GRID_ANGLES: $(GPU_GRID_ANGLES)"
 	@echo "GPU_FAST_MATH: $(GPU_FAST_MATH)"
 	@echo "GPU_LTO: $(GPU_LTO)"
 	@echo "USE_MPI: $(USE_MPI)"
@@ -224,7 +238,11 @@ fp32_ds: float_ds
 # The double-single profile with the previous vertex-phase arithmetic, under
 # its own binary name, for A/B comparisons with the fused default.
 float_ds_legacy:
-	$(MAKE) GPU_PRECISION=float GPU_PHASE_TRIG=double_single GPU_DS_PHASE=legacy GPU_FAST_MATH=0 TARGET=bin/mbs_po_gpu_float_ds_legacy all
+	$(MAKE) GPU_PRECISION=float GPU_PHASE_TRIG=double_single GPU_DS_PHASE=legacy GPU_GRID_ANGLES=precise GPU_FAST_MATH=0 TARGET=bin/mbs_po_gpu_float_ds_legacy all
+
+# Only for validated checkpoints made with the original FP32 angle tables.
+float_ds_legacy_grid:
+	$(MAKE) GPU_PRECISION=float GPU_PHASE_TRIG=double_single GPU_DS_PHASE=legacy GPU_PHASE_EDGES=polygon GPU_GRID_ANGLES=legacy_fp32 GPU_FAST_MATH=0 TARGET=bin/mbs_po_gpu_float_ds_legacy_grid all
 
 float_reduced:
 	$(MAKE) GPU_PRECISION=float GPU_PHASE_TRIG=reduced GPU_FAST_MATH=0 TARGET=bin/mbs_po_gpu_float_reduced all
@@ -270,7 +288,7 @@ double_debug:
 clean:
 	rm -rf build bin
 
-.PHONY: float_ds fp32_ds float_ds_legacy all cuda_check float float_consumer float_reduced double float_fast double_fast fp32 fp32_consumer fp32_reduced fp64 fp32_fast fp64_fast \
+.PHONY: float_ds fp32_ds float_ds_legacy float_ds_legacy_grid all cuda_check float float_consumer float_reduced double float_fast double_fast fp32 fp32_consumer fp32_reduced fp64 fp32_fast fp64_fast \
 	precision_matrix double_fast_mpi float_debug double_debug clean
 
 -include $(DEPS)

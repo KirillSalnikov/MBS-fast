@@ -76,6 +76,17 @@ static inline cufftResult gpu_cufft_exec(cufftHandle plan, GpuComplex *in,
 #error "Double-single requires FP32 storage, its own phase profile and precise math"
 #endif
 
+// Only old checkpoint cohorts use rounded grid angles. Keep the grid
+// fingerprint and the physical quadrature coordinates at full precision.
+#ifdef MBS_GPU_LEGACY_GRID_ANGLES
+#if !defined(MBS_GPU_DS_LEGACY_PHASE) || !defined(MBS_GPU_PHASE_DS) || !defined(MBS_GPU_FLOAT) || defined(MBS_GPU_LOCAL_PHASE_EDGES)
+#error "Legacy grid angles require the original double-single phase build"
+#endif
+using GpuGridRadians = float;
+#else
+using GpuGridRadians = double;
+#endif
+
 #ifdef MBS_GPU_PHASE_FP32
 using GpuVertexPhaseReal = float;
 static_assert(sizeof(GpuVertexPhaseReal) == 4,
@@ -4742,16 +4753,16 @@ bool HandlerPO::HandleBeamsToLocalGpu(const PreparedOrientation &prepared,
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
         {
-            // Sine and cosine of the exact angle, rounded once. Rounding the
+            // By default, round only the sine and cosine. Rounding the
             // angle first moved FP32 directions by up to 2e-7 rad (near 180 deg).
-            const double theta = gpu_theta(m_sphere, t);
+            const GpuGridRadians theta = gpu_theta(m_sphere, t);
             hSinTheta[t] = (GpuReal)sin(theta);
             hCosTheta[t] = (GpuReal)cos(theta);
         }
         std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
         for (int p = 0; p < nAz; ++p)
         {
-            const double phi = p * m_sphere.azinuthStep;
+            const GpuGridRadians phi = p * m_sphere.azinuthStep;
             hSinPhi[p] = (GpuReal)sin(phi);
             hCosPhi[p] = (GpuReal)cos(phi);
         }
@@ -6051,16 +6062,16 @@ bool HandlerPO::HandleOrientationsToLocalGpuMultiK(const std::vector<PreparedOri
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
         {
-            // Sine and cosine of the exact angle, rounded once. Rounding the
+            // By default, round only the sine and cosine. Rounding the
             // angle first moved FP32 directions by up to 2e-7 rad (near 180 deg).
-            const double theta = gpu_theta(m_sphere, t);
+            const GpuGridRadians theta = gpu_theta(m_sphere, t);
             hSinTheta[t] = (GpuReal)sin(theta);
             hCosTheta[t] = (GpuReal)cos(theta);
         }
         std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
         for (int p = 0; p < nAz; ++p)
         {
-            const double phi = p * m_sphere.azinuthStep;
+            const GpuGridRadians phi = p * m_sphere.azinuthStep;
             hSinPhi[p] = (GpuReal)sin(phi);
             hCosPhi[p] = (GpuReal)cos(phi);
         }
@@ -6943,16 +6954,16 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
         {
-            // Sine and cosine of the exact angle, rounded once. Rounding the
+            // By default, round only the sine and cosine. Rounding the
             // angle first moved FP32 directions by up to 2e-7 rad (near 180 deg).
-            const double theta = gpu_theta(m_sphere, t);
+            const GpuGridRadians theta = gpu_theta(m_sphere, t);
             hSinTheta[t] = (GpuReal)sin(theta);
             hCosTheta[t] = (GpuReal)cos(theta);
         }
         std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
         for (int p = 0; p < nAz; ++p)
         {
-            const double phi = p * m_sphere.azinuthStep;
+            const GpuGridRadians phi = p * m_sphere.azinuthStep;
             hSinPhi[p] = (GpuReal)sin(phi);
             hCosPhi[p] = (GpuReal)cos(phi);
         }
@@ -7931,7 +7942,7 @@ bool HandlerPO::DiffractThetasGpu(const std::vector<PreparedOrientation> &prepar
     std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
     for (int p = 0; p < nAz; ++p)
     {
-        const double phi = p * m_sphere.azinuthStep;
+        const GpuGridRadians phi = p * m_sphere.azinuthStep;
         hSinPhi[p] = (GpuReal)sin(phi);
         hCosPhi[p] = (GpuReal)cos(phi);
     }
