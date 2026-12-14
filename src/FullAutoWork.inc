@@ -1,6 +1,17 @@
 // Included inside FullAutoAdaptive.inc. Scheduling forecasts only: never an
 // accuracy criterion. Times are summed native worker seconds, not elapsed time.
-struct WorkForecast {double seconds=0;size_t jobs=0,measuredWidthJobs=0;bool profiled=true;};
+struct WorkForecast {
+    double seconds=0,packetSaving=0;
+    size_t jobs=0,measuredWidthJobs=0,packetRateJobs=0;
+    bool profiled=true,packetRates=false;
+    WorkForecast Quote(bool useRates)const{
+        WorkForecast out=*this;
+        out.packetRates=useRates;
+        if(useRates)out.seconds-=packetSaving;
+        else out.packetRateJobs=0;
+        return out;
+    }
+};
 class AdditionalWork {
     Engine& e;std::array<unsigned,8> seeds;bool ignoreCoverage,productionOnly,uniformPhi;
     // Repeated physical commands at two packet widths can bound the GPU
@@ -28,10 +39,73 @@ class AdditionalWork {
             return std::min(rows*linearPerRow,std::max(narrow*linearPerRow,1.15*maxDiffraction));
         }
     };
+    // A worker's measured wall clock already includes simultaneous preparation
+    // and diffraction. Price a wider packet at the slowest observed mean per
+    // orientation, then scale only the non-waiting consumer time beyond the
+    // widest supported width. Producers trace the same orientations once.
+    // Do not mix placements or infer the throughput of a new cutoff profile.
+    struct PacketRate {
+        struct Sample {
+            double orientations=0,seconds=0,waiting=0;
+            unsigned seeds=0;
+            void Add(double n,double t,double w,unsigned mask){
+                orientations+=n;seconds+=t;waiting+=w;seeds|=mask;
+            }
+        };
+        struct Fit {size_t width=0;double seconds=0,consumer=0;};
+        std::map<int,std::map<size_t,Sample>> samples;
+        mutable std::map<int,Fit> fits;
+        void Observe(const Job& j,unsigned seed){
+            if(j.count<64||!j.pipeline||j.pairedDepth||
+               !(j.preparedWaitSeconds>=0.&&j.preparedWaitSeconds<=j.processingSeconds)||
+               !std::isfinite(j.processingSeconds))return;
+            samples[j.count][j.inputAngles.size()].Add(j.count,j.processingSeconds,j.preparedWaitSeconds,seed);
+        }
+        static bool Replicated(unsigned bits){
+            for(int i=0;i<3&&bits;++i)bits&=bits-1;
+            return bits!=0;
+        }
+        Fit Calibrate(int count)const{
+            std::map<size_t,Sample> widths;
+            for(const auto& group:samples){
+                if(8LL*group.first<count||group.first>8LL*count)continue;
+                for(const auto& w:group.second){
+                    const auto& s=w.second;
+                    widths[w.first].Add(s.orientations,s.seconds,s.waiting,s.seeds);
+                }
+            }
+            Fit fit;
+            for(const auto& w:widths){
+                const auto& s=w.second;
+                if(!Replicated(s.seeds))continue;
+                fit.seconds=std::max(fit.seconds,s.seconds/s.orientations);
+                if(w.first<12)continue;
+                for(const auto& narrow:widths){
+                    if(2*narrow.first>w.first)break;
+                    const auto& small=narrow.second;
+                    if(Replicated(s.seeds&small.seeds)&&small.waiting>=.5*small.seconds){
+                        fit.width=w.first;
+                        fit.consumer=(s.seconds-s.waiting)/s.orientations;
+                        break;
+                    }
+                }
+            }
+            return fit;
+        }
+        double Cost(int count,size_t rows)const{
+            if(count<64||rows>128||samples.empty())return 0.;
+            auto found=fits.find(count);
+            if(found==fits.end())found=fits.emplace(count,Calibrate(count)).first;
+            const auto& fit=found->second;
+            if(!fit.width||rows>4*fit.width||!(fit.consumer>0.))return 0.;
+            return 1.15*count*(fit.seconds+std::max(0.,double(rows)/fit.width-1.)*fit.consumer);
+        }
+    };
     struct Profile {
         double trace=0,diffraction=0,setup=0,overlap=0;
         size_t observations=0;
         std::map<int,CountTimings> measuredPackets;
+        PacketRate rate;
     };
     // Keep native timing recipes separate from physical cache identities.
     // Corrected parents are assembled; their actual workers have child hashes.
@@ -76,8 +150,15 @@ class AdditionalWork {
         const auto packet=p.measuredPackets.find(count);
         if(!offset&&packet!=p.measuredPackets.end())
             diffraction=packet->second.Diffraction(rows,count*p.diffraction);
+        const double cost=p.setup+trace+diffraction-p.overlap*std::min(trace,diffraction);
+        if(!offset&&!paired&&!p.rate.samples.empty()){
+            const double fitted=p.rate.Cost(count,rows);
+            if(fitted>0.&&std::isfinite(cost)&&p.setup+fitted<cost){
+                ++result.packetRateJobs;result.packetSaving+=cost-(p.setup+fitted);
+            }
+        }
         if(diffraction<linear)++result.measuredWidthJobs;
-        result.seconds+=p.setup+trace+diffraction-p.overlap*std::min(trace,diffraction);
+        result.seconds+=cost;
     }
     void CorrectedCost(WorkForecast& result,int count,int depth,int paired,size_t rows,int offset)const{
         const Engine::CutoffSampleCounts samples(count);
@@ -195,7 +276,12 @@ public:
                 &&j.inputAngles.size()<=(tracePacking?256u:128u)&&j.preparationThreads>0&&j.processingSeconds>0
                 &&j.diffractionSeconds>0&&std::isfinite(j.diffractionSeconds)){
                 const auto seed=std::find(seeds.begin(),seeds.end(),j.seed);
-                if(seed!=seeds.end())p.measuredPackets[j.count].Observe(j,1u<<(seed-seeds.begin()));
+                if(seed!=seeds.end()){
+                    const unsigned bit=1u<<(seed-seeds.begin());
+                    p.measuredPackets[j.count].Observe(j,bit);
+                    if(tracePacking&&e.dispatchThreads>0&&e.local&&e.incremental&&e.angularCache&&e.QueueEnabled())
+                        p.rate.Observe(j,bit);
+                }
             }
             ++p.observations;
         }
@@ -203,6 +289,13 @@ public:
     }
     size_t CoverageIndexBytes()const{return coverageBudget->bytes;}
     size_t CoverageIndexLimit()const{return coverageBudget->limit;}
+    bool HasPacketRates()const{
+        for(const auto& item:profiles)for(const auto& group:item.second.rate.samples)
+            if(!group.second.empty()&&group.second.rbegin()->first>=12)return true;
+        // Phi-specific planners are created during the original quote.
+        for(const auto& work:phiWork)if(work.second&&work.second->HasPacketRates())return true;
+        return false;
+    }
     int CompletePrefix(int maximum,int depth,int paired,double angle){
         if(!uniformPhi&&!e.thetaPhi.empty()){
             const auto at=std::lower_bound(e.theta.begin(),e.theta.end(),angle);
@@ -224,13 +317,16 @@ public:
         }
         int power=0;for(int n=1;n<=complete;){power=n;if(n>complete/2)break;n*=2;}return power;
     }
-    WorkForecast Forecast(const std::vector<Engine::WorkRequest>& requests){
+    WorkForecast Forecast(const std::vector<Engine::WorkRequest>& requests,bool packets=false){
         if(!uniformPhi&&!e.thetaPhi.empty()){
-            WorkForecast total;const auto groups=PhiRequests(e,requests);
-            for(const auto& group:groups){PhiScope scope(e,group.first);auto& work=phiWork[group.first];if(!work){work.reset(new AdditionalWork(e,seeds.data(),ignoreCoverage,productionOnly,true));work->coverageBudget=coverageBudget;}const auto part=work->Forecast(group.second);
-                total.seconds+=part.seconds;total.jobs+=part.jobs;total.measuredWidthJobs+=part.measuredWidthJobs;total.profiled=total.profiled&&part.profiled;}return total;
+            WorkForecast total;total.packetRates=packets;const auto groups=PhiRequests(e,requests);
+            for(const auto& group:groups){PhiScope scope(e,group.first);auto& work=phiWork[group.first];if(!work){work.reset(new AdditionalWork(e,seeds.data(),ignoreCoverage,productionOnly,true));work->coverageBudget=coverageBudget;}const auto part=work->Forecast(group.second,packets);
+                total.seconds+=part.seconds;total.jobs+=part.jobs;total.measuredWidthJobs+=part.measuredWidthJobs;
+                total.packetRateJobs+=part.packetRateJobs;total.profiled=total.profiled&&part.profiled;}return total;
         }
-        auto saved=forecasts.find(requests);if(saved!=forecasts.end())return saved->second;
+        // Same requested rows, cache lookups and native legs in both quotes.
+        // Store only the time delta, without copying the angular plan twice.
+        auto saved=forecasts.find(requests);if(saved!=forecasts.end())return saved->second.Quote(packets);
         WorkForecast result;std::map<Slot,std::vector<double>> planned;
         auto covered=[&](const Engine::WorkRequest& r,unsigned seed,double angle){
             if(Covered(r.count,r.offset,r.depth,r.pairedDepth,seed,angle))return true;
@@ -295,7 +391,7 @@ public:
                 for(int offset=0;offset<r.count;offset+=block)leaf(Engine::WorkRequest{std::min(block,r.count-offset),offset,r.depth,r.pairedDepth,r.angles});
             }
         }
-        forecasts.emplace(requests,result);return result;
+        forecasts.emplace(requests,result);return result.Quote(packets);
     }
 };
 bool ShareMiddleWindow(const Engine& e,const std::vector<int>& depths,const Budgets& counts,const std::vector<size_t>& ids){

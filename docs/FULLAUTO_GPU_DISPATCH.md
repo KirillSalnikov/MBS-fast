@@ -100,7 +100,7 @@ seeds and one second of measured processing time are required. The larger
 of this local fraction and the cumulative fraction sets the width cap for
 that interval. A new process starts with an empty history.
 
-Each interval is capped at 24, 64, 128 or 256 requested rows for
+The ordinary policy caps each interval at 24, 64, 128 or 256 requested rows for
 measured waits starting at 35%, 50%, 65% or 75% respectively. The scheduler
 limits the union to 256 rows. It first tries the widest eligible group and
 can make up to eight further forecast probes to refine a narrower choice.
@@ -115,6 +115,37 @@ extra time allowance. The same restriction applies when only a subset
 of the next round has a known price. The selected, additional and joint
 packets must all have measured cost models. An unpriced packet cannot be
 admitted by this rule.
+
+With an explicit `--fullauto-dispatch-threads`, the scheduler can first
+try directions for which the prefix check already requested more samples.
+At 50% wait or above it can combine up to 128 such rows per interval.
+The cap for the union is still 256. The full forecast must be known, the
+prefix step must be unchanged and the joint packet must fit the normal
+1800 worker-second budget. The packet must save at least 15% over separate
+passes and add at most 80% of the standalone cost of the new rows. Both
+estimates include all eight seeds and correction legs.
+
+This decision uses measured pipeline wall time at the current producer
+count. It requires two widths differing by at least a factor of two, at
+least 12 directions at the wider setting and four common production seeds.
+The narrow packets must have spent at least half the measured time waiting.
+The model compares the same depth, azimuth rule, controls, kernel and
+cutoff role. It uses zero-offset, unpaired native packets with at least
+64 orientations and sample counts within a factor of eight of the request.
+It charges the slowest mean wall time per orientation among replicated
+widths. Beyond the reference width it scales only the consumer time that
+was spent outside the wait. The estimate includes a 15% margin and never
+extends beyond four times that width or 128 rows. Uncalibrated legs retain
+the ordinary forecast. This changes scheduling only.
+
+The controller also compares starting with the leading error cohort and
+finishing its compatible prefix first. This order must advance more
+requested rows without splitting a coupled output or adding jobs across
+the two partitions. Deferring other work requires at least a 5% forecast
+saving on the same union of requests. Check
+`trace_pack_from_leading_cohort`, `trace_pack_prior_partition_seconds`,
+`trace_pack_proposed_partition_seconds`, `trace_pack_required_only` and
+`native_jobs_priced_from_packet_rates` in the round receipt.
 
 Inspect `trace_pack_extra_rows`, `trace_pack_cohorts` and
 `trace_pack_wait_fraction` in `round_work_limit.json`. Compare

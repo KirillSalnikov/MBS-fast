@@ -185,6 +185,74 @@ void MeasuredPacketCost(const std::string& root){
     std::cout<<"PASS measured packet costs, two matching seeds, bounded width and offset fallback\n";
 }
 
+void RequiredPacketRates(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=e.coherent=e.productivePadding=e.kernel.pipeline=true;
+    e.sharedMeans=e.controls=true;e.gpus={"0"};e.dispatchThreads=24;e.orientationBlock=65536;
+    e.phi=64;e.executionRound=50;e.roundLimit=512;e.balancedCorrection=false;
+    e.theta.clear();std::vector<size_t> ids;
+    for(size_t id=0;id<130;++id){e.theta.push_back(.1*id);ids.push_back(id);}
+    const std::vector<int> depths={8};
+    // Frozen scheduler inputs, not an optical accuracy or throughput test.
+    // Startup work is counted once per packet. Measured consumer time at
+    // width 32 is 12 s. At width 83 the projection is (20+51*12/32)*1.15.
+    size_t serial=0;
+    auto add=[&](size_t index,size_t width,int threads,double wait){
+        Job j;e.SetSampling(j,4096,e.seeds.at(index),8,{e.theta.begin(),e.theta.begin()+width},false);
+        j.identity="packet"+Number(++serial);j.folder=root+"/"+j.identity;
+        j.seconds=j.processingSeconds=20;j.traceSeconds=19;
+        j.diffractionSeconds=width==3?6.5:11.;j.preparationThreads=threads;
+        j.preparedWaitSeconds=wait;j.pipelineChunks=8;e.CacheJob(j);
+    };
+    auto probe=[&](bool calibrated,int count=8192,size_t width=83){
+        AdditionalWork timing(e,e.seeds.data(),true);
+        return timing.Forecast({{count,0,8,0,{e.theta.begin(),e.theta.begin()+width}}},calibrated);
+    };
+    for(size_t k=0;k<8;++k)add(k,3,24,13);
+    for(size_t k=0;k<3;++k)add(k,32,24,8);
+    add(3,32,4,8);
+    Require(probe(true).packetRateJobs==0,"calibration combined too few matching scrambles or mixed placements");
+    add(3,32,24,8);
+    const auto full=probe(true);
+    Require(full.packetRateJobs==8&&full.jobs==8&&std::fabs(full.seconds-8*2*1.15*(20.+51.*12/32))<1e-8,
+            "wide packet cost, safety factor or all eight physical jobs lost");
+    Require(probe(false).seconds>full.seconds&&probe(true,8192,129).packetRateJobs==0&&
+            probe(true,65536).packetRateJobs==0,"rate used outside bounded counts, size or opt-in");
+    e.productivePadding=false;Require(!probe(true).packetRateJobs,"calibration bypassed opt-in");e.productivePadding=true;
+    e.nativeProfiledBlocks=16;e.nativeProcessingSeconds=100;e.nativePreparedWaitSeconds=80;
+    for(unsigned seed:e.seeds){
+        Job j;e.SetSampling(j,4096,seed,8,e.theta,false);j.assembled=true;
+        j.identity="available"+Number(seed);j.folder=root+"/"+j.identity;e.CacheJob(j);
+    }
+    Statistics stats;stats.interval.resize(ids.size());stats.ratioInterval.resize(ids.size());
+    Budgets base(1,std::vector<int>(ids.size(),4096)),goal=base,required=base;
+    for(size_t i=0;i<83;++i){goal[0][i]=8192;if(i)required[0][i]=8192;}
+    AdditionalWork work(e,e.seeds.data());
+    for(size_t width:{size_t(3),size_t(20)}){
+        std::vector<size_t> anchor(ids.begin(),ids.begin()+width);
+        auto selected=goal;
+        BoundRoundWork(e,work,base,selected,depths,ids,stats,{}, {},nullptr,{{1.,anchor}},&required);
+        Require(selected==goal,"failed to finish the complete already requested prefix");
+        const auto report=Read(root+"/round_work_limit.json");
+        Require(report.find("\"trace_pack_required_only\":true")!=std::string::npos&&
+                report.find("\"native_jobs_priced_from_packet_rates\":8")!=std::string::npos,
+                "missing calibrated pricing receipt");
+    }
+    // A non-mandatory member prevents the whole coupled stencil from
+    // entering the wider rule. The other coupled group differs in phi.
+    auto selected=base;
+    for(size_t i=0;i<3;++i)selected[0][i]=8192;
+    required[0][4]=4096;
+    std::vector<std::pair<double,std::vector<size_t>>> rank={{1.,{0,1,2}},{.9,{3,4}},{.8,{7,8}}};
+    auto quote=[&](const Budgets& b){return work.Forecast(BudgetRequests(e,depths,b,ids),true);};
+    auto cost=quote(selected);const auto previous=selected,originalGoal=goal;
+    const auto original=quote(originalGoal);e.thetaPhi[8]=16;
+    auto rejected=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,selected,cost,original,
+                                      1800.,quote,&depths,false,&required);
+    Require(!rejected.trials&&!rejected.added&&selected==previous,"admitted a partially required or different-phi stencil");
+    std::cout<<"PASS measured throughput, fixed placement, mandatory packets and coupled rows\n";
+}
+
 void ShortPacketPressure(const std::string& root){
     ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
     e.nonconvexGeometry=true;e.coherent=true;e.productivePadding=true;e.phi=64;
@@ -454,6 +522,7 @@ int main(int argc,char** argv){try{
     ShortPacketPressure(root+"/short_pressure");
     WaitDrivenCohorts(root+"/wait_cohorts");
     MeasuredPacketCost(root+"/measured_packets");
+    RequiredPacketRates(root+"/required_packets");
     if(argc==3)MeasuredCutoffPartition(root+"/measured_partition",argv[2]);
     CompatibleBackfill(root+"/compatible_backfill");
     TraceSharingBatch(root+"/trace_sharing_batch");

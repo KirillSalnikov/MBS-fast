@@ -4,6 +4,8 @@
 // same Sobol interval without paying for another ray tree.
 struct TracePackDecision {
     size_t added=0,cohorts=0,trials=0;
+    bool requiredOnly=false,leading=false;
+    double priorPartition=0,proposedPartition=0;
     double wait=0,aggregate=0,recent=-1,base=0,separate=0,combined=0;
 };
 template<class Forecast>
@@ -12,12 +14,16 @@ TracePackDecision PackWaitingTraceRows(
         const std::vector<size_t>& ids,const std::vector<std::pair<double,std::vector<size_t>>>& rank,
         const Budgets* residual,Budgets& selected,WorkForecast& price,
         const WorkForecast& original,double budget,const Forecast& estimate,
-        const std::vector<int>* depths=nullptr,bool shortened=false){
+        const std::vector<int>* depths=nullptr,bool shortened=false,
+        const Budgets* required=nullptr){
     TracePackDecision decision;
     // A missing profile for a different future interval need not serialize
     // the priced subset. Require complete forecasts for the selected packet,
     // the candidate in isolation and the joint packet in every case.
     const bool subset=!original.profiled&&e.pricedSubround&&e.unknownRoundFeedback&&e.executionRound>=0;
+    // The wider policy is restricted to *already failed* prefix checks.
+    // Other work and unknown-price subrounds keep the narrow policy below.
+    if(required&&(!original.profiled||!price.packetRates||shortened||price.seconds>budget))return decision;
     if(!e.config.useGpu||!e.coherent||e.go||!e.nonconvexGeometry||!e.local||
        !e.productivePadding||!e.angularCache||(e.controls&&!e.sharedMeans)||
        !e.incremental||!e.QueueEnabled()||RoundPhysicalGpus(e)!=1||
@@ -52,7 +58,8 @@ TracePackDecision PackWaitingTraceRows(
         const double recent=(depths&&level<depths->size())?
             e.MatchingTraceWait((*depths)[level],std::get<0>(item.first),item.second):-1.;
         decision.recent=std::max(decision.recent,recent);
-        const size_t limit=widthLimit(std::max(decision.aggregate,recent));
+        const double wait=std::max(decision.aggregate,recent);
+        const size_t limit=required?(wait>=.50?128:0):widthLimit(wait);
         if(item.second<limit)spare[item.first]=limit-item.second;
     }
     decision.wait=std::max(decision.aggregate,decision.recent);
@@ -71,7 +78,8 @@ TracePackDecision PackWaitingTraceRows(
                 if(next<=selected[l][id])continue;
                 // Do not extend an existing partial allocation or open a
                 // different interval merely to get a wider diffraction grid.
-                if(occupied.count(id)||selected[l][id]!=current[l][id]){
+                if(occupied.count(id)||selected[l][id]!=current[l][id]||
+                   (required&&next>required->at(l).at(id))){
                     eligible=false;break;
                 }
                 const auto key=recipe(l,id,next);
@@ -97,7 +105,8 @@ TracePackDecision PackWaitingTraceRows(
     decision.base=price.seconds;
     // When the previous pass had to shorten a 4x (or larger) request, never
     // undo the reduction or increase a forecast that already exceeds budget.
-    const double limit=std::max(budget,price.seconds)+((shortened||subset)?0.:std::min(.12*price.seconds,budget/10.));
+    const double limit=required?budget:
+        std::max(budget,price.seconds)+((shortened||subset)?0.:std::min(.12*price.seconds,budget/10.));
     const auto admit=[&](size_t groups,WorkForecast& accepted){
         ++decision.trials;
         const size_t width=ends[groups-1];
@@ -108,11 +117,14 @@ TracePackDecision PackWaitingTraceRows(
         }
         const auto together=estimate(joint);
         if(!together.profiled||together.jobs!=price.jobs||!(together.seconds>0.)||
-            together.seconds>limit||(!subset&&together.seconds>=original.seconds))return false;
+            (required&&!together.packetRateJobs)||
+            together.seconds>limit||(!subset&&together.seconds>=original.seconds&&
+                !(required&&joint==wanted&&together.seconds==original.seconds)))return false;
         const auto apart=estimate(separate);
         if(!apart.profiled||!apart.jobs||!std::isfinite(apart.seconds)||!(apart.seconds>0.)||
-           together.seconds>price.seconds+.25*apart.seconds||
+           together.seconds>price.seconds+(required?.80:.25)*apart.seconds||
            together.seconds>.85*(price.seconds+apart.seconds))return false;
+        decision.requiredOnly=required!=nullptr;
         decision.added=width;decision.cohorts=groups;
         decision.separate=apart.seconds;decision.combined=together.seconds;
         accepted=together;return true;
@@ -134,4 +146,50 @@ TracePackDecision PackWaitingTraceRows(
         price=accepted;
     }
     return decision;
+}
+
+// Price the first complete error cohort *before* unrelated intervals consume
+// the round. In particular a cheap 512->1024 can crowd out many directions
+// which need exactly the 4096->8192 trace of the highest priority output.
+// Compare the cost of doing the same union of work in both orders. Never
+// displace a coupled output, split a prefix, or credit shared residual work
+// twice in this comparison.
+template<class Forecast>
+TracePackDecision PackRequiredTraceRows(
+        const Engine& e,const Budgets& current,const Budgets& step,
+        const std::vector<size_t>& ids,const std::vector<std::pair<double,std::vector<size_t>>>& rank,
+        const Budgets* residual,Budgets& selected,WorkForecast& price,
+        const WorkForecast& original,double budget,const Forecast& estimate,
+        const std::vector<int>& depths,const Budgets& required,const std::set<size_t>& coupled){
+    if(rank.empty()||!original.profiled||!(original.seconds>0.))return {};
+    const auto fixed=estimate(current);
+    if(!fixed.profiled||fixed.jobs||fixed.seconds!=0.)return {};
+    Budgets lead=current;
+    for(size_t id:rank.front().second)for(size_t l=0;l<current.size();++l)
+        lead[l][id]=step[l][id];
+    auto leadPrice=estimate(lead);
+    auto pack=PackWaitingTraceRows(e,current,step,ids,rank,residual,lead,leadPrice,
+        original,budget,estimate,&depths,false,&required);
+    if(!pack.added)return {};
+    Budgets deferred=current,added=current;
+    size_t take=0,leave=0;
+    for(size_t id:ids)for(size_t l=0;l<current.size();++l){
+        if(selected[l][id]==lead[l][id])continue;
+        if(lead[l][id]==current[l][id]){
+            if(coupled.count(id))return {};
+            deferred[l][id]=selected[l][id];++leave;
+        }else if(selected[l][id]==current[l][id]){
+            added[l][id]=lead[l][id];++take;
+        }else return {};
+    }
+    if(!take||take<=leave)return {};
+    const auto baseline=estimate(selected),next=estimate(added),later=estimate(deferred);
+    if(!baseline.profiled||!next.profiled||!later.profiled||!next.jobs||
+       leadPrice.jobs+later.jobs>baseline.jobs+next.jobs)return {};
+    pack.priorPartition=baseline.seconds+next.seconds;
+    pack.proposedPartition=leadPrice.seconds+later.seconds;
+    if(!(pack.proposedPartition<(leave?.95:1.)*pack.priorPartition))return {};
+    pack.leading=true;
+    selected=std::move(lead);price=leadPrice;
+    return pack;
 }
