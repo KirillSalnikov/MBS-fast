@@ -169,6 +169,10 @@ bool SelectAutomaticDepth(Engine& e){
             if(!chosen.passed||r.forecast<chosen.forecast||(r.forecast==chosen.forecast&&r.depth<chosen.depth))chosen=r;}
         else if(!chosen.passed)chosen=r;};
     try{
+        // Startup can restore the production index with controls enabled.
+        // Depth pilots use raw samples, so look up that domain as well before
+        // retracing a narrower subset of an already saved Sobol block.
+        if(!e.go)e.WarmCache();
         if(!e.go&&e.depthSharing){e.target=e.AnchorDepth();e.VerifyDepthSharing(x);}
         for(int depth:DS::Candidates(searchStart,e.depthMaximum)){
             if(referenceFailed)break;

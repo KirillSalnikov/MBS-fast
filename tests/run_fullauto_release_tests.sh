@@ -11,12 +11,12 @@ task_output=$(cd "$task_output" && pwd)
 make -C "$task_root/cpu" -j2
 task_binary="$task_root/cpu/bin/mbs_po_mpi"
 mapfile -t task_objects < <(find "$task_root/cpu/build/obj" -name '*.o' ! -name main.o ! -name FullAuto.o | sort)
-for task_probe in fullauto_residual_schedule_probe fullauto_round_latency_probe fullauto_residual_budget_probe fullauto_execution_progress_probe; do
+for task_probe in fullauto_residual_schedule_probe fullauto_round_latency_probe fullauto_residual_budget_probe fullauto_execution_progress_probe fullauto_startup_probe; do
     "${MPI_CXX:-/usr/bin/mpicxx}" -std=c++11 -O2 -fopenmp -DUSE_MPI \
         -I"$task_root/src" -I"$task_root/src/cuda" \
         "$task_root/tests/$task_probe.cpp" "${task_objects[@]}" -lm -lgomp -o "$task_output/bin/$task_probe"
     case "$task_probe" in
-        fullauto_residual_budget_probe) "$task_output/bin/$task_probe" "$task_output/$task_probe" "$task_binary" ;;
+        fullauto_residual_budget_probe|fullauto_startup_probe) "$task_output/bin/$task_probe" "$task_output/$task_probe" "$task_binary" ;;
         fullauto_execution_progress_probe)
             "$task_output/bin/$task_probe" "$task_output/${task_probe}_persistent" "$task_binary" persistent
             "$task_output/bin/$task_probe" "$task_output/${task_probe}_process" "$task_binary" process ;;
