@@ -1054,10 +1054,10 @@ int RunAdaptive(Engine& e){
         std::vector<RoundOutputPriority> outputPriorities;double worstOutputTotal=-1;
         if(positive&&!budget.outputPass)for(size_t q=0;q<e.theta.size();++q){const auto residual=ResidualAt(e,interp,ids,q);const auto metric=BudgetMetric(e,output,q,residual);if(MetricWithinBudget(e,metric,residual))continue;
             const auto support=QueryWeights(e,state.knots,e.theta[q]);
-            RefineError(e,work,depths,state.counts,proposed,ids,stage,support,metric,output.mean[q],e.theta[q],"interpolated_output",refinement);
+            std::vector<size_t> nodes;
+            RefineError(e,work,depths,state.counts,proposed,ids,stage,support,metric,output.mean[q],e.theta[q],"interpolated_output",refinement,{},{},&nodes);
             const double total=MetricTotal(e,metric,residual);
-            if(total>worstOutputTotal){worstOutputTotal=total;std::vector<size_t> nodes;for(const auto& w:support)nodes.push_back(w.first);
-                outputPriorities={{metric.error,nodes}};}}
+            if(total>worstOutputTotal){worstOutputTotal=total;outputPriorities={{metric.error,nodes}};}}
         MergeGrowingBudgets(proposed,angularSampling.proposed);
         outputPriorities.insert(outputPriorities.end(),angularSampling.priorities.begin(),angularSampling.priorities.end());
         grew=false;for(size_t l=0;l<proposed.size();++l)for(size_t id:ids)grew=grew||proposed[l][id]>state.counts[l][id];

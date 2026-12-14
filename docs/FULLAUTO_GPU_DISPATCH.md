@@ -156,3 +156,28 @@ matching sample was insufficient. The
 `trace_pack_combined_seconds` fields are model predictions. Use worker
 phase timings to measure the actual change. A pilot, a fixed small set of
 directions or a previously committed packet can still use a narrow grid.
+
+### Expensive interpolation knots
+
+The same opt-in scheduling mode can defer growth of the longest base
+prefix for a failing interpolated output. This is a local incremental
+decision for three to five knots using the same azimuthal rule. All
+prefixes must be powers of two with room to double. The maximum length
+must reach 4,096 and at least four times the minimum. At least two knots
+continue growing. Prior requests from other tests remain in force.
+
+For each retained knot form the centered eight-scramble vector of the
+weighted base contribution. For a ratio with current value `r`, project
+each sample onto `Mij - r M11` before centering. Let `u` be the sum for
+the knots to grow and `v` the total centered vector over the full stencil
+and all levels. The sum of the individual omitted norms must be at most
+`0.05 ||v||`. With `a = 1 - 1/sqrt(2)` the predicted variance reduction
+`(2 a dot(u,v) - a² dot(u,u)) / 7` must retain at least 95% of the
+positive full-stencil gain. Both choices need measured cost profiles and
+the shorter proposal must cost at most 70% of the full proposal.
+
+The solver still recomputes the complete interpolant and its intervals
+from all eight sets. This forecast never certifies a row. The columns
+`deferred_norm_fraction`, `retained_gain_fraction`,
+`scheduled_worker_seconds` and `deferred_theta_ids` describe each such
+decision before merging requests and enforcing the round time budget.

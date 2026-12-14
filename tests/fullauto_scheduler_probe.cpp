@@ -63,6 +63,65 @@ int main(int argc,char** argv){try{
     Budgets proposed=ratioState.counts;AdditionalWork ratioCost(ratioEngine,ratioEngine.seeds.data());std::ostringstream log;log<<RefinementHeader();
     RefineError(ratioEngine,ratioCost,{6,8},ratioState.counts,proposed,{0,1,2},ratioData,{{1,1}},metric,rs.mean[1],175,"ratio_regression",log);
     Require(proposed[0]==ratioState.counts[0]&&proposed[1][1]==128,"selected raw variance instead of ratio influence");
+    // A weak fifth cubic knot can be many prefixes ahead of the other four.
+    // Keep using it in the estimator without automatically doubling its prefix.
+    {
+        RunConfig gpu;gpu.useGpu=true;Engine ctl(args,gpu);AdaptiveState plan;
+        InitTest(ctl,std::string(argv[1])+"/support",5,1,plan);
+        ctl.maxCount=1<<20;ctl.orientationBlock=65536;ctl.phi=64;
+        ctl.nonconvexGeometry=ctl.coherent=ctl.incremental=ctl.angularCache=ctl.productivePadding=true;
+        ctl.workQueuePolicy="on";
+        const Budgets now={{8192,8192,8192,16384,65536}};
+        const std::vector<std::pair<size_t,double>> weights={{0,-.08},{1,.32},{2,.99},{3,-.28},{4,.05}};
+        const std::vector<size_t> cheap={0,1,2,3};
+        AdaptiveData d;d.levels.assign(1,Samples(8,Matrix(5)));d.costs.assign(1,std::vector<double>(5,1));
+        Mueller ref{};ref[0]=10;ref[1]=5;
+        auto setData=[&](double raw,double ratioNoise){
+            for(int s=0;s<8;++s)for(int r=0;r<5;++r){
+                auto& row=d.levels[0][s][r];row[0]=10+a[s]*(r==4?raw:1);
+                row[1]=.5*row[0]+b[s]*(r==4?ratioNoise:1);
+            }
+        };
+        auto choose=[&](bool ratio,const Budgets& counts,const char* why,bool mandatory=false){
+            Budgets requested=counts;std::vector<size_t> result;
+            if(mandatory)requested[0][4]*=2;
+            AdditionalWork cost(ctl,ctl.seeds.data());std::ostringstream details;
+            RefineError(ctl,cost,{8},counts,requested,plan.knots,d,weights,
+                        {ratio?1:0,ratio,.07},ref,174,why,details,{},{},&result);
+            Require(requested[0][4]==counts[0][4]*((result.size()==5||mandatory)?2:1),"lost mandatory or deferred growth");
+            if(result.size()==4)Require(details.str().find(",5,4,")!=std::string::npos,"missing deferred node log");
+            return result;
+        };
+        const char* output="interpolated_output";
+        setData(.1,2);
+        Require(choose(false,now,output)==plan.knots,"unpriced support was split");
+        ProfileJob(ctl,64,0,8,0,999,{170,175},"support-price");
+        Require(choose(false,now,output)==cheap,"charged a full prefix for a quiet stencil tail");
+        Require(choose(false,now,output,true)==cheap,"lost independent mandatory growth");
+        Require(choose(true,now,output)==plan.knots,"ratio influence ignored");
+        Require(choose(false,now,"audit_interpolated")==plan.knots,"independent audit support was split");
+        setData(2,.1);
+        Require(choose(true,now,output)==cheap,"ratio projection failed to remove common amplitude");
+        Require(choose(false,now,output)==plan.knots,"material fluctuation was deferred");
+        setData(.1,.1);
+        ctl.thetaPhi[4]=16;
+        Require(choose(false,now,output)==plan.knots,"mixed azimuthal rules were split");
+        ctl.thetaPhi.clear();
+        Require(choose(false,{{8192,8192,8192,8192,16384}},output)==plan.knots,"small prefix spread was split");
+        Require(choose(false,{{8192,8192,8192,8192,62000}},output)==plan.knots,"irregular prefix was split");
+        // Two large, opposite tail influences must not pass as one quiet row.
+        const Budgets paired={{8192,8192,8192,65536,65536}};
+        for(int s=0;s<8;++s){
+            d.levels[0][s][3][0]=10+.5*a[s];
+            d.levels[0][s][4][0]=10+2.8*a[s];
+        }
+        Require(choose(false,paired,output)==plan.knots,"cancelled tail hid two material influences");
+        setData(.1,.1);
+        for(int s=0;s<8;++s)d.levels[0][s][3][0]=10+.1*a[s];
+        Require(choose(false,paired,output)==std::vector<size_t>({0,1,2}),"quiet same-window pair was not deferred together");
+        ctl.productivePadding=false;
+        Require(choose(false,now,output)==plan.knots,"disabled scheduler affected refinement");
+    }
     // Failed audit at one angle must not double other angles or quiet levels.
     Engine auditEngine(args,config);AdaptiveState auditState;InitTest(auditEngine,std::string(argv[1])+"/audit",3,3,auditState);
     AdaptiveData auditData;auditData.levels.assign(3,Samples(8,Matrix(3)));auditData.costs.assign(3,std::vector<double>(3,1));
