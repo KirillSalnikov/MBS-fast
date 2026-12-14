@@ -3,7 +3,7 @@
 // stencil.  On a trace-bound device another *whole* stencil can use the
 // same Sobol interval without paying for another ray tree.
 struct TracePackDecision {
-    size_t added=0,cohorts=0,trials=0;
+    size_t added=0,cohorts=0,trials=0,retainedCohorts=0;
     bool requiredOnly=false,leading=false;
     double priorPartition=0,proposedPartition=0;
     double wait=0,aggregate=0,recent=-1,base=0,separate=0,combined=0;
@@ -15,7 +15,7 @@ TracePackDecision PackWaitingTraceRows(
         const Budgets* residual,Budgets& selected,WorkForecast& price,
         const WorkForecast& original,double budget,const Forecast& estimate,
         const std::vector<int>* depths=nullptr,bool shortened=false,
-        const Budgets* required=nullptr){
+        const Budgets* required=nullptr,bool leadingIntervalsOnly=false){
     TracePackDecision decision;
     // A missing profile for a different future interval need not serialize
     // the priced subset. Require complete forecasts for the selected packet,
@@ -47,6 +47,14 @@ TracePackDecision PackWaitingTraceRows(
         ++scheduled[recipe(l,id,selected[l][id])];
     }
     if(seen.empty())return decision;
+    // A direct row can outrank an interpolated output already admitted to
+    // this round. Keep that output but reserve new slots for the leading
+    // trace. Otherwise cheap intervals from its stencil can crowd it out.
+    std::set<Interval> leadingIntervals;
+    if(leadingIntervalsOnly){
+        for(size_t id:rank.front().second)for(size_t l=0;l<current.size();++l)
+            if(selected[l][id]>current[l][id])leadingIntervals.insert(recipe(l,id,selected[l][id]));
+    }
     // A region may contain several unrelated prefix intervals. A measured
     // stall can only widen a matching interval, never open a new trace.
     const auto widthLimit=[](double fraction)->size_t{
@@ -54,6 +62,7 @@ TracePackDecision PackWaitingTraceRows(
     };
     std::map<Interval,size_t> spare;
     for(const auto& item:scheduled){
+        if(leadingIntervalsOnly&&!leadingIntervals.count(item.first))continue;
         const auto level=std::get<1>(item.first);
         const double recent=(depths&&level<depths->size())?
             e.MatchingTraceWait((*depths)[level],std::get<0>(item.first),item.second):-1.;
@@ -167,9 +176,21 @@ TracePackDecision PackRequiredTraceRows(
     Budgets lead=current;
     for(size_t id:rank.front().second)for(size_t l=0;l<current.size();++l)
         lead[l][id]=step[l][id];
+    size_t retained=0;
+    if(!coupled.empty()&&rank.front().second.size()==1&&!coupled.count(rank.front().second.front())){
+        for(const auto& group:rank){
+            bool kept=false;
+            for(size_t id:group.second)if(coupled.count(id)){
+                for(size_t l=0;l<current.size();++l)if(selected[l][id]>lead[l][id]){
+                    lead[l][id]=selected[l][id];kept=true;
+                }
+            }
+            retained+=kept;
+        }
+    }
     auto leadPrice=estimate(lead);
     auto pack=PackWaitingTraceRows(e,current,step,ids,rank,residual,lead,leadPrice,
-        original,budget,estimate,&depths,false,&required);
+        original,budget,estimate,&depths,false,&required,retained>0);
     if(!pack.added)return {};
     Budgets deferred=current,added=current;
     size_t take=0,leave=0;
@@ -189,7 +210,7 @@ TracePackDecision PackRequiredTraceRows(
     pack.priorPartition=baseline.seconds+next.seconds;
     pack.proposedPartition=leadPrice.seconds+later.seconds;
     if(!(pack.proposedPartition<(leave?.95:1.)*pack.priorPartition))return {};
-    pack.leading=true;
+    pack.leading=true;pack.retainedCohorts=retained;
     selected=std::move(lead);price=leadPrice;
     return pack;
 }

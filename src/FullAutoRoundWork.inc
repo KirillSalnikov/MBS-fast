@@ -477,7 +477,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             const auto all=measured(wanted);
             tracePack=PackRequiredTraceRows(e,current,packingStep,ids,rank,residualCounts,
                 selected,forecast,all,budget,measured,depths,*requiredPrefixes,coupled);
-            if(tracePack.leading)active=1;
+            if(tracePack.leading)active=1+tracePack.retainedCohorts;
             else{
                 auto base=measured(selected);
                 tracePack=PackWaitingTraceRows(e,current,packingStep,ids,rank,residualCounts,
@@ -508,6 +508,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"native_jobs_priced_from_packet_rates\":"+Number(accepted?forecast.packetRateJobs:0)
         +",\"trace_pack_required_only\":"+(tracePack.requiredOnly?"true":"false")
         +",\"trace_pack_from_leading_cohort\":"+(tracePack.leading?"true":"false")
+        +",\"trace_pack_retained_cohorts\":"+Number(tracePack.retainedCohorts)
         +",\"trace_pack_prior_partition_seconds\":"+Number(tracePack.priorPartition)
         +",\"trace_pack_proposed_partition_seconds\":"+Number(tracePack.proposedPartition)
         +",\"partition_packing_extra_rows\":"+Number(partitionPackingRows)

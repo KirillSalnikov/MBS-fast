@@ -250,6 +250,39 @@ void RequiredPacketRates(const std::string& root){
     auto rejected=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,selected,cost,original,
                                       1800.,quote,&depths,false,&required);
     Require(!rejected.trials&&!rejected.added&&selected==previous,"admitted a partially required or different-phi stencil");
+    // A single highest-error direct row and an already selected output
+    // stencil compete for a round. A cheap third prefix can be deferred.
+    // Do not discard the stencil or fill its packet instead of the leader.
+    e.thetaPhi.clear();
+    Budgets start=base;
+    start[0][1]=start[0][2]=start[0][4]=1024;
+    start[0][3]=2048;
+    auto next=start,admitted=start;
+    rank={{1.,{0}},{.99,{1,2}},{.98,{3}},{.97,{4}}};
+    for(size_t id=0;id<85;++id){
+        next[0][id]*=2;
+        if(id<4)admitted[0][id]=next[0][id];
+        if(id>=5)rank.push_back({.9,{id}});
+    }
+    auto model=[&](const Budgets& b){
+        WorkForecast v;v.packetRates=true;std::set<int> windows;
+        for(size_t id:ids)if(b[0][id]>start[0][id]){
+            windows.insert(start[0][id]);v.seconds+=2;
+        }
+        v.jobs=8*windows.size();v.packetRateJobs=v.jobs;
+        v.seconds+=300*windows.size();return v;
+    };
+    const auto fixed=admitted;auto quoted=model(admitted);
+    auto preserved=PackRequiredTraceRows(e,start,next,ids,rank,nullptr,admitted,quoted,
+                                        model(next),850.,model,depths,next,{1,2});
+    Require(preserved.leading&&preserved.retainedCohorts==1&&preserved.added==80
+            &&admitted[0][1]==2048&&admitted[0][2]==2048&&admitted[0][3]==2048
+            &&admitted[0][4]==1024&&admitted[0][84]==8192&&quoted.seconds==766,
+            "leading trace failed to preserve the admitted output while filling compatible direct rows");
+    admitted=fixed;quoted=model(admitted);
+    const auto capped=PackRequiredTraceRows(e,start,next,ids,rank,nullptr,admitted,quoted,
+                                           model(next),600.,model,depths,next,{1,2});
+    Require(!capped.added&&admitted==fixed,"retained output bypassed the measured time limit");
     std::cout<<"PASS measured throughput, fixed placement, mandatory packets and coupled rows\n";
 }
 

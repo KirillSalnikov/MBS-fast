@@ -142,7 +142,10 @@ The controller also compares starting with the leading error cohort and
 finishing its compatible prefix first. This order must advance more
 requested rows without splitting a coupled output or adding jobs across
 the two partitions. Deferring other work requires at least a 5% forecast
-saving on the same union of requests. Check
+saving on the same union of requests. If a single direct row outranks a
+previously admitted output stencil, the planner keeps the stencil in the
+round and fills only the leader's matching intervals. The receipt reports
+these preserved groups in `trace_pack_retained_cohorts`. Check
 `trace_pack_from_leading_cohort`, `trace_pack_prior_partition_seconds`,
 `trace_pack_proposed_partition_seconds`, `trace_pack_required_only` and
 `native_jobs_priced_from_packet_rates` in the round receipt.
