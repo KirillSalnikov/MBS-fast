@@ -90,7 +90,8 @@ def main():
          '--max-reflections','4','--scattering-grid','0','180','1','36',
          '--fullauto','.01','--fullauto-initial','64','--max-orientations','64',
          '--fullauto-max-rounds','1','--fullauto-cpu-workers','2','--threads','2',
-         '--fullauto-mirror','on','--fullauto-work-queue','on',
+         # This probe inspects jobs/*/command.args after the worker exits.
+         '--fullauto-storage','legacy','--fullauto-mirror','on','--fullauto-work-queue','on',
          '--cutoff-profile','off','--fullauto-cutoffs','off','--close','--output',out]
     run(cmd,'controller',(3,))
     state=json.loads((out/'fullauto_status.json').read_text());assert state['mirror_gamma']
