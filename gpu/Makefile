@@ -281,3 +281,10 @@ bin/fullauto_queue_probe: ../tests/fullauto_queue_probe.cpp ../src/FullAuto.cpp 
 	$(CXX) $(CXXFLAGS) $(INCLUDES) ../tests/fullauto_queue_probe.cpp $(filter-out %/main.o %/FullAuto.o,$(OBJECTS)) -o $@ $(LDFLAGS)
 
 $(OBJDIR)/src/cuda/GpuDiffraction.o: $(ROOT)/src/cuda/GpuResidentPrepare.cuh $(ROOT)/src/cuda/GpuConvexQueueMath.cuh $(ROOT)/src/cuda/GpuConvexQueue.h
+
+# Test a sequence of short-lived CPU producers using the real CUDA trace path.
+TRACE_LIFETIME_WRAPS := cudaMalloc cudaMallocHost cudaFree cudaFreeHost \
+	cudaStreamCreateWithFlags cudaStreamDestroy cudaEventCreate cudaEventDestroy
+bin/gpu_trace_lifetime_probe: ../tests/gpu_trace_lifetime_probe.cpp $(filter-out %/main.o %/FullAuto.o,$(OBJECTS))
+	@mkdir -p bin
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@ $(foreach call,$(TRACE_LIFETIME_WRAPS),-Wl,--wrap=$(call)) $(LDFLAGS)

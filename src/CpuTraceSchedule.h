@@ -13,6 +13,13 @@
 namespace CpuTraceSchedule {
 inline bool Fine(const char* value) { return value && value[0]=='1' && value[1]=='\0'; }
 inline int Grain(bool fine) { return fine ? 1 : 4; }
+// A packet can be smaller than the team when RAM is tight. The inner
+// workers share the existing thread and scratch budgets; never round up.
+inline size_t RootLanes(int threadBudget, int owners, size_t scratchBudget, size_t scratch) {
+    if (owners<=0 || threadBudget<=owners || !scratch) return 1;
+    const size_t memoryLanes=scratchBudget/scratch/size_t(owners);
+    return std::max<size_t>(1,std::min({size_t(4),memoryLanes,size_t(threadBudget/owners)}));
+}
 inline size_t ReserveCount(const char* value,bool convex=false) { return TraceTreeReserve::Count(value,convex); }
 
 inline bool ScratchBytes(size_t beamBytes,size_t reserve,size_t base,size_t& bytes) {

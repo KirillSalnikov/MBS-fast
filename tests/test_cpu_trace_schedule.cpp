@@ -86,6 +86,20 @@ int main(){
     assert(Threads(true,16,2,32*scratch,scratch)==2);
     assert(Threads(true,16,16,scratch-1,scratch)==0);
     assert(Threads(true,16,16,16*scratch,scratch)==16);
+    assert(RootLanes(5,1,16*scratch,scratch)==4);
+    assert(RootLanes(5,1,3*scratch,scratch)==3);
+    assert(RootLanes(5,2,4*scratch,scratch)==2);
+    assert(RootLanes(5,2,4*scratch-1,scratch)==1);
+    assert(RootLanes(5,3,16*scratch,scratch)==1);
+    assert(RootLanes(5,5,16*scratch,scratch)==1);
+    assert(RootLanes(5,0,16*scratch,scratch)==1);
+    assert(RootLanes(5,1,16*scratch,0)==1);
+    for (int t=1;t<=32;++t) for (int n=1;n<=t;++n) {
+        for (int m=n;m<=48;++m) {
+            const size_t lanes=RootLanes(t,n,m*scratch,scratch);
+            assert(lanes>=1 && lanes<=4 && lanes*n<=size_t(t) && lanes*n<=size_t(m));
+        }
+    }
     assert(!ScratchBytes(std::numeric_limits<size_t>::max(),2,0,scratch));
     assert(!ScratchBytes(1,std::numeric_limits<size_t>::max(),17,scratch));
     assert(!ScratchBytes(0,1,0,scratch));

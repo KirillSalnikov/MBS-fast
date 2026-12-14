@@ -41,24 +41,57 @@ public:
                 return cost;
             }
         }
-        // A compaction temporarily needs both complete generations. Check the
-        // live size, including the new manifest, rather than the old file size:
-        // deleting a large subtree can make the compacted image very small.
-        if(append&&previous.index-start-previous.live>std::max<uint64_t>(8*1024*1024,previous.live/2)){
-            if(BtrfsOutput(path)){
-                struct statvfs space{};
-                if(fstatvfs(old.fd,&space)==0&&space.f_frsize){
-                    uint64_t bytes=start+48+std::strlen("MBS_FULLAUTO_INDEX_V2")+root.size()+metadata.size();
-                    CheckpointRows([&](const std::string& key,const FullAutoMemoryCatalog::Row& r){
-                        bytes+=48+Relative(key).size()+r.size;
-                    });
-                    if(bytes/space.f_frsize+(bytes%space.f_frsize!=0)>space.f_bavail)
-                        cost.deferredReason="available_data";
-                    else if(bytes>8*1024*1024&&BtrfsMetadataTight(old.fd))
-                        cost.deferredReason="metadata_reserve";
+        // A VHD can run out of host space even when the guest has space.
+        // Query a configured host volume before growing a checkpoint. Do not
+        // guess the Windows drive. Without it normal appends stay unchanged.
+        const char* backing=std::getenv("MBS_FULLAUTO_BACKING_VOLUME");
+        const bool hosted=backing&&*backing;
+        const bool compact=append&&previous.index-start-previous.live>
+            std::max<uint64_t>(8*1024*1024,previous.live/2);
+        if(compact||hosted){
+            struct statvfs space{},host{};
+            const bool guestKnown=compact&&fstatvfs(old.fd,&space)==0&&space.f_frsize;
+            if(hosted)Require(backing[0]=='/'&&statvfs(backing,&host)==0&&host.f_frsize,
+                              "cannot inspect MBS_FULLAUTO_BACKING_VOLUME");
+            auto fits=[](const struct statvfs& fs,uint64_t bytes,uint64_t reserve){
+                const auto blocks=[&](uint64_t n){return n/fs.f_frsize+(n%fs.f_frsize!=0);};
+                return blocks(reserve)<=fs.f_bavail&&blocks(bytes)<=fs.f_bavail-blocks(reserve);
+            };
+            // Leave 2 GiB on the host. This preflight cannot reserve space
+            // against competing writers, so the two-phase commit still applies.
+            const uint64_t reserve=UINT64_C(2)<<30;
+            const uint64_t header=start+48+std::strlen("MBS_FULLAUTO_INDEX_V2")+root.size()+metadata.size();
+            const uint64_t rows=fileCount+directoryCount;
+            const bool metadataTight=compact&&BtrfsOutput(path)&&BtrfsMetadataTight(old.fd);
+            // Bound every path by Canonical's limit. An evicted payload that
+            // is cached again may be counted twice, which is conservative.
+            uint64_t upper=UINT64_MAX;
+            if(rows<=(UINT64_MAX-header)/4144){
+                const auto index=header+rows*4144; // 48-byte entry and 4096-byte path
+                if(residentBytes<=UINT64_MAX-index&&liveSpill<=UINT64_MAX-index-residentBytes)
+                    upper=index+residentBytes+liveSpill;
+            }
+            // Only scan the complete catalogue under pressure. Removing a
+            // subtree can make the current generation much smaller than the old.
+            if(metadataTight||(guestKnown&&!fits(space,upper,0))||(hosted&&!fits(host,upper,reserve))){
+                uint64_t full=header,reusable=0;
+                CheckpointRows([&](const std::string& key,const FullAutoMemoryCatalog::Row& r){
+                    const uint64_t overhead=48+Relative(key).size();
+                    Require(full<=UINT64_MAX-overhead&&r.size<=UINT64_MAX-overhead-full,
+                            "checkpoint size overflow");
+                    full+=overhead+r.size;
+                    if(append&&!r.directory&&r.generation<=checkpointEpoch)reusable+=r.size;
+                });
+                if(guestKnown&&!fits(space,full,0))cost.deferredReason="available_data";
+                else if(metadataTight&&full>8*1024*1024)cost.deferredReason="metadata_reserve";
+                if(hosted&&!fits(host,full,reserve)){
+                    if(compact)cost.deferredReason="backing_volume";
+                    const uint64_t needed=append?full-reusable-start+48:full;
+                    Require(fits(host,needed,reserve),"insufficient backing volume space for checkpoint on "+
+                            std::string(backing)+" (need "+std::to_string(needed)+" bytes plus 2 GiB reserve)");
                 }
             }
-            if(!cost.deferredReason){append=false;cost.compacted=true;}
+            if(compact&&!cost.deferredReason){append=false;cost.compacted=true;}
         }
         std::string name=path+".tmp.XXXXXX";std::vector<char> temp(name.begin(),name.end());temp.push_back(0);
         Descriptor fresh(append?-1:mkstemp(temp.data()));Require(append||fresh.fd>=0,"cannot create checkpoint");

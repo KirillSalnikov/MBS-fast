@@ -21,3 +21,75 @@ The 2026-11-04 benchmark used a copied production block for a 125.9 µm column, 
 Set `MBS_FULLAUTO_PRODUCTIVE_PADDING=1` to enable this scheduling option for coherent PO on nonconvex particles. It defaults to off. When all eight production scrambles already contain one direction of a two-direction request, the controller can use the second slot for another direction that still needs orientations to reach the required minimum. The two directions must have the same current orientation count, depth and azimuth sampling, and must be within one degree of each other.
 
 The controller logs the selected directions as `prefix_padding`. It assembles the requested matrix from sample-matched rows. With analytic controls, reuse requires a shared reference grid. The controller carries the quadrature bound for each selected direction when the source provides it. For older summaries it retains the maximum bound of the source packets. Paired-depth requests, controls with independent reference grids, and partially completed scramble sets use their original grid.
+
+## Sparse coherent packets on a joined bullet rosette
+
+With `--po-trace-backend cpu`, the native coherent joined-rosette worker
+now uses CPU facet selection by default. Diffraction stays on CUDA.
+`--gpu-trace-prefilter` explicitly requests CUDA facet ordering. A compatible
+legacy fullauto resume keeps the original ordering. Fresh fullauto runs
+already select the CPU facet path automatically in this case.
+
+If the live packet has fewer orientations than CPU preparation threads,
+the compact tracer can split independent root facets among spare threads.
+This is enabled for coherent, unpaired joined rosettes at depth 12 or more,
+with fine scheduling, CUDA diffraction and no automatic GPU prefilter or
+hybrid tracer. At most four lanes share an orientation, subject to the
+thread limit and the scratch estimate. Use `MBS_ROSETTE_ROOT_SPLIT=0`
+for a control run. A single orientation still has one statistical weight.
+
+In the consumer FP32 double-single phase build, the scalar kernel can use
+more partial Jones fields for a small angular grid with many apertures.
+The partial complex fields are summed before forming the Mueller matrix.
+The temporary storage for this path is capped at 32 MiB. If the wider
+launch cannot grow the buffer within the device budget, the previous
+segment plan is retained. Changes in addition order can affect rounding.
+The logs from `MBS_GPU_TIMING=1` give the segment count.
+
+The following test replays four angles from an actual uncut correction
+with 64 orientations. It compares all 16 elements, both scaled by the
+reference M11 and normalized by each calculation's own M11.
+
+```bash
+python3 tests/check_cpu_rosette_packets.py /path/to/mbs_po_gpu_float_ds --full
+```
+
+The measured wait for preparation is a subset of the wall time. CPU work
+can overlap CUDA work. Check `pipeline_wait_for_prepared` in the phase
+timings before attributing a slow request to the CPU. Measure board power
+separately. GPU utilization alone does not quantify useful throughput.
+
+### Sharing a trace across angular refinement groups
+
+For local coherent CUDA runs on nonconvex bodies, set
+`MBS_FULLAUTO_PRODUCTIVE_PADDING=1` before launch to reuse ray tracing
+across compatible rows. Use the same setting when resuming an existing run.
+This option requires an active work queue and the angular cache. With analytic
+controls, a common reference grid for the mean is required.
+
+After at least four timed worker blocks, the round scheduler checks the
+fraction of processing time spent waiting for prepared beams. At 35% or
+more, it can add complete groups of directions that the current error
+estimator already requested. Every new row has to match an existing level,
+azimuth rule, Sobol interval and residual allocation. Independent scrambles
+and all checks of the matrix are preserved. Different native commands still
+use their own execution identities. The scheduler never submits a duplicate
+orientation just to raise device power.
+
+The candidate width is capped at 24, 64, 128 or 256 requested rows for
+measured waits starting at 35%, 50%, 65% or 75% respectively. The scheduler
+tries narrower groups if the cost forecast rejects the first choice.
+It must keep the same number of native jobs and save at least 15% relative
+to the combined forecasts for separate passes. Added time must stay below
+one quarter of the separate cost. The next publication stays within the
+larger of the advisory target and the original packet forecast, plus up to
+12% of the original packet or 10% of the advisory target, whichever is
+smaller. These bounds apply to forecasts. They do not guarantee elapsed time.
+Unknown costs leave the earlier selection in place.
+
+Inspect `trace_pack_extra_rows`, `trace_pack_cohorts` and
+`trace_pack_wait_fraction` in `round_work_limit.json`. The
+`trace_pack_base_seconds`, `trace_pack_apart_seconds` and
+`trace_pack_combined_seconds` fields are model predictions. Use worker
+phase timings to measure the actual change. A pilot, a fixed small set of
+directions or a previously committed packet can still use a narrow grid.

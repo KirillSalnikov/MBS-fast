@@ -852,6 +852,7 @@ struct Engine {
     std::string refinementParent,refinementPolicy,meanReferenceOverride;
     bool legacyProjectedShadowIdentity=false;
     bool joinedRosetteCpuFacets=false;
+    bool restoreImplicitGpuPrefilter=false;
     std::set<std::string> refinementLocalJobs;bool refinementLocalJobsIndexed=false;
     void IndexRefinementLocalJobs(){
         if(refinementParent.empty()||refinementLocalJobsIndexed)return;
@@ -1633,7 +1634,8 @@ struct Engine {
         auto opticalEnvironment=environment;
         opticalEnvironment.active.erase(std::remove_if(opticalEnvironment.active.begin(),opticalEnvironment.active.end(),
             [](const std::pair<std::string,std::string>& entry){
-                return entry.first=="MBS_FULLAUTO_PACK_JOBS" || entry.first=="MBS_FULLAUTO_INTERPOLATION_KNOT_COST";
+                return entry.first=="MBS_FULLAUTO_BACKING_VOLUME" || entry.first=="MBS_FULLAUTO_PACK_JOBS"
+                    || entry.first=="MBS_FULLAUTO_INTERPOLATION_KNOT_COST";
             }),opticalEnvironment.active.end());
         fingerprint<<FormatRuntimeEnvironmentReport(opticalEnvironment);
         char host[256]={};Require(gethostname(host,sizeof(host)-1)==0,"cannot determine host identity");
@@ -1672,11 +1674,13 @@ struct Engine {
             && Read(root+"/configuration.txt") == signature+"\n";
         const bool explicitTraceEnvironment = std::any_of(environment.active.begin(), environment.active.end(),
             [](const std::pair<std::string,std::string>& entry) {return entry.first.find("MBS_GPU_TRACE_")==0;});
-        joinedRosetteCpuFacets = coherent && config.useGpu && args.IsCatched("rosette_joined")
+        const bool automaticRosetteFacets = coherent && config.useGpu && args.IsCatched("rosette_joined")
             && (tracePolicy=="auto" || tracePolicy=="cpu")
             && !args.IsCatched("gpu_trace") && !args.IsCatched("no_gpu_trace")
             && !args.IsCatched("no_trace_prefilter") && !args.IsCatched("trace_prefilter_stats")
-            && !explicitTraceEnvironment && !restorePreviousRecipe;
+            && !explicitTraceEnvironment;
+        joinedRosetteCpuFacets = automaticRosetteFacets && !restorePreviousRecipe;
+        restoreImplicitGpuPrefilter = automaticRosetteFacets && restorePreviousRecipe;
         if (joinedRosetteCpuFacets) {
             base.push_back("--no-gpu-trace-prefilter");
             signature = Hash(signature+"\njoined_rosette_cpu_facets_v1");
@@ -2137,6 +2141,13 @@ struct Engine {
         Log("worker_chunk_decision","{\"count\":"+Number(job.count)+",\"theta_rows\":"+Number(job.inputAngles.size())+",\"chunk_cap\":"+Number(job.dispatchChunk)+",\"reason\":\"short angular packet; bounded producer-consumer chunks\",\"saved_recipe_unchanged\":true}");
     }
     void ApplyAutomaticPreparation(Job& job,std::vector<std::string>& command){
+        // A certified legacy resume must still use its implicit CUDA facet
+        // ordering. Spell it out only at dispatch, after deriving the saved
+        // job identity, and do not duplicate the switch on a retry.
+        if (restoreImplicitGpuPrefilter &&
+            std::find(command.begin(),command.end(),"--gpu-trace-prefilter")==command.end() &&
+            std::find(command.begin(),command.end(),"--no-gpu-trace-prefilter")==command.end())
+            command.push_back("--gpu-trace-prefilter");
         if(shortPacketVerifying||dispatchThreads||!config.useGpu||go||resourcePolicy!="auto"||args.IsCatched("threads")||args.IsCatched("po_prepare_threads"))return;
         const int selected=AutoPrepareThreads(job.count,job.depth,job.pairedDepth,job.inputAngles.size(),job.executionHash);
         // Re-evaluate at dispatch, after previous children have contributed timings.

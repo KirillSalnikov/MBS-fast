@@ -172,7 +172,9 @@ public:
         std::copy(seedSet,seedSet+8,seeds.begin());const auto recipe=e.ExecutionHash();
         const auto balancedRecipe=Hash(recipe+(e.StagedCutoff()?" staged-fast-child-v1":" balanced-child-v1")),offRecipe=Hash(recipe+" off-child-v1");
         const auto stagedBalancedRecipe=Hash(recipe+" staged-balanced-child-v1");
-        const bool measureWidths=e.nonconvexGeometry&&e.config.useGpu&&e.coherent&&!e.go&&!e.controls&&e.gpus.size()==1;
+        const bool tracePacking=e.productivePadding&&(!e.controls||e.sharedMeans);
+        const bool measureWidths=e.nonconvexGeometry&&e.config.useGpu&&e.coherent&&!e.go&&
+            (!e.controls||tracePacking)&&e.gpus.size()==1;
         for(const auto& item:e.cache){const Job& j=item.second;
             if(productionProfilesOnly&&std::find(e.seeds.begin(),e.seeds.end(),j.seed)==e.seeds.end())continue;
             const int role=j.executionHash==recipe?0:j.executionHash==balancedRecipe?1:j.executionHash==offRecipe?2:j.executionHash==stagedBalancedRecipe?3:-1;
@@ -186,7 +188,7 @@ public:
                 const double overlap=j.OverlapFraction();p.overlap+=overlap;
                 p.setup+=std::max(0.,j.seconds-(j.traceSeconds+j.diffractionSeconds-overlap*std::min(j.traceSeconds,j.diffractionSeconds)));}
             else p.trace+=j.seconds/j.count;
-            if(measureWidths&&!j.offset&&j.inputAngles.size()<=128&&j.preparationThreads>0&&j.processingSeconds>0
+            if(measureWidths&&!j.offset&&j.inputAngles.size()<=(tracePacking?256u:128u)&&j.preparationThreads>0&&j.processingSeconds>0
                 &&j.diffractionSeconds>0&&std::isfinite(j.diffractionSeconds)){
                 const auto seed=std::find(seeds.begin(),seeds.end(),j.seed);
                 if(seed!=seeds.end())p.measuredPackets[j.count].Observe(j,1u<<(seed-seeds.begin()));

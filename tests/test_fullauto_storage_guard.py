@@ -13,6 +13,18 @@ spec=importlib.util.spec_from_file_location('guard',p);guard=importlib.util.modu
 class StorageTests(unittest.TestCase):
     def stat(self,files,free):
         return SimpleNamespace(f_bavail=1024**3,f_frsize=4096,f_files=files,f_favail=free)
+    def test_backing_volume_is_read_only(self):
+        with patch.object(guard.tempfile, 'mkstemp') as create, patch.object(guard.os, 'statvfs') as stat:
+            self.assertFalse(guard.check_backing_volume('relative')['ready'])
+            stat.assert_not_called()
+            stat.return_value = SimpleNamespace(f_bavail=524287, f_frsize=4096)
+            self.assertEqual(guard.check_backing_volume('/mnt/c')['reason'], 'backing volume byte reserve')
+            stat.return_value = SimpleNamespace(f_bavail=524288, f_frsize=4096)
+            self.assertTrue(guard.check_backing_volume('/mnt/c')['ready'])
+            stat.side_effect = OSError(5, 'host volume inaccessible')
+            self.assertEqual(guard.check_backing_volume('/mnt/c')['errno'], 5)
+            create.assert_not_called()
+
     def test_btrfs_zero_total_inodes_is_not_full(self):
         with tempfile.TemporaryDirectory()as d,patch.object(guard.os,'statvfs',return_value=self.stat(0,0)):
             self.assertTrue(guard.check_storage(d)['ready'])

@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 import time
-from fullauto_storage import check_job_storage_confirmed, record_runtime, read_runtime_record, StorageBlocked
+from fullauto_storage import check_backing_volume, check_job_storage_confirmed, record_runtime, read_runtime_record, StorageBlocked
 
 STORAGE_CHECK_INTERVAL_SECONDS = 30
 STORAGE_STOP_GRACE_SECONDS = 30
@@ -132,7 +132,14 @@ def main():
 
     def storage_health(current=None):
         job = next((j for j in manifest['jobs'] if j['id'] == current), None)
-        return check_job_storage_confirmed(root, job.get('output') if job else None)
+        volume = manifest.get('environment', {}).get('MBS_FULLAUTO_BACKING_VOLUME')
+        if not volume:
+            return check_job_storage_confirmed(root, job.get('output') if job else None)
+        host = check_backing_volume(volume)
+        if not host['ready']:
+            return host
+        health = check_job_storage_confirmed(root, job.get('output') if job else None)
+        return dict(health, backing_volume=host)
 
     def block_storage(current, health):
         publish_storage_block(root, statuses, current, health, save_on_disk)

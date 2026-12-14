@@ -8,6 +8,7 @@ size_t RoundPhysicalGpus(const Engine& e){
 struct RoundOutputPriority {double error;std::vector<size_t> nodes;};
 long long PrefixMinimumCount(const Engine&,size_t,size_t);
 #include "FullAutoMandatoryPacket.inc"
+#include "FullAutoTracePacking.inc"
 void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budgets& proposed,
         const std::vector<int>& depths,const std::vector<size_t>& ids,const Statistics& stats,
         const std::vector<size_t>& knots={},const std::vector<std::vector<size_t>>& cohorts={},const Budgets* residualCounts=nullptr,
@@ -463,6 +464,12 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         &&SelectMandatoryPacket(e,work,current,wanted,*requiredPrefixes,depths,ids,stats,knots,residualCounts,selected,budget)){
         proposed=std::move(selected);e.unknownRound={};return;
     }
+    TracePackDecision tracePack;
+    if(accepted&&!separatePhi&&!boundedPrefixStep&&e.executionRound<e.roundLimit-2){
+        tracePack=PackWaitingTraceRows(e,current,packingStep,ids,rank,residualCounts,
+            selected,forecast,original,budget,estimate);
+        active+=tracePack.cohorts;
+    }
     if(accepted)proposed=selected;
     size_t growing=0;for(size_t id:ids){bool grows=false;for(size_t l=0;l<current.size();++l)grows=grows||proposed[l][id]>current[l][id];growing+=grows;}
     if(!timedRows.empty()&&growing==timedRows.size()){
@@ -495,6 +502,10 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"indivisible_batch_trials\":"+Number(indivisibleTrials)+",\"indivisible_extra_rows\":"+Number(indivisibleExtraRows)
         +",\"indivisible_base_worker_seconds\":"+(indivisibleTrials?Number(indivisibleBase):"null")
         +",\"indivisible_extra_separate_worker_seconds\":"+(indivisibleExtraRows?Number(indivisibleSeparate):"null")
+        +",\"trace_pack_trials\":"+Number(tracePack.trials)+",\"trace_pack_extra_rows\":"+Number(tracePack.added)
+        +",\"trace_pack_cohorts\":"+Number(tracePack.cohorts)+",\"trace_pack_wait_fraction\":"+Number(tracePack.wait)
+        +",\"trace_pack_base_seconds\":"+Number(tracePack.base)+",\"trace_pack_apart_seconds\":"+Number(tracePack.separate)
+        +",\"trace_pack_combined_seconds\":"+Number(tracePack.combined)
         +",\"matching_batch_forecasts\":"+Number(batchForecasts)+",\"matching_batch_cohorts\":"+Number(batchCohorts)
         +",\"sharing_backfill_admissions\":"+sharingDecisions.str()
         +",\"shared_trace_efficiency_preserved\":"+(boundedPrefixStep?"null":(preservedSharing?"true":"false"))

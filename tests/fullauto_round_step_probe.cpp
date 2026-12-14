@@ -175,6 +175,55 @@ void MeasuredPacketCost(const std::string& root){
     std::cout<<"PASS measured packet costs, two matching seeds, bounded width and offset fallback\n";
 }
 
+void WaitDrivenCohorts(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=true;e.coherent=true;e.productivePadding=true;
+    e.nativeProfiledBlocks=16;e.nativeProcessingSeconds=100;e.nativePreparedWaitSeconds=81;
+    const size_t n=e.theta.size();
+    std::vector<size_t> ids(n);std::iota(ids.begin(),ids.end(),0);
+    Budgets base(2,std::vector<int>(n,256)),wanted=base,selected=base;
+    for(size_t id=0;id<12;++id)wanted[1][id]=512;
+    for(size_t id=0;id<5;++id)selected[1][id]=512;
+    // The highest-priority interpolation stencil already exceeds the
+    // advisory time. Other stencils cannot be partially admitted.
+    const std::vector<std::pair<double,std::vector<size_t>>> rank={
+        {1.,{0,1,2,3,4}}, {.95,{3,4,5,6,7}}, {.90,{8,9}}, {.87,{10,11}}};
+    WorkForecast original,price;original.seconds=32000;original.jobs=96;price.seconds=2998;price.jobs=8;
+    auto model=[&](const Budgets& b){
+        WorkForecast r;r.jobs=8;
+        r.seconds=2950+std::count(b[1].begin(),b[1].end(),512)*9.;
+        return r;
+    };
+    const Budgets initial=selected;const WorkForecast initialPrice=price;
+    const auto decision=PackWaitingTraceRows(e,base,wanted,ids,rank,nullptr,selected,price,original,1800.,model);
+    Require(decision.added==7&&decision.cohorts==3&&selected==wanted&&price.jobs==8,
+        "queue failed to fill waiting trace with eligible stencils");
+    // Disqualify the complete second group by changing only one node's
+    // upper interval. Disqualify the fourth using its residual budget.
+    selected=initial;price=initialPrice;
+    wanted[1][6]=1024;
+    Budgets residual=base;residual[1][11]=512;
+    auto subset=PackWaitingTraceRows(e,base,wanted,ids,rank,&residual,selected,price,original,1800.,model);
+    Require(subset.added==2&&selected[1][8]==512&&selected[1][9]==512&&selected[1][5]==256
+        &&selected[1][6]==256&&selected[1][7]==256&&selected[1][10]==256&&selected[1][11]==256,
+        "crossed Sobol/residual cohorts");
+    selected=initial;price=initialPrice;wanted[1][6]=512;
+    for(int test=0;test<8;++test){
+        e.nativePreparedWaitSeconds=test==0?4:82;e.nativeProfiledBlocks=test==1?3:12;
+        e.productivePadding=test!=2;e.controls=test==3;e.sharedMeans=false;
+        e.nonconvexGeometry=test!=7;
+        auto invalid=[&](const Budgets& b){auto value=model(b);
+            if(test==4)value.profiled=false;
+            if(test==5)value.jobs+=1;
+            if(test==6)value.seconds=3300.;
+            return value;};
+        auto noop=PackWaitingTraceRows(e,base,wanted,ids,rank,nullptr,selected,price,original,1800.,invalid);
+        Require(!noop.added&&selected==initial&&price.seconds==initialPrice.seconds,
+            "unsafe trace cohort accepted");
+    }
+    std::cout<<"PASS whole overlapping trace stencils, prefix and residual boundaries, measured wait and guard rails\n";
+}
+
 void IndivisibleTraceBatch(const std::string& root,bool traceLimited=false){
     ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
     const size_t rows=2048;e.theta.clear();e.nonconvexGeometry=true;e.coherent=true;
@@ -306,6 +355,7 @@ int main(int argc,char** argv){try{
     Run(root+"/irreducible",840,false,false);Run(root+"/unknown",0,true,false);
     LastFloorEvaluation(root+"/last_floor");
     UnchangedCases(root+"/nonlocal",false);UnchangedCases(root+"/already2x",true);
+    WaitDrivenCohorts(root+"/wait_cohorts");
     MeasuredPacketCost(root+"/measured_packets");
     if(argc==3)MeasuredCutoffPartition(root+"/measured_partition",argv[2]);
     CompatibleBackfill(root+"/compatible_backfill");
