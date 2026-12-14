@@ -847,6 +847,7 @@ struct CheckpointYield {};
 struct Engine {
     const ArgPP& args;const RunConfig& config;std::string exe,root,signature,binaryHash,weightFile;
     std::string compatibleBinary,compatibleHash;
+    bool certifiedCutoffOrigin=false;
     std::string publicRoot,lastCompactGeneration;double compactPublishedAt=-1;
     bool refinementWindow=false;double refinementLo=0,refinementHi=0,refinementEps=0;
     std::string refinementParent,refinementPolicy,meanReferenceOverride;
@@ -1574,6 +1575,10 @@ struct Engine {
                 &&VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash,true);
             Require(newLine!=std::string::npos&&(oldVersion.substr(oldLine)==newVersion.substr(newLine)||certifiedPhaseBridge),
                 "compatible resume requires identical CUDA architecture, precision, phase math, compiler, OpenMP and MPI profiles");
+            // Legacy allowlists and cross-phase bridges are not evidence for
+            // combining new native windows with the previous executable.
+            certifiedCutoffOrigin=oldVersion.substr(oldLine)==newVersion.substr(newLine)
+                &&VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash);
         }
         std::ostringstream fingerprint;fingerprint<<(compatibleHash.empty()?binaryHash:compatibleHash)<<'\n';
         const auto planningReceipt=root+"/coherent_cuda_planning_v1.txt";

@@ -76,6 +76,22 @@ and all checks of the matrix are preserved. Different native commands still
 use their own execution identities. The scheduler never submits a duplicate
 orientation just to raise device power.
 
+The same opt-in also lets cutoff window growth
+(`MBS_FULLAUTO_EMBEDDED_PREFIX_GROWTH=1`) recover a full or half Sobol
+interval from multiple angular grids. This covers unpaired correction
+legs with up to 256 requested directions and 32 sources. The controller
+requires exact angle coverage, the same native profile, seed, interval,
+depth and matching control weights on the retained rows. A duplicate
+direction has one owner. Projected area and extinction are counted once
+per orientation interval. Missing coverage falls back to native work.
+
+With an explicit dispatch thread override, the preparation and analytic
+mean pool widths may change. Accumulation threads still have to match.
+A previous executable also requires a verified compatibility receipt for
+the exact executable hashes and identical build profiles. Cross-phase
+compatibility alone is insufficient. The `cutoff_window_union` event
+records the source count and saved orientations for one correction leg.
+
 Dense grids can hide waits on short requests. The scheduler also tracks
 requests of up to 32 directions among the last 96 native completions. It
 compares packets with the same depth and azimuth count, a stable producer

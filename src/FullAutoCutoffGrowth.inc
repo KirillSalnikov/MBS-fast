@@ -1,12 +1,24 @@
 // Kept separate from production sample identities. A parent with a larger N
 // can reuse an earlier fast, balanced, or off child only for the SAME profile.
+// Pointers refer to stable entries of the sampling index. The first matching
+// part owns a direction. Parts share an orientation interval, never weight.
+struct CutoffWindow {
+    std::vector<const Job*> parts;
+    explicit operator bool()const{return !parts.empty();}
+};
 struct CutoffGrowth {
-    Job target, prefix;
+    Job target;
+    CutoffWindow prefix;
     std::vector<std::string> command;
 };
 std::vector<std::string> CutoffWindowPhysics(const std::vector<std::string>& args)const{
     std::vector<std::string> physics;
     for(size_t i=0;i<args.size();++i){
+        // Same two placement-only overrides as ApplyDispatchThreads. Never
+        // elide --threads, pipeline, chunk, optical or sampling options.
+        if(productivePadding&&dispatchThreads>0&&(args[i]=="--po-prepare-threads"||args[i]=="--analytic-mean-threads")){
+            Require(i+1<args.size(),"missing dispatch thread count");++i;continue;
+        }
         // An embedded prefix is a side output. Only full native matrices are
         // candidates here; targets requesting that side output are excluded below.
         if(args[i]=="--orientation-prefix-output"||args[i]=="--output"||args[i]=="--theta-grid-file"||args[i]=="--sobol-offset"||args[i]=="--analytic-control-weights"){++i;continue;}
@@ -32,7 +44,7 @@ CutoffWeights CutoffWindowWeights(const std::vector<std::string>& cmd,const std:
     }
     Require(row==angles.size(),"missing signed control weights");return out;
 }
-const Job* CutoffWindowSource(const Job& target,int count,const std::vector<std::string>& cmd){
+CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<std::string>& cmd){
     const auto original=CutoffWindowPhysics(cmd);
     auto actual=cmd;Job dispatch=target;
     // The worker records its final thread and pipeline arguments after its
@@ -41,14 +53,14 @@ const Job* CutoffWindowSource(const Job& target,int count,const std::vector<std:
     ApplyDispatchThreads(dispatch,actual);
     ApplyAutomaticPreparation(dispatch,actual);
     const auto physics=CutoffWindowPhysics(actual);
-    auto match=[&](const Job& s,bool project)->const Job*{
+    auto match=[&](const Job& s,bool project,const std::vector<double>& rows)->const Job*{
         // LowerView registers its derived result in the same-depth index. Always
         // enter through the native paired parent, including after restoration,
         // so an old view cannot bypass verification or the role of its source.
-        if(s.folder==root+"/jobs/d"+s.identity)return nullptr;
+        if(s.folder==target.folder||s.folder==root+"/jobs/d"+s.identity)return nullptr;
         if(s.executionHash!=target.executionHash||s.pairedDepth!=(project?target.depth:target.pairedDepth)||s.hasControls!=target.hasControls||s.paired||
            s.block!=target.block||s.phi!=target.phi||s.warp!=target.warp||s.pipeline!=target.pipeline||s.mirrored!=target.mirrored||
-           (!target.hasControls&&s.weightHash!=target.weightHash)||!std::includes(s.inputAngles.begin(),s.inputAngles.end(),target.inputAngles.begin(),target.inputAngles.end()))return nullptr;
+           (!target.hasControls&&s.weightHash!=target.weightHash)||!std::includes(s.inputAngles.begin(),s.inputAngles.end(),rows.begin(),rows.end()))return nullptr;
         // An embedded prefix view's replay command is reconstructed for standalone
         // execution. Compare the original native invocation which wrote the view.
         // Confirm its unique parent and the exact count encoded in the view ID.
@@ -66,7 +78,8 @@ const Job* CutoffWindowSource(const Job& target,int count,const std::vector<std:
             commandFolder=path;
         }
         std::istringstream input(Read(commandFolder+"/command.args"));std::string name;
-        if(!std::getline(input,name)||name!=exe)return nullptr;
+        if(!std::getline(input,name))return nullptr;
+        if(name!=exe&&!(productivePadding&&certifiedCutoffOrigin&&name==compatibleBinary))return nullptr;
         std::vector<std::string> saved;while(std::getline(input,name))saved.push_back(name);
         if(project){
             // Only project a native paired child or its authenticated native prefix.
@@ -91,7 +104,7 @@ const Job* CutoffWindowSource(const Job& target,int count,const std::vector<std:
         }
         const auto previous=CutoffWindowPhysics(saved);
         if(previous!=physics&&!(s.assembled&&previous==original))return nullptr;
-        if(target.hasControls&&CutoffWindowWeights(saved,target.inputAngles,s.weightHash)!=CutoffWindowWeights(cmd,target.inputAngles,target.weightHash))return nullptr;
+        if(target.hasControls&&CutoffWindowWeights(saved,rows,s.weightHash)!=CutoffWindowWeights(cmd,rows,target.weightHash))return nullptr;
         const Job* candidate=&s;
         if(project){
             std::set<std::string> verified;ValidateStoredJob(s.folder,verified);
@@ -109,18 +122,42 @@ const Job* CutoffWindowSource(const Job& target,int count,const std::vector<std:
         }
         return candidate;
     };
-    for(const auto& item:SamplingCandidates(count,target.seed,target.depth,target.offset))
-        if(const auto* found=match(*item.second,false))return found;
-    if(!reuseCutoffDepth||!depthSharing||!depthVerified||target.pairedDepth||target.paired)return nullptr;
+    const auto& candidates=SamplingCandidates(count,target.seed,target.depth,target.offset);
+    for(const auto& item:candidates)
+        if(const auto* found=match(*item.second,false,target.inputAngles))return {{found}};
     // Skip whole depth buckets, regardless of the number of saved offsets.
-    for(auto it=samplingIndex.upper_bound(SamplingSlot(count,target.seed,target.depth,INT_MAX));
-        it!=samplingIndex.end()&&it->first[0]==uint64_t(count)&&it->first[1]==target.seed;){
-        const int depth=int(it->first[2]);
-        for(const auto& item:SamplingCandidates(count,target.seed,depth,target.offset))
-            if(const auto* found=match(*item.second,true))return found;
-        it=samplingIndex.upper_bound(SamplingSlot(count,target.seed,depth,INT_MAX));
+    if(reuseCutoffDepth&&depthSharing&&depthVerified&&!target.pairedDepth&&!target.paired){
+        for(auto it=samplingIndex.upper_bound(SamplingSlot(count,target.seed,target.depth,INT_MAX));
+            it!=samplingIndex.end()&&it->first[0]==uint64_t(count)&&it->first[1]==target.seed;){
+            const int depth=int(it->first[2]);
+            for(const auto& item:SamplingCandidates(count,target.seed,depth,target.offset))
+                if(const auto* found=match(*item.second,true,target.inputAngles))return {{found}};
+            it=samplingIndex.upper_bound(SamplingSlot(count,target.seed,depth,INT_MAX));
+        }
     }
-    return nullptr;
+    // Short refinements often straddle previous angular packets. Only join
+    // same-depth legs on an identical Sobol window. Keep the saved provenance
+    // bounded and use the native fallback for incomplete covers.
+    if(!productivePadding||target.pairedDepth||target.paired||target.inputAngles.size()<2||
+        target.inputAngles.size()>256||candidates.size()<2)return {};
+    CutoffWindow covered;
+    auto remaining=target.inputAngles;
+    std::vector<double> common,next;
+    for(const auto& item:candidates){
+        const auto& s=*item.second;
+        if(s.executionHash!=target.executionHash||s.pairedDepth||
+                (s.folder!=root+"/jobs/c"+s.identity&&s.folder!=root+"/jobs/v"+s.identity))continue;
+        common.clear();
+        std::set_intersection(remaining.begin(),remaining.end(),s.inputAngles.begin(),s.inputAngles.end(),std::back_inserter(common));
+        if(common.empty()||!match(s,false,common))continue;
+        covered.parts.push_back(&s);
+        if(common.size()==remaining.size())return covered;
+        if(covered.parts.size()==32)break;
+        next.clear();
+        std::set_difference(remaining.begin(),remaining.end(),common.begin(),common.end(),std::back_inserter(next));
+        remaining.swap(next);
+    }
+    return {};
 }
 Job CutoffWindowRows(const Job& source,const std::vector<double>& x){
     std::set<std::string> visited;ValidateStoredJob(source.folder,visited);
@@ -134,6 +171,38 @@ Job CutoffWindowRows(const Job& source,const std::vector<double>& x){
     s.rowRefinement.swap(bounds);
     s.matrix.swap(selected);s.controls.swap(cv);s.angles=x;return s;
 }
+Job JoinCutoffRows(const CutoffWindow& window,const Job& target){
+    const auto& x=target.inputAngles;
+    Job out;out.matrix.resize(x.size());out.angles=out.inputAngles=x;
+    out.hasControls=target.hasControls;
+    if(out.hasControls){out.controls.resize(x.size());out.rowRefinement.resize(x.size());}
+    std::vector<bool> filled(x.size(),false);
+    std::set<std::string> visited;
+    for(const Job* source:window.parts){
+        ValidateStoredJob(source->folder,visited);
+        const auto part=Payload(*source);
+        out.controlSetup+=part->controlSetup;
+        // These are repeated measurements of one interval on different
+        // directions. Do not model them as disjoint orientation counts.
+        out.seconds=std::max(out.seconds,part->seconds);
+        for(size_t r=0;r<x.size();++r){
+            if(filled[r])continue;
+            auto at=std::lower_bound(part->inputAngles.begin(),part->inputAngles.end(),x[r]);
+            if(at==part->inputAngles.end()||*at!=x[r])continue;
+            const auto idx=at-part->inputAngles.begin();
+            out.matrix[r]=part->matrix.at(idx);
+            if(out.hasControls){
+                out.controls[r]=part->controls.at(idx);
+                if(part->rowRefinement.empty())out.rowRefinement.clear();
+                if(!out.rowRefinement.empty())out.rowRefinement[r]=part->rowRefinement.at(idx);
+            }
+            filled[r]=true;
+        }
+    }
+    Require(std::find(filled.begin(),filled.end(),false)==filled.end(),"incomplete native cutoff window");
+    if(!out.rowRefinement.empty())out.controlRefinement=*std::max_element(out.rowRefinement.begin(),out.rowRefinement.end());
+    return out;
+}
 void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string>>& commands,
                       std::vector<size_t>& launch,std::map<size_t,CutoffGrowth>& growth){
     if(!extendCutoffChild||!coherent||(controls&&!sharedMeans)||go)return;
@@ -145,16 +214,17 @@ void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string
             std::find(cmd.begin(),cmd.end(),"--orientation-prefix-output")!=cmd.end()){
             pending.push_back(i);continue;
         }
-        const Job* equal=CutoffWindowSource(j,j.count,cmd);
+        const auto equal=CutoffWindowSource(j,j.count,cmd);
         if(equal){
-            if(equal->inputAngles==j.inputAngles)j=CutoffWindowRows(*equal,j.inputAngles);
-            else j=CommitCutoffGrowth(CutoffGrowth{j,*equal,cmd},nullptr);
+            if(equal.parts.size()==1&&equal.parts.front()->inputAngles==j.inputAngles)
+                j=CutoffWindowRows(*equal.parts.front(),j.inputAngles);
+            else j=CommitCutoffGrowth(CutoffGrowth{j,equal,cmd},nullptr);
             ++aliases;savedSamples+=j.count;continue;
         }
         const int half=j.count/2;
-        const Job* source=half>=64&&half*2==j.count?CutoffWindowSource(j,half,cmd):nullptr;
+        const auto source=half>=64&&half*2==j.count?CutoffWindowSource(j,half,cmd):CutoffWindow{};
         if(!source){pending.push_back(i);continue;}
-        growth.emplace(i,CutoffGrowth{j,*source,cmd});
+        growth.emplace(i,CutoffGrowth{j,source,cmd});
         j.count=half;j.offset+=half;j.identity=Hash(growth.at(i).target.identity+" exact native second half v1");
         j.folder=root+"/jobs/h"+j.identity;j.data=j.folder+"/result/result.dat";j.summary=j.folder+"/result/result_analytic_facets.tsv";
         for(size_t k=0;k<cmd.size();++k){
@@ -180,17 +250,20 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix){
     // A null suffix is a projection of a whole source onto fewer directions.
     // Both depths and the integral provenance then refer to that same source.
     const bool extend=suffix!=nullptr;
-    const auto& prefix=g.prefix;
-    Require(prefix.hasControls==j.hasControls&&prefix.pairedDepth==j.pairedDepth&&prefix.offset==j.offset&&
-            prefix.seed==j.seed&&prefix.executionHash==j.executionHash&&
-            prefix.count==(extend?j.count/2:j.count),"incompatible native cutoff prefix");
+    const auto& parts=g.prefix.parts;
+    Require(!parts.empty()&&(parts.size()==1||!j.pairedDepth),"incomplete or paired cutoff union");
+    for(const Job* p:parts)
+        Require(p->hasControls==j.hasControls&&p->pairedDepth==j.pairedDepth&&p->offset==j.offset&&
+                p->seed==j.seed&&p->depth==j.depth&&p->executionHash==j.executionHash&&
+                p->count==(extend?j.count/2:j.count),"incompatible native cutoff prefix");
+    const auto& prefix=*parts.front();
     if(extend)Require(prefix.count*2==j.count&&suffix->count==prefix.count&&
             suffix->pairedDepth==j.pairedDepth&&suffix->offset==j.offset+prefix.count&&
             suffix->seed==j.seed&&suffix->executionHash==j.executionHash&&
             suffix->inputAngles==j.inputAngles,"incompatible native cutoff suffix");
     auto meanAt=[&](int depth){
         const auto view=[&](const Job& src){return CutoffWindowRows(depth==j.depth?src:LowerView(src,depth),j.inputAngles);};
-        Job left=view(prefix);
+        Job left=parts.size()==1?view(prefix):JoinCutoffRows(g.prefix,j);
         if(!extend){
             Require(!j.hasControls||!left.rowRefinement.empty(),"missing projected analytic bound");
             return left;
@@ -209,7 +282,7 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix){
         return left;
     };
     const auto upper=meanAt(j.depth);Job lower;if(j.pairedDepth)lower=meanAt(j.pairedDepth);
-    j.angles=j.inputAngles;j.assembled=true;j.seconds=prefix.seconds+(extend?suffix->seconds:0.);
+    j.angles=j.inputAngles;j.assembled=true;j.seconds=upper.seconds+(extend?suffix->seconds:0.);
     const auto weights=CutoffWindowWeights(g.command,j.inputAngles,j.weightHash);
     auto publish=[&](const Job& view,const std::string& stem){
         WriteMatrix(stem+".dat",j.angles,view.matrix);
@@ -232,7 +305,9 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix){
         std::ostringstream command;command<<exe<<'\n';for(const auto& arg:g.command)command<<arg<<'\n';Atomic(j.folder+"/command.args",command.str());
         Atomic(j.folder+"/stdout.log",std::string(extend?"Exact mean of two disjoint native cutoff windows.":"Exact direction subset of a native cutoff window.")+"\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
         const auto origin=[](const Job& part){return part.folder+"\t"+FileHash(part.folder+"/complete.txt")+"\n";};
-        const auto sources=origin(prefix)+(extend?origin(*suffix):"");
+        std::string sources;
+        for(const auto* part:parts)sources+=origin(*part);
+        if(extend)sources+=origin(*suffix);
         Atomic(j.folder+"/angular_sources.tsv",sources);
         std::string lowerIntegrity;
         if(j.pairedDepth){
@@ -246,5 +321,9 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix){
         }
         PublishDerivedComplete(j,j.identity+" "+Number(j.seconds)+" "+FileHash(j.data)+" "+(j.hasControls?FileHash(j.summary):"none")+" "+Hash(sources)+lowerIntegrity+"\n",files);
     }
-    std::set<std::string> seen;ValidateStoredJob(j.folder,seen);j.matrix.clear();j.angles.clear();j.controls.clear();j=Load(j);CacheJob(j);return j;
+    std::set<std::string> seen;ValidateStoredJob(j.folder,seen);j.matrix.clear();j.angles.clear();j.controls.clear();j=Load(j);CacheJob(j);
+    if(parts.size()>1)Log("cutoff_window_union","{\"parts\":"+Number(parts.size())+",\"angles\":"+Number(j.inputAngles.size())
+        +",\"seed\":"+Number(j.seed)+",\"offset\":"+Number(j.offset)+",\"depth\":"+Number(j.depth)
+        +",\"saved_native_orientations\":"+Number(prefix.count)+",\"suffix\":"+Number(extend?suffix->count:0)+"}");
+    return j;
 }
