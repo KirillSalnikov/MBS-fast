@@ -1,6 +1,7 @@
 #include "HandlerPO.h"
 #include "GpuPhaseReduction.cuh"
 #include "GpuUploadBuffer.h"
+#include "BeamSegmentPlan.h"
 #ifdef MBS_GPU_PHASE_DS
 #include "DoubleSingle.cuh"
 #else
@@ -73,6 +74,17 @@ static inline cufftResult gpu_cufft_exec(cufftHandle plan, GpuComplex *in,
 
 #if defined(MBS_GPU_PHASE_DS) && (!defined(MBS_GPU_FLOAT) || defined(MBS_GPU_PHASE_FP32) || defined(MBS_GPU_PHASE_REDUCED) || defined(MBS_GPU_FAST_MATH))
 #error "Double-single requires FP32 storage, its own phase profile and precise math"
+#endif
+
+// Only old checkpoint cohorts use rounded grid angles. Keep the grid
+// fingerprint and the physical quadrature coordinates at full precision.
+#ifdef MBS_GPU_LEGACY_GRID_ANGLES
+#if !defined(MBS_GPU_DS_LEGACY_PHASE) || !defined(MBS_GPU_PHASE_DS) || !defined(MBS_GPU_FLOAT) || defined(MBS_GPU_LOCAL_PHASE_EDGES)
+#error "Legacy grid angles require the original double-single phase build"
+#endif
+using GpuGridRadians = float;
+#else
+using GpuGridRadians = double;
 #endif
 
 #ifdef MBS_GPU_PHASE_FP32
@@ -4741,16 +4753,16 @@ bool HandlerPO::HandleBeamsToLocalGpu(const PreparedOrientation &prepared,
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
         {
-            // Sine and cosine of the exact angle, rounded once. Rounding the
+            // By default, round only the sine and cosine. Rounding the
             // angle first moved FP32 directions by up to 2e-7 rad (near 180 deg).
-            const double theta = gpu_theta(m_sphere, t);
+            const GpuGridRadians theta = gpu_theta(m_sphere, t);
             hSinTheta[t] = (GpuReal)sin(theta);
             hCosTheta[t] = (GpuReal)cos(theta);
         }
         std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
         for (int p = 0; p < nAz; ++p)
         {
-            const double phi = p * m_sphere.azinuthStep;
+            const GpuGridRadians phi = p * m_sphere.azinuthStep;
             hSinPhi[p] = (GpuReal)sin(phi);
             hCosPhi[p] = (GpuReal)cos(phi);
         }
@@ -6050,16 +6062,16 @@ bool HandlerPO::HandleOrientationsToLocalGpuMultiK(const std::vector<PreparedOri
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
         {
-            // Sine and cosine of the exact angle, rounded once. Rounding the
+            // By default, round only the sine and cosine. Rounding the
             // angle first moved FP32 directions by up to 2e-7 rad (near 180 deg).
-            const double theta = gpu_theta(m_sphere, t);
+            const GpuGridRadians theta = gpu_theta(m_sphere, t);
             hSinTheta[t] = (GpuReal)sin(theta);
             hCosTheta[t] = (GpuReal)cos(theta);
         }
         std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
         for (int p = 0; p < nAz; ++p)
         {
-            const double phi = p * m_sphere.azinuthStep;
+            const GpuGridRadians phi = p * m_sphere.azinuthStep;
             hSinPhi[p] = (GpuReal)sin(phi);
             hCosPhi[p] = (GpuReal)cos(phi);
         }
@@ -6942,16 +6954,16 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
         {
-            // Sine and cosine of the exact angle, rounded once. Rounding the
+            // By default, round only the sine and cosine. Rounding the
             // angle first moved FP32 directions by up to 2e-7 rad (near 180 deg).
-            const double theta = gpu_theta(m_sphere, t);
+            const GpuGridRadians theta = gpu_theta(m_sphere, t);
             hSinTheta[t] = (GpuReal)sin(theta);
             hCosTheta[t] = (GpuReal)cos(theta);
         }
         std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
         for (int p = 0; p < nAz; ++p)
         {
-            const double phi = p * m_sphere.azinuthStep;
+            const GpuGridRadians phi = p * m_sphere.azinuthStep;
             hSinPhi[p] = (GpuReal)sin(phi);
             hCosPhi[p] = (GpuReal)cos(phi);
         }
@@ -7087,12 +7099,35 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     // even if one orientation contains tens of thousands of apertures.
     if (segmentedFieldsSupported && denseCoherentGrid && (useBeam8 || useMixedBeam8)
         && splitBeam4 && fixedBeam34 && !stageMueller && !useWarpBeams) {
-        const int workLimit=static_cast<int>(std::min<size_t>(256,nBeams/nOrient/64));
-        const int wanted=static_cast<int>((65536+diffractionTotal-1)/diffractionTotal);
-        const int count=std::min(wanted,workLimit);
-        if (count>=4 && ensure_device_capacity(ws.j,ws.jCap,static_cast<size_t>(diffractionTotal)*count*8))
-            segments=count;
-        else if (count>=4) cudaGetLastError();
+        const size_t cells=static_cast<size_t>(diffractionTotal);
+        const size_t perOrientation=nBeams/nOrient;
+        const int standard=BeamSegmentPlan::Standard(cells,perOrientation);
+        int target=standard;
+#if defined(MBS_GPU_PHASE_DS) && defined(MBS_GPU_FLOAT)
+        if (!warpBeamsEnabled && warpBeamsMode<0 && block==64 && !pairedPack) {
+            const int wide=BeamSegmentPlan::Consumer(cells,perOrientation);
+            if (wide>standard) {
+                const size_t elements=cells*wide*8;
+                if (elements<=ws.jCap)
+                    target=wide;
+                else {
+                    size_t available=0,total=0;
+                    if (cudaMemGetInfo(&available,&total)==cudaSuccess &&
+                        available*gpu_memory_fraction()>=(256ULL<<20)+(elements-ws.jCap)*sizeof(GpuReal))
+                        target=wide;
+                }
+            }
+        }
+#endif
+        // Allocation pressure must still allow the old segmented route.
+        if (target>standard) {
+            if (ensure_device_capacity(ws.j,ws.jCap,cells*target*8)) segments=target;
+            else cudaGetLastError();
+        }
+        if (!segments && standard>=4) {
+            if (ensure_device_capacity(ws.j,ws.jCap,cells*standard*8)) segments=standard;
+            else cudaGetLastError();
+        }
     }
     if (pairedPack && !(fusedMueller && !stageMueller && !useWarpBeams && segments == 0
                         && (useBeam8 || useMixedBeam8) && !noVertexCache))
@@ -7907,7 +7942,7 @@ bool HandlerPO::DiffractThetasGpu(const std::vector<PreparedOrientation> &prepar
     std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
     for (int p = 0; p < nAz; ++p)
     {
-        const double phi = p * m_sphere.azinuthStep;
+        const GpuGridRadians phi = p * m_sphere.azinuthStep;
         hSinPhi[p] = (GpuReal)sin(phi);
         hCosPhi[p] = (GpuReal)cos(phi);
     }

@@ -172,7 +172,253 @@ void MeasuredPacketCost(const std::string& root){
     auto wide=e.theta;wide.push_back(179.);
     Require(prices.Forecast({{256,0,6,0,wide}}).measuredWidthJobs==0,
             "packet forecast extrapolated outside measured widths");
+    Job prior;e.SetSampling(prior,256,e.seeds[2],6,e.theta,false);
+    prior.identity="previous_placement";prior.folder=root+"/"+prior.identity;
+    prior.traceSeconds=10;prior.diffractionSeconds=2;prior.processingSeconds=prior.seconds=12;
+    prior.preparationThreads=12;e.CacheJob(prior);
+    auto calibrated=[&](int threads){
+        e.dispatchThreads=threads;AdditionalWork timing(e,e.seeds.data(),true);
+        return timing.Forecast({{256,0,6,0,e.theta}}).measuredWidthJobs;
+    };
+    Require(calibrated(4)==8&&calibrated(0)==0&&calibrated(12)==0&&calibrated(24)==0,
+            "a stale placement either calibrated or disabled a different fixed thread count");
     std::cout<<"PASS measured packet costs, two matching seeds, bounded width and offset fallback\n";
+}
+
+void RequiredPacketRates(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=e.coherent=e.productivePadding=e.kernel.pipeline=true;
+    e.sharedMeans=e.controls=true;e.gpus={"0"};e.dispatchThreads=24;e.orientationBlock=65536;
+    e.phi=64;e.executionRound=50;e.roundLimit=512;e.balancedCorrection=false;
+    e.theta.clear();std::vector<size_t> ids;
+    for(size_t id=0;id<130;++id){e.theta.push_back(.1*id);ids.push_back(id);}
+    const std::vector<int> depths={8};
+    // Frozen scheduler inputs, not an optical accuracy or throughput test.
+    // Startup work is counted once per packet. Measured consumer time at
+    // width 32 is 12 s. At width 83 the projection is (20+51*12/32)*1.15.
+    size_t serial=0;
+    auto add=[&](size_t index,size_t width,int threads,double wait){
+        Job j;e.SetSampling(j,4096,e.seeds.at(index),8,{e.theta.begin(),e.theta.begin()+width},false);
+        j.identity="packet"+Number(++serial);j.folder=root+"/"+j.identity;
+        j.seconds=j.processingSeconds=20;j.traceSeconds=19;
+        j.diffractionSeconds=width==3?6.5:11.;j.preparationThreads=threads;
+        j.preparedWaitSeconds=wait;j.pipelineChunks=8;e.CacheJob(j);
+    };
+    auto probe=[&](bool calibrated,int count=8192,size_t width=83){
+        AdditionalWork timing(e,e.seeds.data(),true);
+        return timing.Forecast({{count,0,8,0,{e.theta.begin(),e.theta.begin()+width}}},calibrated);
+    };
+    for(size_t k=0;k<8;++k)add(k,3,24,13);
+    for(size_t k=0;k<3;++k)add(k,32,24,8);
+    add(3,32,4,8);
+    Require(probe(true).packetRateJobs==0,"calibration combined too few matching scrambles or mixed placements");
+    add(3,32,24,8);
+    const auto full=probe(true);
+    Require(full.packetRateJobs==8&&full.jobs==8&&std::fabs(full.seconds-8*2*1.15*(20.+51.*12/32))<1e-8,
+            "wide packet cost, safety factor or all eight physical jobs lost");
+    Require(probe(false).seconds>full.seconds&&probe(true,8192,129).packetRateJobs==0&&
+            probe(true,65536).packetRateJobs==0,"rate used outside bounded counts, size or opt-in");
+    e.productivePadding=false;Require(!probe(true).packetRateJobs,"calibration bypassed opt-in");e.productivePadding=true;
+    e.nativeProfiledBlocks=16;e.nativeProcessingSeconds=100;e.nativePreparedWaitSeconds=80;
+    for(unsigned seed:e.seeds){
+        Job j;e.SetSampling(j,4096,seed,8,e.theta,false);j.assembled=true;
+        j.identity="available"+Number(seed);j.folder=root+"/"+j.identity;e.CacheJob(j);
+    }
+    Statistics stats;stats.interval.resize(ids.size());stats.ratioInterval.resize(ids.size());
+    Budgets base(1,std::vector<int>(ids.size(),4096)),goal=base,required=base;
+    for(size_t i=0;i<83;++i){goal[0][i]=8192;if(i)required[0][i]=8192;}
+    AdditionalWork work(e,e.seeds.data());
+    for(size_t width:{size_t(3),size_t(20)}){
+        std::vector<size_t> anchor(ids.begin(),ids.begin()+width);
+        auto selected=goal;
+        BoundRoundWork(e,work,base,selected,depths,ids,stats,{}, {},nullptr,{{1.,anchor}},&required);
+        Require(selected==goal,"failed to finish the complete already requested prefix");
+        const auto report=Read(root+"/round_work_limit.json");
+        Require(report.find("\"trace_pack_required_only\":true")!=std::string::npos&&
+                report.find("\"native_jobs_priced_from_packet_rates\":8")!=std::string::npos,
+                "missing calibrated pricing receipt");
+    }
+    // A non-mandatory member prevents the whole coupled stencil from
+    // entering the wider rule. The other coupled group differs in phi.
+    auto selected=base;
+    for(size_t i=0;i<3;++i)selected[0][i]=8192;
+    required[0][4]=4096;
+    std::vector<std::pair<double,std::vector<size_t>>> rank={{1.,{0,1,2}},{.9,{3,4}},{.8,{7,8}}};
+    auto quote=[&](const Budgets& b){return work.Forecast(BudgetRequests(e,depths,b,ids),true);};
+    auto cost=quote(selected);const auto previous=selected,originalGoal=goal;
+    const auto original=quote(originalGoal);e.thetaPhi[8]=16;
+    auto rejected=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,selected,cost,original,
+                                      1800.,quote,&depths,false,&required);
+    Require(!rejected.trials&&!rejected.added&&selected==previous,"admitted a partially required or different-phi stencil");
+    // A single highest-error direct row and an already selected output
+    // stencil compete for a round. A cheap third prefix can be deferred.
+    // Do not discard the stencil or fill its packet instead of the leader.
+    e.thetaPhi.clear();
+    Budgets start=base;
+    start[0][1]=start[0][2]=start[0][4]=1024;
+    start[0][3]=2048;
+    auto next=start,admitted=start;
+    rank={{1.,{0}},{.99,{1,2}},{.98,{3}},{.97,{4}}};
+    for(size_t id=0;id<85;++id){
+        next[0][id]*=2;
+        if(id<4)admitted[0][id]=next[0][id];
+        if(id>=5)rank.push_back({.9,{id}});
+    }
+    auto model=[&](const Budgets& b){
+        WorkForecast v;v.packetRates=true;std::set<int> windows;
+        for(size_t id:ids)if(b[0][id]>start[0][id]){
+            windows.insert(start[0][id]);v.seconds+=2;
+        }
+        v.jobs=8*windows.size();v.packetRateJobs=v.jobs;
+        v.seconds+=300*windows.size();return v;
+    };
+    const auto fixed=admitted;auto quoted=model(admitted);
+    auto preserved=PackRequiredTraceRows(e,start,next,ids,rank,nullptr,admitted,quoted,
+                                        model(next),850.,model,depths,next,{1,2});
+    Require(preserved.leading&&preserved.retainedCohorts==1&&preserved.added==80
+            &&admitted[0][1]==2048&&admitted[0][2]==2048&&admitted[0][3]==2048
+            &&admitted[0][4]==1024&&admitted[0][84]==8192&&quoted.seconds==766,
+            "leading trace failed to preserve the admitted output while filling compatible direct rows");
+    admitted=fixed;quoted=model(admitted);
+    const auto capped=PackRequiredTraceRows(e,start,next,ids,rank,nullptr,admitted,quoted,
+                                           model(next),600.,model,depths,next,{1,2});
+    Require(!capped.added&&admitted==fixed,"retained output bypassed the measured time limit");
+    std::cout<<"PASS measured throughput, fixed placement, mandatory packets and coupled rows\n";
+}
+
+void ShortPacketPressure(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=true;e.coherent=true;e.productivePadding=true;e.phi=64;
+    e.nativeProfiledBlocks=16;e.nativeProcessingSeconds=5000;e.nativePreparedWaitSeconds=250;
+    const auto n=e.theta.size();const std::vector<int> depths={8};
+    std::vector<size_t> ids(n);std::iota(ids.begin(),ids.end(),0);
+    Budgets base(1,std::vector<int>(n,4096)),goal=base,work=base;
+    for(size_t id=0;id<23;++id)goal[0][id]=8192;
+    for(size_t id=0;id<3;++id)work[0][id]=8192;
+    std::vector<std::pair<double,std::vector<size_t>>> rank;
+    for(size_t id=0;id<23;++id)rank.push_back({1./(1+id),{id}});
+    WorkForecast original,price;original.seconds=8000;original.jobs=96;price.seconds=335;price.jobs=8;
+    const auto initial=work;const auto initialPrice=price;
+    Job j;j.phi=64;j.depth=8;j.inputAngles={17.,21.,22.};
+    j.pipeline=true;j.pipelineChunks=60;j.preparationThreads=24;
+    j.processingSeconds=40.;j.preparedWaitSeconds=25.;
+    auto observe=[&](unsigned seed){j.seed=seed;++e.nativeCommitted;e.ObserveTraceWait(j);};
+    for(int i=0;i<5;++i)observe(23);
+    Require(e.MatchingTraceWait(8,64,3)<0,"a single scramble supplied the packet evidence");
+    observe(37);observe(53);
+    Require(e.MatchingTraceWait(8,64,3)==.625&&e.MatchingTraceWait(8,32,3)<0
+            &&e.MatchingTraceWait(10,64,3)<0&&e.MatchingTraceWait(8,64,7)<0,
+            "narrow timings mixed depths, phi or packet widths");
+    // A dense request dominated the aggregate. Recover a narrow group without
+    // changing any of its orientation intervals, correction legs, or seeds.
+    auto model=[&](const Budgets& b){
+        WorkForecast q;q.jobs=8;
+        const auto count=std::count(b[0].begin(),b[0].end(),8192);
+        q.seconds=250.+4.*count;return q;
+    };
+    auto pack=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,work,price,original,1800.,model,&depths,true);
+    Require(pack.added==20&&pack.recent==.625&&pack.aggregate==.05&&work==goal&&price.jobs==8,
+            "dense pass hid a compatible short packet after dyadic shortening");
+    original.profiled=false;original.seconds=0;
+    for(int test=0;test<6;++test){
+        e.unknownRoundFeedback=true;e.pricedSubround=test!=0;e.executionRound=test==1?-1:12;
+        work=initial;price=initialPrice;price.profiled=test!=2;
+        auto partiallyPriced=[&](const Budgets& b){
+            auto q=model(b);const bool joint=b[0][0]==8192;
+            if((test==3&&joint)||(test==4&&!joint))q.profiled=false;
+            return q;
+        };
+        pack=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,work,price,original,1800.,partiallyPriced,&depths);
+        Require((test==5?work==goal:work==initial),"unpriced work leaked into the measured subset or froze it");
+    }
+    original.profiled=true;original.seconds=8000;
+    // A full packet is too expensive. Admit the 17 groups which actually fit,
+    // not the ten groups from the first successful bisection.
+    work=initial;price=initialPrice;
+    auto capped=[&](const Budgets& b){
+        auto q=model(b);
+        if(std::count(b[0].begin(),b[0].end(),8192)>20)q.seconds=2200;
+        return q;
+    };
+    pack=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,work,price,original,1800.,capped,&depths,true);
+    Require(pack.added==17&&pack.trials<=9&&work[0][19]==8192&&work[0][20]==4096&&price.seconds==330.,
+            "failed to refine a feasible price or changed the winning forecast");
+    work=initial;price.seconds=2100.;
+    const auto more=[](const Budgets&){WorkForecast q;q.jobs=8;q.seconds=2100.1;return q;};
+    pack=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,work,price,original,1800.,more,&depths,true);
+    Require(!pack.added&&work==initial&&price.seconds==2100.,"delayed an over-budget shortened prefix");
+    // Two distinct intervals each have their own 24-row admission limit.
+    // Count only the new nodes of a stencil when priority lists overlap.
+    e.nativeProcessingSeconds=100;e.nativePreparedWaitSeconds=40;
+    for(size_t id=0;id<n;++id){
+        base[0][id]=id<16?1024:2048;
+        goal[0][id]=base[0][id]*2;
+        work[0][id]=(id%16)<12?goal[0][id]:base[0][id];
+    }
+    const auto separated=work;price=initialPrice;
+    const std::vector<std::pair<double,std::vector<size_t>>> overlap={
+        {1.,{12,13,28}}, {.9,{13,14,29}}, {.8,{14,15,30,31}}};
+    pack=PackWaitingTraceRows(e,base,goal,ids,overlap,nullptr,work,price,original,1800.,model,&depths,true);
+    Require(pack.added==8&&work==goal,"unrelated intervals consumed one another's row allowance");
+    work=separated;price=initialPrice;
+    goal[0][28]=16384;
+    pack=PackWaitingTraceRows(e,base,goal,ids,overlap,nullptr,work,price,original,1800.,model,&depths,true);
+    Require(work[0][12]==base[0][12]&&work[0][28]==base[0][28]&&pack.added==6,
+            "a rejected stencil leaked an interval or a partial row");
+    j.preparationThreads=8;observe(71);
+    Require(e.MatchingTraceWait(8,64,3)<0,"mixed thread counts supplied the packet evidence");
+    e.nativeCommitted+=e.traceWaitSamples.size();
+    Require(e.MatchingTraceWait(8,64,3)<0,"obsolete packet evidence survived");
+    std::cout<<"PASS narrow packet pressure, price refinement, guarded shortened prefixes\n";
+}
+
+void WaitDrivenCohorts(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=true;e.coherent=true;e.productivePadding=true;
+    e.nativeProfiledBlocks=16;e.nativeProcessingSeconds=100;e.nativePreparedWaitSeconds=81;
+    const size_t n=e.theta.size();
+    std::vector<size_t> ids(n);std::iota(ids.begin(),ids.end(),0);
+    Budgets base(2,std::vector<int>(n,256)),wanted=base,selected=base;
+    for(size_t id=0;id<12;++id)wanted[1][id]=512;
+    for(size_t id=0;id<5;++id)selected[1][id]=512;
+    // The highest-priority interpolation stencil already exceeds the
+    // advisory time. Other stencils cannot be partially admitted.
+    const std::vector<std::pair<double,std::vector<size_t>>> rank={
+        {1.,{0,1,2,3,4}}, {.95,{3,4,5,6,7}}, {.90,{8,9}}, {.87,{10,11}}};
+    WorkForecast original,price;original.seconds=32000;original.jobs=96;price.seconds=2998;price.jobs=8;
+    auto model=[&](const Budgets& b){
+        WorkForecast r;r.jobs=8;
+        r.seconds=2950+std::count(b[1].begin(),b[1].end(),512)*9.;
+        return r;
+    };
+    const Budgets initial=selected;const WorkForecast initialPrice=price;
+    const auto decision=PackWaitingTraceRows(e,base,wanted,ids,rank,nullptr,selected,price,original,1800.,model);
+    Require(decision.added==7&&decision.cohorts==3&&selected==wanted&&price.jobs==8,
+        "queue failed to fill waiting trace with eligible stencils");
+    // Disqualify the complete second group by changing only one node's
+    // upper interval. Disqualify the fourth using its residual budget.
+    selected=initial;price=initialPrice;
+    wanted[1][6]=1024;
+    Budgets residual=base;residual[1][11]=512;
+    auto subset=PackWaitingTraceRows(e,base,wanted,ids,rank,&residual,selected,price,original,1800.,model);
+    Require(subset.added==2&&selected[1][8]==512&&selected[1][9]==512&&selected[1][5]==256
+        &&selected[1][6]==256&&selected[1][7]==256&&selected[1][10]==256&&selected[1][11]==256,
+        "crossed Sobol/residual cohorts");
+    selected=initial;price=initialPrice;wanted[1][6]=512;
+    for(int test=0;test<8;++test){
+        e.nativePreparedWaitSeconds=test==0?4:82;e.nativeProfiledBlocks=test==1?3:12;
+        e.productivePadding=test!=2;e.controls=test==3;e.sharedMeans=false;
+        e.nonconvexGeometry=test!=7;
+        auto invalid=[&](const Budgets& b){auto value=model(b);
+            if(test==4)value.profiled=false;
+            if(test==5)value.jobs+=1;
+            if(test==6)value.seconds=3300.;
+            return value;};
+        auto noop=PackWaitingTraceRows(e,base,wanted,ids,rank,nullptr,selected,price,original,1800.,invalid);
+        Require(!noop.added&&selected==initial&&price.seconds==initialPrice.seconds,
+            "unsafe trace cohort accepted");
+    }
+    std::cout<<"PASS whole overlapping trace stencils, prefix and residual boundaries, measured wait and guard rails\n";
 }
 
 void IndivisibleTraceBatch(const std::string& root,bool traceLimited=false){
@@ -306,7 +552,10 @@ int main(int argc,char** argv){try{
     Run(root+"/irreducible",840,false,false);Run(root+"/unknown",0,true,false);
     LastFloorEvaluation(root+"/last_floor");
     UnchangedCases(root+"/nonlocal",false);UnchangedCases(root+"/already2x",true);
+    ShortPacketPressure(root+"/short_pressure");
+    WaitDrivenCohorts(root+"/wait_cohorts");
     MeasuredPacketCost(root+"/measured_packets");
+    RequiredPacketRates(root+"/required_packets");
     if(argc==3)MeasuredCutoffPartition(root+"/measured_partition",argv[2]);
     CompatibleBackfill(root+"/compatible_backfill");
     TraceSharingBatch(root+"/trace_sharing_batch");

@@ -64,3 +64,40 @@ average, which fullauto controls separately.
   this size; the phase arithmetic itself is exact to about 1e-9 rad.
 - Measured on one card and a few blocks. Check a new shape or a much larger size against the FP64 build once:
   `tools/dev/validate_gpu_blocks.sh` shows how.
+
+## Restoring a checkpoint made with FP32 angle tables
+
+Two choices affect reproducibility. The phase profile controls the arithmetic
+of the vertex phase. The grid profile controls when the polar and azimuthal
+angles are rounded. Current builds evaluate sine and cosine on double-precision
+angles and store the results in the working precision. Some older FP32 builds
+rounded each angle to float first. At large size parameters the change in
+direction can shift the phase appreciably.
+
+Keep the default grid for new calculations. If a saved double-single job used
+the older angle tables and general two-word phase arithmetic, build its
+compatibility target separately.
+
+```sh
+make -C gpu float_ds_legacy_grid
+gpu/bin/mbs_po_gpu_float_ds_legacy_grid --version
+```
+
+The version line includes `-grid-fp32`. The equivalent settings for a custom
+target are `GPU_PRECISION=float GPU_PHASE_TRIG=double_single GPU_DS_PHASE=legacy
+GPU_PHASE_EDGES=polygon GPU_GRID_ANGLES=legacy_fp32 GPU_FAST_MATH=0`.
+Use a separate object directory for each profile if you override `OBJDIR`.
+The usual `float_ds_legacy` target keeps the current grid.
+
+Replay a saved block on the original binary and the candidate. Keep the angular
+rows, Sobol interval, seed, azimuth count, reflection depth, cutoff and control
+weights identical. Compare all 16 elements, normalized ratios and integrals.
+For a 354.8 μm hexagonal column at 0.532 μm, the maximum difference over
+1597 angles and 512 orientations fell from 4.06 × 10⁻⁴ to 8.20 × 10⁻⁷ in
+units of the original M11 when the original rounding was restored. This
+measures agreement with one historical calculation. The statistical error
+of the orientation average is a separate quantity.
+
+The build option leaves the FullAuto checkpoint identity checks in place.
+A cross-binary resume still requires the original executable, a matching
+profile and a verified compatibility receipt where applicable.

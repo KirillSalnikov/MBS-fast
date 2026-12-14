@@ -196,8 +196,27 @@ void ApplyFftOptions(const RunConfig &config, HandlerPO *handler)
     handler->SetFftTolerance(config.fftTolerance);
 }
 
+// Keep the native worker and the printed profile in agreement. On joined
+// rosettes a CPU trace with a GPU prefilter otherwise round-trips the facet
+// candidates on practically every split. CUDA diffraction stays enabled.
+static bool UseGpuTracePrefilter(const ArgPP &args, bool useGpu,
+                                 const RuntimeEnvironmentSnapshot &environment)
+{
+    if (!useGpu || args.IsCatched("no_gpu_trace")) return false;
+    if (args.IsCatched("gpu_trace")) return true;
+    if (args.IsCatched("rosette_joined") && !args.IsCatched("incoh") &&
+        args.IsCatched("po_trace_backend") && args.GetStringValue("po_trace_backend") == "cpu" &&
+        !args.IsCatched("no_trace_prefilter") && !args.IsCatched("trace_prefilter_stats"))
+    {
+        for (const auto &entry : environment.active)
+            if (entry.first.find("MBS_GPU_TRACE_") == 0) return true;
+        return false;
+    }
+    return true;
+}
+
 void ApplyTraceCutoffOptions(const ArgPP &args, Scattering *scattering,
-                             bool useGpu)
+                             bool gpuTraceEnabled)
 {
     scattering->SetSurfaceShadow(args.IsCatched("po_shadow_model")
         && args.GetStringValue("po_shadow_model") == "surface");
@@ -261,11 +280,7 @@ void ApplyTraceCutoffOptions(const ArgPP &args, Scattering *scattering,
     if (args.IsCatched("trace_retry_factor"))
         scattering->m_traceRetryFactor = args.GetDoubleValue(
             "trace_retry_factor", 0);
-    scattering->m_gpuTracePrefilter = useGpu;
-    if (args.IsCatched("gpu_trace"))
-        scattering->m_gpuTracePrefilter = true;
-    if (args.IsCatched("no_gpu_trace"))
-        scattering->m_gpuTracePrefilter = false;
+    scattering->m_gpuTracePrefilter = gpuTraceEnabled;
     if (args.IsCatched("trace_prefilter"))
         scattering->m_traceCpuProjectedPrefilter = true;
     if (args.IsCatched("no_trace_prefilter"))
@@ -1858,6 +1873,9 @@ int RunCalculation(int argc, const char* argv[])
 
     const RuntimeEnvironmentSnapshot runtimeEnvironment =
         QueryRuntimeEnvironmentSnapshot();
+    // Use the caller's environment, before mapping --po-trace-backend to
+    // internal MBS_GPU_TRACE_* variables (including disabled switches).
+    const bool gpuTraceEnabled = UseGpuTracePrefilter(args, useGpu, runtimeEnvironment);
     if (!runtimeEnvironment.experimental.empty()
         && !args.IsCatched("allow_experimental_environment"))
     {
@@ -1944,7 +1962,6 @@ int RunCalculation(int argc, const char* argv[])
                   << (defaultGpu && config.backend == RunBackend::Auto ? " (default)" : "")
                   << std::endl;
         additionalSummary += "GPU backend: " + FormatGpuInfo(gpuInfo) + "\n";
-        const bool gpuTraceEnabled = !args.IsCatched("no_gpu_trace");
         const char *partitionValue = std::getenv("MBS_GPU_TRACE_PARTITION");
         const bool gpuTracePartition = partitionValue != nullptr
             && partitionValue[0] == '1' && partitionValue[1] == '\0';
@@ -2207,7 +2224,7 @@ int RunCalculation(int argc, const char* argv[])
 
             TracerPO tracer(particle, reflNum, dirName);
             tracer.m_summary = additionalSummary;
-            ApplyTraceCutoffOptions(args, tracer.m_scattering, useGpu);
+            ApplyTraceCutoffOptions(args, tracer.m_scattering, gpuTraceEnabled);
 
             HandlerPO *handler = new HandlerPO(particle, &tracer.m_incidentLight,
                                                nTheta, wave);
@@ -2428,7 +2445,7 @@ int RunCalculation(int argc, const char* argv[])
             std::unique_ptr<TracerPOTotal> tracerOwner(tracer);
             { TracerPOTotal *tpt = dynamic_cast<TracerPOTotal*>(tracer); if(tpt) { if (args.IsCatched("log")) tpt->m_logTime = args.GetIntValue("log"); tpt->SetMPI(mpi_rank, mpi_size); tpt->m_cohOrient = args.IsCatched("coh_orient"); tpt->m_saveBetas = args.IsCatched("save_betas"); tpt->m_enableCheckpoint = args.IsCatched("checkpoint"); tpt->m_fastPoleGamma = args.IsCatched("pole"); tpt->m_mirrorGamma = args.IsCatched("mirror_gamma"); tpt->m_sobolChunkSize = args.IsCatched("chunk") ? std::max(1, args.GetIntValue("chunk", 0)) : 0; tpt->m_ringPoints = ringPoints; } }
             tracer->m_scattering->m_wave = wave;
-            ApplyTraceCutoffOptions(args, tracer->m_scattering, useGpu);
+            ApplyTraceCutoffOptions(args, tracer->m_scattering, gpuTraceEnabled);
             tracer->shadowOff = args.IsCatched("shadow_off");
             trackGroups.push_back(TrackGroup());
             HandlerPOTotal *handler = new HandlerPOTotal(particle, &tracer->m_incidentLight,
@@ -2618,7 +2635,7 @@ int RunCalculation(int argc, const char* argv[])
                     tracerOwner.reset(tracer);
             { TracerPOTotal *tpt = dynamic_cast<TracerPOTotal*>(tracer); if(tpt) { if (args.IsCatched("log")) tpt->m_logTime = args.GetIntValue("log"); tpt->SetMPI(mpi_rank, mpi_size); tpt->m_cohOrient = args.IsCatched("coh_orient"); tpt->m_saveBetas = args.IsCatched("save_betas"); tpt->m_enableCheckpoint = args.IsCatched("checkpoint"); tpt->m_fastPoleGamma = args.IsCatched("pole"); tpt->m_mirrorGamma = args.IsCatched("mirror_gamma"); tpt->m_sobolChunkSize = args.IsCatched("chunk") ? std::max(1, args.GetIntValue("chunk", 0)) : 0; tpt->m_ringPoints = ringPoints; } }
                     tracer->m_scattering->m_wave = wave;
-            ApplyTraceCutoffOptions(args, tracer->m_scattering, useGpu);
+            ApplyTraceCutoffOptions(args, tracer->m_scattering, gpuTraceEnabled);
                     if (args.IsCatched("r"))
                     {
                         tracer->m_scattering->restriction = args.GetDoubleValue("r", 0);
@@ -2643,7 +2660,7 @@ int RunCalculation(int argc, const char* argv[])
                     tracerOwner.reset(tracer);
             { TracerPOTotal *tpt = dynamic_cast<TracerPOTotal*>(tracer); if(tpt) { if (args.IsCatched("log")) tpt->m_logTime = args.GetIntValue("log"); tpt->SetMPI(mpi_rank, mpi_size); tpt->m_cohOrient = args.IsCatched("coh_orient"); tpt->m_saveBetas = args.IsCatched("save_betas"); tpt->m_enableCheckpoint = args.IsCatched("checkpoint"); tpt->m_fastPoleGamma = args.IsCatched("pole"); tpt->m_mirrorGamma = args.IsCatched("mirror_gamma"); tpt->m_sobolChunkSize = args.IsCatched("chunk") ? std::max(1, args.GetIntValue("chunk", 0)) : 0; tpt->m_ringPoints = ringPoints; } }
                     tracer->m_scattering->m_wave = wave;
-            ApplyTraceCutoffOptions(args, tracer->m_scattering, useGpu);
+            ApplyTraceCutoffOptions(args, tracer->m_scattering, gpuTraceEnabled);
                     tracer->shadowOff = args.IsCatched("shadow_off");
                     if (args.IsCatched("r"))
                     {
@@ -2765,7 +2782,7 @@ int RunCalculation(int argc, const char* argv[])
             std::unique_ptr<TracerPOTotal> tracerOwner(tracer);
             { TracerPOTotal *tpt = dynamic_cast<TracerPOTotal*>(tracer); if(tpt) { if (args.IsCatched("log")) tpt->m_logTime = args.GetIntValue("log"); tpt->SetMPI(mpi_rank, mpi_size); tpt->m_cohOrient = args.IsCatched("coh_orient"); tpt->m_saveBetas = args.IsCatched("save_betas"); tpt->m_enableCheckpoint = args.IsCatched("checkpoint"); tpt->m_fastPoleGamma = args.IsCatched("pole"); tpt->m_mirrorGamma = args.IsCatched("mirror_gamma"); tpt->m_sobolChunkSize = args.IsCatched("chunk") ? std::max(1, args.GetIntValue("chunk", 0)) : 0; tpt->m_ringPoints = ringPoints; } }
             tracer->m_scattering->m_wave = wave;
-            ApplyTraceCutoffOptions(args, tracer->m_scattering, useGpu);
+            ApplyTraceCutoffOptions(args, tracer->m_scattering, gpuTraceEnabled);
             tracer->shadowOff = args.IsCatched("shadow_off");
             if (args.IsCatched("r"))
                 tracer->m_scattering->restriction = args.GetDoubleValue("r", 0);
@@ -2812,7 +2829,7 @@ int RunCalculation(int argc, const char* argv[])
             std::unique_ptr<TracerPOTotal> tracerOwner(tracer);
             { TracerPOTotal *tpt = dynamic_cast<TracerPOTotal*>(tracer); if(tpt) { if (args.IsCatched("log")) tpt->m_logTime = args.GetIntValue("log"); tpt->SetMPI(mpi_rank, mpi_size); tpt->m_cohOrient = args.IsCatched("coh_orient"); tpt->m_saveBetas = args.IsCatched("save_betas"); tpt->m_enableCheckpoint = args.IsCatched("checkpoint"); tpt->m_fastPoleGamma = args.IsCatched("pole"); tpt->m_mirrorGamma = args.IsCatched("mirror_gamma"); tpt->m_sobolChunkSize = args.IsCatched("chunk") ? std::max(1, args.GetIntValue("chunk", 0)) : 0; tpt->m_ringPoints = ringPoints; } }
             tracer->m_scattering->m_wave = wave;
-            ApplyTraceCutoffOptions(args, tracer->m_scattering, useGpu);
+            ApplyTraceCutoffOptions(args, tracer->m_scattering, gpuTraceEnabled);
             tracer->shadowOff = args.IsCatched("shadow_off");
             trackGroups.push_back(TrackGroup());
             HandlerPOTotal *handler = new HandlerPOTotal(particle, &tracer->m_incidentLight,
@@ -3040,7 +3057,7 @@ int RunCalculation(int argc, const char* argv[])
 #endif
             if(needsPreparedMemoryKey)tracer->SetPreparedMemoryKey(PreparedRecipe(args,true));
             tracer->m_scattering->m_wave = wave;
-            ApplyTraceCutoffOptions(args, tracer->m_scattering, useGpu);
+            ApplyTraceCutoffOptions(args, tracer->m_scattering, gpuTraceEnabled);
             tracer->shadowOff = args.IsCatched("shadow_off");
             trackGroups.push_back(TrackGroup());
             HandlerPOTotal *handler = new HandlerPOTotal(particle, &tracer->m_incidentLight,

@@ -155,6 +155,21 @@ def btrfs_headroom(root):
                     diagnostic='Read /sys/fs/btrfs/<fsid>/allocation and run btrfs filesystem usage -b on this path')
 
 
+def check_backing_volume(volume, minimum_bytes=2*1024**3):
+    """Check the host volume of a dynamic virtual disk without writing to it."""
+    result = dict(ready=False, role='backing_volume', path=str(volume))
+    if not isinstance(volume, str) or not os.path.isabs(volume):
+        return dict(result, reason='absolute backing volume path required')
+    try:
+        stats = os.statvfs(volume)
+    except OSError as error:
+        return dict(result, reason=str(error), errno=error.errno)
+    free = stats.f_bavail * stats.f_frsize
+    if free < minimum_bytes:
+        return dict(result, free_bytes=free, reason='backing volume byte reserve')
+    return dict(result, ready=True, free_bytes=free, reason='backing volume verified')
+
+
 def check_storage(root, minimum_bytes=2*1024**3, minimum_inodes=250000):
     """Btrfs reports zero total inodes: that is not inode exhaustion."""
     root = Path(root)

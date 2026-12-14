@@ -6380,6 +6380,11 @@ void TracerPOTotal::TraceWeightedOrientations(
     const bool compactRosette = !m_pairedDepth && handlerPO->isCoh
         && dynamic_cast<const BulletRosette *>(m_particle)
         && (!compactSetting || std::strcmp(compactSetting, "0") != 0);
+    const bool automaticRootSplit = !std::getenv("MBS_ROSETTE_ROOT_SPLIT") &&
+        handlerPO->IsGpuEnabled() && !m_scattering->m_gpuTracePrefilter &&
+        !EnvEnabled("MBS_GPU_TRACE_HYBRID");
+    const bool useRootSplit = compactRosette && heavyRosette &&
+        (automaticRootSplit || EnvEnabled("MBS_ROSETTE_ROOT_SPLIT"));
     auto prepareBlock = [&](int iStart,int thisChunk,bool allowResident,int prepareThreads)
     {
         PreparedBlock block;block.start=iStart;block.count=thisChunk;
@@ -6559,14 +6564,12 @@ void TracerPOTotal::TraceWeightedOrientations(
         const auto cpuPreparationStarted=profileOrientation?CpuTraceSchedule::Clock::now():CpuTraceSchedule::Clock::time_point();
         const long long rssBefore=profileOrientation?ReadProcessRssKb():0;
         size_t traceLanes = 1;
-        if (compactRosette && heavyRosette && fineSchedule && EnvEnabled("MBS_ROSETTE_ROOT_SPLIT")) {
+        if (useRootSplit && fineSchedule) {
             int threadBudget = prepareThreads;
 #ifdef _OPENMP
             threadBudget = std::min(threadBudget, omp_get_thread_limit());
 #endif
-            const size_t memoryLanes = scratchBudget / scratchEstimate / cpuPrepareThreads;
-            const size_t cpuLanes = std::max(1, threadBudget / cpuPrepareThreads);
-            traceLanes = std::max<size_t>(1, std::min({size_t(4), memoryLanes, cpuLanes}));
+            traceLanes=CpuTraceSchedule::RootLanes(threadBudget,cpuPrepareThreads,scratchBudget,scratchEstimate);
         }
         size_t traceGroups=0;
         double helperCpuSeconds=0;
@@ -6865,8 +6868,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         return block;
     };
     int chunkNumber=0;
-    const bool creditLivePacket = heavyRosette && compactRosette &&
-        EnvEnabled("MBS_ROSETTE_ROOT_SPLIT") && EnvEnabled("MBS_ROSETTE_LIVE_PACKET");
+    const bool creditLivePacket = useRootSplit && EnvEnabled("MBS_ROSETTE_LIVE_PACKET");
     const auto accountPreparedBlock = [&](PreparedBlock& block, bool credit) -> long long {
         if(block.memoryAccounted)return 0;
         const auto started=std::chrono::steady_clock::now();

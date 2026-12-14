@@ -55,6 +55,17 @@ inline bool AllRowsAreKnots(const std::vector<size_t>& knots,size_t gridSize){
     for(size_t i=0;i<gridSize;++i)if(knots[i]!=i)return false;
     return true;
 }
+// Intervals are measured in requested grid indices, including for nonuniform
+// theta grids. Larger gaps must retain their interpolation guards.
+inline std::vector<size_t> WithCoveredMidpoints(const std::vector<size_t>& knots){
+    std::vector<size_t> support;
+    support.reserve(knots.size());
+    for(size_t id:knots){
+        if(!support.empty()&&id-support.back()==2)support.push_back(id-1);
+        support.push_back(id);
+    }
+    return support;
+}
 inline StencilGroups Stencils(const std::vector<size_t>& knots,const Budgets& counts,const std::vector<size_t>& ids){
     if(counts.empty()||knots.size()<2)throw std::invalid_argument("invalid common-prefix audit stencil");
     CheckIds(knots,counts[0].size());CheckIds(ids,counts[0].size());

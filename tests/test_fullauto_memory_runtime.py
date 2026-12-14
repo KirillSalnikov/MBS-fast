@@ -88,6 +88,11 @@ def compare_table(left, right, label, tolerance):
             # A repeated capped round has prior-history information that the
             # first round did not. It must not alter its sample budgets, matrix
             # or confidence intervals; these two scheduling flags may change.
+            # This diagnostic is elapsed wall time, not an optical quantity.
+            # Validate both readings without requiring identical scheduling.
+            if label == 'selection' and key == 'last_pilot_step_seconds':
+                assert all(math.isfinite(float(x)) and float(x) >= 0 for x in (a[key], b[key]))
+                continue
             if label == 'parameters' and key in ['previous_available', 'half_prefix_stable']:
                 continue
             assert numeric_equal(a[key], b[key], tolerance), (label, index, key, a[key], b[key])

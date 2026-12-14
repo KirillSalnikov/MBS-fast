@@ -16,14 +16,62 @@ std::vector<std::pair<size_t,double>> QueryWeights(const Engine& e,const std::ve
     auto weights=POOutputWeights(e.go,e.coherent,Angles(e.theta,knots),q);for(auto& w:weights)w.first=knots[w.first];return weights;
 }
 int Doubled(const Engine& e,int n){return n>e.maxCount/2?e.maxCount:2*n;}
-// All support nodes of one selected level grow together. This preserves the
-// observed cancellation between their seed-wise contributions. There is no
-// assumption that variances of neighbouring angular rows are independent.
+// Only change the next set of requested prefixes. All support nodes, including
+// the ones whose current samples are retained, still enter the same estimator.
+// Keep the full correlated stencil unless the expensive tail is negligible
+// even without assuming cancellation among its constituent rows.
+struct SupportPlan {
+    std::vector<size_t> growing;
+    double omittedNorm=0,retainedGain=1,seconds=0;
+};
+SupportPlan ShorterBaseSupport(const Engine& e,const std::vector<int>& counts,
+        const std::vector<size_t>& ids,const AdaptiveData& data,
+        const std::vector<std::pair<size_t,double>>& weights,int element,double ratio,
+        const std::array<double,8>& base,const std::array<double,8>& total,double fullGain){
+    if(weights.size()<3||weights.size()>5||!(fullGain>0)||!std::isfinite(fullGain))return {};
+    int lo=e.maxCount,hi=0;
+    for(const auto& w:weights){
+        const int n=counts[w.first];
+        if(n<=0||(n&(n-1))||n>e.maxCount/2||e.PhiForTheta(w.first)!=e.PhiForTheta(weights.front().first))return {};
+        lo=std::min(lo,n);hi=std::max(hi,n);
+    }
+    if(hi<4096||hi/4<lo)return {};
+    double squared=0;
+    for(double x:total)squared+=x*x;
+    if(!(squared>0)||!std::isfinite(squared))return {};
+    SupportPlan plan;
+    auto kept=base;
+    for(const auto& w:weights){
+        if(counts[w.first]!=hi){plan.growing.push_back(w.first);continue;}
+        const auto row=std::lower_bound(ids.begin(),ids.end(),w.first)-ids.begin();
+        std::array<double,8> contribution;
+        double mean=0,norm2=0;
+        for(int s=0;s<8;++s){
+            const auto& m=data.levels[0][s][row];
+            contribution[s]=w.second*(m[element]-ratio*m[0]);mean+=contribution[s]/8;
+        }
+        for(int s=0;s<8;++s){
+            const double x=contribution[s]-mean;
+            kept[s]-=x;norm2+=x*x;
+        }
+        plan.omittedNorm+=std::sqrt(norm2/squared);
+    }
+    if(plan.growing.size()<2||!(plan.omittedNorm<=.05))return {};
+    // Same paired-seed shrinkage model as for the original level choice.
+    // total includes both the unchanged expensive rows and all corrections.
+    const double alpha=1-std::sqrt(.5);
+    double gain=0;
+    for(int s=0;s<8;++s)gain+=alpha*kept[s]*(2*total[s]-alpha*kept[s])/7;
+    plan.retainedGain=gain/fullGain;
+    if(!(plan.retainedGain>=.95)||!std::isfinite(plan.retainedGain))return {};
+    return plan;
+}
 bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
         const Budgets& current,Budgets& proposed,const std::vector<size_t>& evaluated,
         const AdaptiveData& data,const std::vector<std::pair<size_t,double>>& weights,
         const ErrorMetric& metric,const Mueller& reference,double query,const std::string& reason,
-        std::ostringstream& log,const std::vector<double>& discrepancy={},const Budgets& observedCounts={}){
+        std::ostringstream& log,const std::vector<double>& discrepancy={},const Budgets& observedCounts={},
+        std::vector<size_t>* scheduledSupport=nullptr){
     auto values=WeightedLevels(data,evaluated,weights);
     if(!observedCounts.empty()){
         Require(observedCounts.size()==depths.size(),"audit refinement budget level mismatch");
@@ -43,6 +91,24 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
         for(int s=0;s<8;++s){centered[l][s]=(values[l][s][0][metric.element]-ratio*values[l][s][0][0]);mean+=centered[l][s]/8;}
         for(int s=0;s<8;++s){centered[l][s]-=mean;total[s]+=centered[l][s];}}
     struct Choice {double variance=0,reduction=0,seconds=0;bool profiled=false,eligible=false;};std::vector<Choice> choices(depths.size());
+    auto price=[&](size_t l,const std::vector<size_t>& support,double& seconds){
+        auto requests=[&](bool grow){
+            std::map<int,std::vector<double>> groups;
+            for(size_t id:support)groups[grow?Doubled(e,current[l][id]):current[l][id]].push_back(e.theta[id]);
+            std::vector<Engine::WorkRequest> result;
+            for(auto& item:groups){
+                auto& x=item.second;
+                if(x.size()==1){x.push_back(e.theta[evaluated.front()]==x[0]?e.theta[evaluated.back()]:e.theta[evaluated.front()]);std::sort(x.begin(),x.end());}
+                result.push_back(Engine::WorkRequest{item.first,0,depths[l],l&&e.depthSharing?depths[l-1]:0,x});
+                if(l&&!e.depthSharing)result.push_back(Engine::WorkRequest{item.first,0,depths[l-1],0,x});
+            }
+            return result;
+        };
+        const auto before=work.Forecast(requests(false)),after=work.Forecast(requests(true));
+        if(!before.profiled||!after.profiled)return false;
+        seconds=std::max(0.,after.seconds-before.seconds);
+        return true;
+    };
     bool positive=false;
     for(size_t l=0;l<depths.size();++l){auto& choice=choices[l];double shrink=0;size_t growing=0;
         for(size_t id:nodes){const int n=current[l][id],next=Doubled(e,n);shrink=std::max(shrink,std::sqrt(double(n)/next));growing+=next>n;}
@@ -52,25 +118,42 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
         choice.reduction=2*(1-shrink)*covariance-(1-shrink)*(1-shrink)*choice.variance;
         if(!discrepancy.empty())choice.reduction+=(1-shrink*shrink)*discrepancy[l]*discrepancy[l];
         positive=positive||choice.reduction>0;
-        auto requests=[&](bool grow){std::map<int,std::vector<double>> groups;for(size_t id:nodes)groups[grow?Doubled(e,current[l][id]):current[l][id]].push_back(e.theta[id]);
-            std::vector<Engine::WorkRequest> result;for(auto& item:groups){auto& x=item.second;if(x.size()==1){x.push_back(e.theta[evaluated.front()]==x[0]?e.theta[evaluated.back()]:e.theta[evaluated.front()]);std::sort(x.begin(),x.end());}
-                result.push_back(Engine::WorkRequest{item.first,0,depths[l],l&&e.depthSharing?depths[l-1]:0,x});
-                if(l&&!e.depthSharing)result.push_back(Engine::WorkRequest{item.first,0,depths[l-1],0,x});}return result;};
-        const auto before=work.Forecast(requests(false)),after=work.Forecast(requests(true));choice.profiled=before.profiled&&after.profiled;
-        if(choice.profiled)choice.seconds=std::max(0.,after.seconds-before.seconds);
-        else{double cost=0;for(const auto& w:weights){const size_t row=std::lower_bound(evaluated.begin(),evaluated.end(),w.first)-evaluated.begin();cost+=data.costs[l][row]/weights.size();}
+        choice.profiled=price(l,nodes,choice.seconds);
+        if(!choice.profiled){double cost=0;for(const auto& w:weights){const size_t row=std::lower_bound(evaluated.begin(),evaluated.end(),w.first)-evaluated.begin();cost+=data.costs[l][row]/weights.size();}
             int delta=0;for(size_t id:nodes)delta=std::max(delta,Doubled(e,current[l][id])-current[l][id]);choice.seconds=8*cost*delta;}
     }
     size_t best=depths.size();double score=-1;
     for(size_t l=0;l<choices.size();++l){const auto& c=choices[l];if(!c.eligible)continue;
         const double gain=positive?std::max(0.,c.reduction):c.variance;
         const double efficiency=gain/std::max(1e-12,c.seconds);if(efficiency>score){score=efficiency;best=l;}}
+    SupportPlan plan;
+    if(best==0&&best<choices.size()&&choices[0].profiled&&choices[0].seconds>0
+       &&e.productivePadding&&e.incremental&&e.local&&e.QueueEnabled()&&(!e.controls||e.sharedMeans)
+       &&reason=="interpolated_output"&&discrepancy.empty()&&observedCounts.empty()){
+        auto candidate=ShorterBaseSupport(e,current[0],evaluated,data,weights,metric.element,ratio,
+                                         centered[0],total,choices[0].reduction);
+        if(!candidate.growing.empty()&&price(0,candidate.growing,candidate.seconds)
+           &&candidate.seconds<=.70*choices[0].seconds){
+            plan=std::move(candidate);
+            nodes=plan.growing;
+        }
+    }
+    if(scheduledSupport)*scheduledSupport=nodes;
     for(size_t l=0;l<choices.size();++l){const auto& c=choices[l];log<<reason<<','<<Number(query)<<",M"<<metric.element/4+1<<metric.element%4+1<<(metric.ratio?"/M11":"/scale(M11)")<<','<<l
-        <<','<<Number(metric.error)<<','<<Number(c.variance)<<','<<Number(c.reduction)<<','<<Number(c.seconds)<<','<<c.profiled<<','<<(l==best)<<','<<weights.size()<<'\n';}
+        <<','<<Number(metric.error)<<','<<Number(c.variance)<<','<<Number(c.reduction)<<','<<Number(c.seconds)<<','<<c.profiled<<','<<(l==best)<<','<<weights.size();
+        if(l==best&&!plan.growing.empty()){
+            log<<','<<nodes.size()<<','<<Number(plan.omittedNorm)<<','<<Number(plan.retainedGain)<<','<<Number(plan.seconds)<<',';
+            bool first=true;
+            for(const auto& w:weights)if(std::find(nodes.begin(),nodes.end(),w.first)==nodes.end()){
+                if(!first)log<<' ';
+                log<<w.first;first=false;
+            }
+        }else log<<','<<(l==best?nodes.size():0)<<",,,,";
+        log<<'\n';}
     if(best==depths.size())return false;
     bool grew=false;for(size_t id:nodes){const int next=std::max(proposed[best][id],Doubled(e,current[best][id]));grew=grew||next>proposed[best][id];proposed[best][id]=next;}return grew;
 }
-std::string RefinementHeader(){return "reason,theta_deg,metric,level,error95,variance,predicted_variance_reduction,additional_worker_seconds,cost_profiled,selected,support_nodes\n";}
+std::string RefinementHeader(){return "reason,theta_deg,metric,level,error95,variance,predicted_variance_reduction,additional_worker_seconds,cost_profiled,selected,support_nodes,scheduled_nodes,deferred_norm_fraction,retained_gain_fraction,scheduled_worker_seconds,deferred_theta_ids\n";}
 void RefinementLog(Engine& e,int round,const std::string& label,const std::ostringstream& rows){
     const auto filename=label+"_round"+Number(round)+"_"+Hash(rows.str())+".csv";Atomic(e.root+"/"+filename,rows.str());
     e.Log(label,"{\"details\":"+Quoted(filename)+",\"scope\":\"error and additional-cost scheduling only; observed accuracy gates unchanged\"}");

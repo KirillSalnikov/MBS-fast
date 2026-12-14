@@ -126,7 +126,20 @@ struct GpuTraceWorkspace
     int deviceId = -1;
 };
 
-static thread_local GpuTraceWorkspace g_traceWorkspace;
+static void release_trace_workspace(GpuTraceWorkspace &workspace) noexcept;
+
+// A persistent FullAuto process repeatedly creates and joins CPU producers.
+// The CUDA context outlives those threads. Dropping their raw TLS pointers
+// without releasing the buffers leaks both device and page-locked host memory.
+struct GpuTraceOwner final : GpuTraceWorkspace
+{
+    GpuTraceOwner() = default;
+    GpuTraceOwner(const GpuTraceOwner &) = delete;
+    GpuTraceOwner &operator=(const GpuTraceOwner &) = delete;
+    ~GpuTraceOwner() noexcept { release_trace_workspace(*this); }
+};
+
+static thread_local GpuTraceOwner g_traceWorkspace;
 static thread_local bool g_traceLastFailureWasOutOfMemory = false;
 
 static bool trace_cuda_ok(cudaError_t err, const char *where);
@@ -172,15 +185,16 @@ static int gpu_trace_host_worker_index()
     return worker;
 }
 
-static void release_trace_workspace()
+static void release_trace_workspace(GpuTraceWorkspace &workspace) noexcept
 {
-    GpuTraceWorkspace &workspace = g_traceWorkspace;
     if (workspace.deviceId < 0)
         return;
 
-    int savedDevice = workspace.deviceId;
-    cudaGetDevice(&savedDevice);
-    if (cudaSetDevice(workspace.deviceId) != cudaSuccess)
+    int savedDevice = -1;
+    if (cudaGetDevice(&savedDevice) != cudaSuccess)
+        return;
+    const bool switched = savedDevice != workspace.deviceId;
+    if (switched && cudaSetDevice(workspace.deviceId) != cudaSuccess)
         return;
 
     if (workspace.streamReady)
@@ -209,7 +223,8 @@ static void release_trace_workspace()
         cudaFreeHost(workspace.hostPartitionPolygons);
 
     workspace = GpuTraceWorkspace();
-    cudaSetDevice(savedDevice);
+    if (switched)
+        cudaSetDevice(savedDevice);
 }
 
 int GpuTraceBindWorkerDevice()
@@ -221,7 +236,11 @@ int GpuTraceBindWorkerDevice()
 
     if (g_traceWorkspace.deviceId >= 0
         && g_traceWorkspace.deviceId != device)
-        release_trace_workspace();
+    {
+        release_trace_workspace(g_traceWorkspace);
+        if (g_traceWorkspace.deviceId >= 0)
+            return -1; // Never reuse pointers owned by a different device.
+    }
 
     int current = -1;
     if (cudaGetDevice(&current) != cudaSuccess)
@@ -339,10 +358,19 @@ static bool ensure_trace_timing_events()
 {
     if (g_traceWorkspace.timingEventsReady)
         return true;
-    if (cudaEventCreate(&g_traceWorkspace.timingStart) != cudaSuccess
-        || cudaEventCreate(&g_traceWorkspace.timingSmallDone) != cudaSuccess
-        || cudaEventCreate(&g_traceWorkspace.timingLargeDone) != cudaSuccess)
-        return false;
+    cudaEvent_t events[3] = {};
+    for (int i = 0; i < 3; ++i)
+    {
+        if (cudaEventCreate(&events[i]) != cudaSuccess)
+        {
+            for (int j = 0; j < i; ++j)
+                cudaEventDestroy(events[j]);
+            return false;
+        }
+    }
+    g_traceWorkspace.timingStart = events[0];
+    g_traceWorkspace.timingSmallDone = events[1];
+    g_traceWorkspace.timingLargeDone = events[2];
     g_traceWorkspace.timingEventsReady = true;
     return true;
 }

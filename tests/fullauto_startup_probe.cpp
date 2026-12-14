@@ -1,8 +1,33 @@
 #define main lazy_restore_test_main
 #include "fullauto_lazy_restore_probe.cpp"
 #undef main
+// A restart can restore analytic controls before the *raw* depth pilot is
+// finished. The first three requested rows must then reuse the larger grids.
+static void ResumeRawDepthPilot(const std::string& root,const std::string& binary){
+    ArgPP args;RegisterCliOptions(args);const char* av[]={"probe","--threads","1"};args.Parse(3,av);
+    RunConfig config;
+    auto setup=[&](Engine& e,bool controls){
+        SetupMemory(e,root,binary,controls);
+        e.autoDepth=true;e.depthOrder="sampling-first";e.depthSharing=false;e.depthBudget=.15;
+        e.depthStart=e.depthMaximum=6;e.depthPilot=e.initial=e.maxCount=64;
+        e.maxTheta=5;e.SetMirror(false);
+    };
+    {
+        Engine writer(args,config);setup(writer,false);
+        unsigned seeds[8];for(int i=0;i<8;i++)seeds[i]=1700006144u+17u*i;
+        for(int n:{6,writer.ReferenceDepth(),writer.AnchorDepth()})
+            writer.Stage(64,seeds,8,n,writer.theta);
+    }
+    Engine resumed(args,config);setup(resumed,true);resumed.maxTheta=3;resumed.WarmCache();
+    Require(resumed.cache.empty(),"raw pilots were mislabeled as controlled jobs");
+    resumed.forbidNativeWork=true;
+    Require(SelectAutomaticDepth(resumed)&&resumed.target==6,"cached depth pilot did not complete");
+    Require(resumed.controls&&resumed.cache.size()>=24,"pilot inputs or production controls lost");
+    std::cout<<"PASS raw depth pilot resumed from wider checkpoints without native work\n";
+}
 int main(int argc,char** argv){try{
     Require(argc==3,"OUTPUT BINARY");
+    ResumeRawDepthPilot(std::string(argv[1])+"/depth-resume",argv[2]);
     for(int fixed:{0,3}){
         ArgPP args;RegisterCliOptions(args);const char* av[]={"probe","--threads","1","--orientation-chunk","64","--fullauto-orientation-block","64"};args.Parse(7,av);
         RunConfig config;Engine e(args,config);SetupMemory(e,std::string(argv[1])+"/fixed"+Number(fixed),argv[2],true);

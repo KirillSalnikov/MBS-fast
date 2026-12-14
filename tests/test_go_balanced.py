@@ -101,6 +101,8 @@ def main():
     out=root/'controller_result'
     command=[binary,'--method','go','--backend','cpu','--particle','1','100','70',
              '--ri','1.3116','0','--wavelength-um','.532','--max-reflections','6',
+             # Verify the explicit cutoff audit and its per-job commands.
+             '--fullauto-storage','legacy','--fullauto-final-checks','on',
              '--symmetry','2','6','--fullauto-mirror','on','--fullauto','.5',
              '--fullauto-initial','32','--max-orientations','512','--fullauto-max-rounds','5',
              '--fullauto-cpu-workers','4','--threads','1','--scattering-grid','0','180','1','2',
