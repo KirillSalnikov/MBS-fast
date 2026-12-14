@@ -188,7 +188,11 @@ public:
                 const double overlap=j.OverlapFraction();p.overlap+=overlap;
                 p.setup+=std::max(0.,j.seconds-(j.traceSeconds+j.diffractionSeconds-overlap*std::min(j.traceSeconds,j.diffractionSeconds)));}
             else p.trace+=j.seconds/j.count;
-            if(measureWidths&&!j.offset&&j.inputAngles.size()<=(tracePacking?256u:128u)&&j.preparationThreads>0&&j.processingSeconds>0
+            // An earlier placement survives in the checkpoint. Its timings
+            // remain in the base model but cannot calibrate widths for a
+            // different fixed producer count (or disable them permanently).
+            if(measureWidths&&!j.offset&&(!e.dispatchThreads||j.preparationThreads==e.dispatchThreads)
+                &&j.inputAngles.size()<=(tracePacking?256u:128u)&&j.preparationThreads>0&&j.processingSeconds>0
                 &&j.diffractionSeconds>0&&std::isfinite(j.diffractionSeconds)){
                 const auto seed=std::find(seeds.begin(),seeds.end(),j.seed);
                 if(seed!=seeds.end())p.measuredPackets[j.count].Observe(j,1u<<(seed-seeds.begin()));

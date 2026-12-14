@@ -119,8 +119,44 @@ void NativeReturned(const Job& job,bool retry=false){
     Require(found!=liveNative.end()&&found->second.folder==job.folder,"live worker identity changed");
     liveNative.erase(found);if(retry)++nativeRetries;else ++nativeReturned;
 }
+// A long, dense diffraction block can dominate the wall-clock total even
+// while the short packets in the same round spend most of their time waiting
+// for rays. Keep a bounded, process-local sample of comparable packets. It
+// never participates in sampling, identities, or the convergence tests.
+struct TraceWaitSample {
+    uint64_t serial=0;
+    int depth=0,phi=0,threads=0;
+    unsigned seed=0;
+    size_t rows=0;
+    double processing=0,waiting=0;
+};
+std::array<TraceWaitSample,96> traceWaitSamples;
+void ObserveTraceWait(const Job& j){
+    if(!j.pipeline||j.assembled||j.paired||j.pairedDepth||j.pipelineChunks<2||
+       j.inputAngles.empty()||j.inputAngles.size()>32||j.preparationThreads<=0||
+       !(j.processingSeconds>0.)||!std::isfinite(j.processingSeconds)||
+       !(j.preparedWaitSeconds>=0.&&j.preparedWaitSeconds<=j.processingSeconds))return;
+    TraceWaitSample& s=traceWaitSamples[nativeCommitted%traceWaitSamples.size()];
+    s.serial=nativeCommitted;s.depth=j.depth;s.phi=j.phi;s.threads=j.preparationThreads;
+    s.seed=j.seed;s.rows=j.inputAngles.size();
+    s.processing=j.processingSeconds;s.waiting=j.preparedWaitSeconds;
+}
+double MatchingTraceWait(int depth,int phi,size_t rows)const{
+    if(!rows||rows>32)return -1;
+    double total=0,wait=0;int threads=0;
+    size_t blocks=0;unsigned first=0;bool independent=false;
+    for(const auto& s:traceWaitSamples){
+        if(!s.serial||nativeCommitted-s.serial>=traceWaitSamples.size()||
+           s.depth!=depth||s.phi!=phi||s.rows>2*rows||rows>2*s.rows)continue;
+        if(!blocks){first=s.seed;threads=s.threads;}
+        if(threads!=s.threads)return -1;
+        independent=independent||first!=s.seed;
+        ++blocks;total+=s.processing;wait+=s.waiting;
+    }
+    return blocks>=4&&independent&&total>=1.?wait/total:-1.;
+}
 void NativeCommitted(const Job& job,double checkpointSeconds){
-    ++nativeCommitted;nativeOrientations+=uint64_t(job.count);nativeWorkerSeconds+=job.seconds;
+    ++nativeCommitted;ObserveTraceWait(job);nativeOrientations+=uint64_t(job.count);nativeWorkerSeconds+=job.seconds;
     if(job.processingSeconds>=0){++nativeProfiledBlocks;nativeTraceSeconds+=job.traceSeconds;
         nativeConsumerSeconds+=job.diffractionSeconds;nativeProcessingSeconds+=job.processingSeconds;
         nativePreparedWaitSeconds+=std::max(0.,job.preparedWaitSeconds);

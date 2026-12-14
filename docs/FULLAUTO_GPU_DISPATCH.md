@@ -76,19 +76,35 @@ and all checks of the matrix are preserved. Different native commands still
 use their own execution identities. The scheduler never submits a duplicate
 orientation just to raise device power.
 
-The candidate width is capped at 24, 64, 128 or 256 requested rows for
+Dense grids can hide waits on short requests. The scheduler also tracks
+requests of up to 32 directions among the last 96 native completions. It
+compares packets with the same depth and azimuth count, a stable producer
+count and widths within a factor of two. At least four blocks, two distinct
+seeds and one second of measured processing time are required. The larger
+of this local fraction and the cumulative fraction sets the width cap for
+that interval. A new process starts with an empty history.
+
+Each interval is capped at 24, 64, 128 or 256 requested rows for
 measured waits starting at 35%, 50%, 65% or 75% respectively. The scheduler
-tries narrower groups if the cost forecast rejects the first choice.
+limits the union to 256 rows. It first tries the widest eligible group and
+can make up to eight further forecast probes to refine a narrower choice.
 It must keep the same number of native jobs and save at least 15% relative
 to the combined forecasts for separate passes. Added time must stay below
 one quarter of the separate cost. The next publication stays within the
 larger of the advisory target and the original packet forecast, plus up to
 12% of the original packet or 10% of the advisory target, whichever is
 smaller. These bounds apply to forecasts. They do not guarantee elapsed time.
-Unknown costs leave the earlier selection in place.
+A shortened prefix step keeps its shorter sampling interval and gets no
+extra time allowance. The same restriction applies when only a subset
+of the next round has a known price. The selected, additional and joint
+packets must all have measured cost models. An unpriced packet cannot be
+admitted by this rule.
 
 Inspect `trace_pack_extra_rows`, `trace_pack_cohorts` and
-`trace_pack_wait_fraction` in `round_work_limit.json`. The
+`trace_pack_wait_fraction` in `round_work_limit.json`. Compare
+`trace_pack_aggregate_wait_fraction` and `trace_pack_recent_wait_fraction`
+to distinguish the two time windows. A null recent value means the
+matching sample was insufficient. The
 `trace_pack_base_seconds`, `trace_pack_apart_seconds` and
 `trace_pack_combined_seconds` fields are model predictions. Use worker
 phase timings to measure the actual change. A pilot, a fixed small set of

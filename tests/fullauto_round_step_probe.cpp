@@ -172,7 +172,103 @@ void MeasuredPacketCost(const std::string& root){
     auto wide=e.theta;wide.push_back(179.);
     Require(prices.Forecast({{256,0,6,0,wide}}).measuredWidthJobs==0,
             "packet forecast extrapolated outside measured widths");
+    Job prior;e.SetSampling(prior,256,e.seeds[2],6,e.theta,false);
+    prior.identity="previous_placement";prior.folder=root+"/"+prior.identity;
+    prior.traceSeconds=10;prior.diffractionSeconds=2;prior.processingSeconds=prior.seconds=12;
+    prior.preparationThreads=12;e.CacheJob(prior);
+    auto calibrated=[&](int threads){
+        e.dispatchThreads=threads;AdditionalWork timing(e,e.seeds.data(),true);
+        return timing.Forecast({{256,0,6,0,e.theta}}).measuredWidthJobs;
+    };
+    Require(calibrated(4)==8&&calibrated(0)==0&&calibrated(12)==0&&calibrated(24)==0,
+            "a stale placement either calibrated or disabled a different fixed thread count");
     std::cout<<"PASS measured packet costs, two matching seeds, bounded width and offset fallback\n";
+}
+
+void ShortPacketPressure(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=true;e.coherent=true;e.productivePadding=true;e.phi=64;
+    e.nativeProfiledBlocks=16;e.nativeProcessingSeconds=5000;e.nativePreparedWaitSeconds=250;
+    const auto n=e.theta.size();const std::vector<int> depths={8};
+    std::vector<size_t> ids(n);std::iota(ids.begin(),ids.end(),0);
+    Budgets base(1,std::vector<int>(n,4096)),goal=base,work=base;
+    for(size_t id=0;id<23;++id)goal[0][id]=8192;
+    for(size_t id=0;id<3;++id)work[0][id]=8192;
+    std::vector<std::pair<double,std::vector<size_t>>> rank;
+    for(size_t id=0;id<23;++id)rank.push_back({1./(1+id),{id}});
+    WorkForecast original,price;original.seconds=8000;original.jobs=96;price.seconds=335;price.jobs=8;
+    const auto initial=work;const auto initialPrice=price;
+    Job j;j.phi=64;j.depth=8;j.inputAngles={17.,21.,22.};
+    j.pipeline=true;j.pipelineChunks=60;j.preparationThreads=24;
+    j.processingSeconds=40.;j.preparedWaitSeconds=25.;
+    auto observe=[&](unsigned seed){j.seed=seed;++e.nativeCommitted;e.ObserveTraceWait(j);};
+    for(int i=0;i<5;++i)observe(23);
+    Require(e.MatchingTraceWait(8,64,3)<0,"a single scramble supplied the packet evidence");
+    observe(37);observe(53);
+    Require(e.MatchingTraceWait(8,64,3)==.625&&e.MatchingTraceWait(8,32,3)<0
+            &&e.MatchingTraceWait(10,64,3)<0&&e.MatchingTraceWait(8,64,7)<0,
+            "narrow timings mixed depths, phi or packet widths");
+    // A dense request dominated the aggregate. Recover a narrow group without
+    // changing any of its orientation intervals, correction legs, or seeds.
+    auto model=[&](const Budgets& b){
+        WorkForecast q;q.jobs=8;
+        const auto count=std::count(b[0].begin(),b[0].end(),8192);
+        q.seconds=250.+4.*count;return q;
+    };
+    auto pack=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,work,price,original,1800.,model,&depths,true);
+    Require(pack.added==20&&pack.recent==.625&&pack.aggregate==.05&&work==goal&&price.jobs==8,
+            "dense pass hid a compatible short packet after dyadic shortening");
+    original.profiled=false;original.seconds=0;
+    for(int test=0;test<6;++test){
+        e.unknownRoundFeedback=true;e.pricedSubround=test!=0;e.executionRound=test==1?-1:12;
+        work=initial;price=initialPrice;price.profiled=test!=2;
+        auto partiallyPriced=[&](const Budgets& b){
+            auto q=model(b);const bool joint=b[0][0]==8192;
+            if((test==3&&joint)||(test==4&&!joint))q.profiled=false;
+            return q;
+        };
+        pack=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,work,price,original,1800.,partiallyPriced,&depths);
+        Require((test==5?work==goal:work==initial),"unpriced work leaked into the measured subset or froze it");
+    }
+    original.profiled=true;original.seconds=8000;
+    // A full packet is too expensive. Admit the 17 groups which actually fit,
+    // not the ten groups from the first successful bisection.
+    work=initial;price=initialPrice;
+    auto capped=[&](const Budgets& b){
+        auto q=model(b);
+        if(std::count(b[0].begin(),b[0].end(),8192)>20)q.seconds=2200;
+        return q;
+    };
+    pack=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,work,price,original,1800.,capped,&depths,true);
+    Require(pack.added==17&&pack.trials<=9&&work[0][19]==8192&&work[0][20]==4096&&price.seconds==330.,
+            "failed to refine a feasible price or changed the winning forecast");
+    work=initial;price.seconds=2100.;
+    const auto more=[](const Budgets&){WorkForecast q;q.jobs=8;q.seconds=2100.1;return q;};
+    pack=PackWaitingTraceRows(e,base,goal,ids,rank,nullptr,work,price,original,1800.,more,&depths,true);
+    Require(!pack.added&&work==initial&&price.seconds==2100.,"delayed an over-budget shortened prefix");
+    // Two distinct intervals each have their own 24-row admission limit.
+    // Count only the new nodes of a stencil when priority lists overlap.
+    e.nativeProcessingSeconds=100;e.nativePreparedWaitSeconds=40;
+    for(size_t id=0;id<n;++id){
+        base[0][id]=id<16?1024:2048;
+        goal[0][id]=base[0][id]*2;
+        work[0][id]=(id%16)<12?goal[0][id]:base[0][id];
+    }
+    const auto separated=work;price=initialPrice;
+    const std::vector<std::pair<double,std::vector<size_t>>> overlap={
+        {1.,{12,13,28}}, {.9,{13,14,29}}, {.8,{14,15,30,31}}};
+    pack=PackWaitingTraceRows(e,base,goal,ids,overlap,nullptr,work,price,original,1800.,model,&depths,true);
+    Require(pack.added==8&&work==goal,"unrelated intervals consumed one another's row allowance");
+    work=separated;price=initialPrice;
+    goal[0][28]=16384;
+    pack=PackWaitingTraceRows(e,base,goal,ids,overlap,nullptr,work,price,original,1800.,model,&depths,true);
+    Require(work[0][12]==base[0][12]&&work[0][28]==base[0][28]&&pack.added==6,
+            "a rejected stencil leaked an interval or a partial row");
+    j.preparationThreads=8;observe(71);
+    Require(e.MatchingTraceWait(8,64,3)<0,"mixed thread counts supplied the packet evidence");
+    e.nativeCommitted+=e.traceWaitSamples.size();
+    Require(e.MatchingTraceWait(8,64,3)<0,"obsolete packet evidence survived");
+    std::cout<<"PASS narrow packet pressure, price refinement, guarded shortened prefixes\n";
 }
 
 void WaitDrivenCohorts(const std::string& root){
@@ -355,6 +451,7 @@ int main(int argc,char** argv){try{
     Run(root+"/irreducible",840,false,false);Run(root+"/unknown",0,true,false);
     LastFloorEvaluation(root+"/last_floor");
     UnchangedCases(root+"/nonlocal",false);UnchangedCases(root+"/already2x",true);
+    ShortPacketPressure(root+"/short_pressure");
     WaitDrivenCohorts(root+"/wait_cohorts");
     MeasuredPacketCost(root+"/measured_packets");
     if(argc==3)MeasuredCutoffPartition(root+"/measured_partition",argv[2]);

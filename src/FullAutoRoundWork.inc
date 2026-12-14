@@ -65,7 +65,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         for(size_t id:ids){
             for(size_t l=0;l<current.size();++l)if(proposed[l][id]>current[l][id]){++growing;break;}
         }
-        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v12\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
+        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v13\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
             +",\"physical_gpus\":"+Number(RoundPhysicalGpus(e))+",\"selected_growing_rows\":"+Number(growing)
             +",\"selected_worker_seconds\":"+(original.profiled?Number(original.seconds):"null")+",\"advisory_worker_seconds\":"+Number(budget)
@@ -465,9 +465,9 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         proposed=std::move(selected);e.unknownRound={};return;
     }
     TracePackDecision tracePack;
-    if(accepted&&!separatePhi&&!boundedPrefixStep&&e.executionRound<e.roundLimit-2){
+    if(accepted&&!separatePhi&&e.executionRound<e.roundLimit-2){
         tracePack=PackWaitingTraceRows(e,current,packingStep,ids,rank,residualCounts,
-            selected,forecast,original,budget,estimate);
+            selected,forecast,original,budget,estimate,&depths,boundedPrefixStep);
         active+=tracePack.cohorts;
     }
     if(accepted)proposed=selected;
@@ -481,7 +481,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             e.unknownRound.workerSeconds=e.nativeWorkerSeconds;e.unknownRound.nativeBlocks=e.nativeCommitted;
         }
     }
-    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v12\",\"applied\":"+std::string(accepted?"true":"false")
+    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v13\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"original_forecast_profiled\":"+(original.profiled?"true":"false")
@@ -504,6 +504,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"indivisible_extra_separate_worker_seconds\":"+(indivisibleExtraRows?Number(indivisibleSeparate):"null")
         +",\"trace_pack_trials\":"+Number(tracePack.trials)+",\"trace_pack_extra_rows\":"+Number(tracePack.added)
         +",\"trace_pack_cohorts\":"+Number(tracePack.cohorts)+",\"trace_pack_wait_fraction\":"+Number(tracePack.wait)
+        +",\"trace_pack_aggregate_wait_fraction\":"+Number(tracePack.aggregate)
+        +",\"trace_pack_recent_wait_fraction\":"+(tracePack.recent>=0?Number(tracePack.recent):"null")
         +",\"trace_pack_base_seconds\":"+Number(tracePack.base)+",\"trace_pack_apart_seconds\":"+Number(tracePack.separate)
         +",\"trace_pack_combined_seconds\":"+Number(tracePack.combined)
         +",\"matching_batch_forecasts\":"+Number(batchForecasts)+",\"matching_batch_cohorts\":"+Number(batchCohorts)
