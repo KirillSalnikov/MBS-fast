@@ -92,6 +92,40 @@ the exact executable hashes and identical build profiles. Cross-phase
 compatibility alone is insufficient. The `cutoff_window_union` event
 records the source count and saved orientations for one correction leg.
 
+#### Intermediate builds
+
+A long run can contain rows from several compatible restarts. To reuse a
+native cutoff window from an intermediate build, certify it directly against
+the current build with the same native profile. Compare the same physical
+inputs, angular grid, controls and Sobol interval, including all 16 Mueller
+elements, normalized ratios and integrals. Keep the two original-to-build
+`.native-compatibility.tsv` receipts. A chain of tests alone is insufficient.
+
+An installer can place `<executable>.native-windows.tsv` beside the current
+executable. The first line is the hexadecimal FNV-1a 64-bit digest of all
+remaining bytes, including newlines. The second line is
+`FULLAUTO_NATIVE_WINDOWS_V1`. Each subsequent line has seven whitespace-separated
+fields, in this order.
+
+1. Digest of the original executable supplied to `--fullauto-resume-compatible`.
+2. Digest of the current executable.
+3. Digest of the common `--version` output starting at the first newline,
+   including that newline and all trailing bytes. Compare the three profiles
+   byte for byte before issuing the receipt.
+4. Digest of the intermediate executable.
+5. Absolute path of that intermediate executable as used by the worker.
+6. Absolute path of the direct intermediate-to-current test report.
+7. Digest of the test report.
+
+Use the same digest format throughout. Paths in the receipt must contain
+no whitespace. This is a trusted installation file. No executable named
+by the checkpoint is launched to discover its profile. A missing receipt,
+changed file or mismatched profile prevents the extra reuse. The controller
+reports the number of admitted intermediate builds as
+`certified_cutoff_sources` in `binary_compatibility_resume.json`.
+
+#### Recent wait measurements
+
 Dense grids can hide waits on short requests. The scheduler also tracks
 requests of up to 32 directions among the last 96 native completions. It
 compares packets with the same depth and azimuth count, a stable producer

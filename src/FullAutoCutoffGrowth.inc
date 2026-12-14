@@ -79,7 +79,8 @@ CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<st
         }
         std::istringstream input(Read(commandFolder+"/command.args"));std::string name;
         if(!std::getline(input,name))return nullptr;
-        if(name!=exe&&!(productivePadding&&certifiedCutoffOrigin&&name==compatibleBinary))return nullptr;
+        if(name!=exe&&!(productivePadding&&certifiedCutoffOrigin&&
+           (name==compatibleBinary||certifiedCutoffSources.count(name))))return nullptr;
         std::vector<std::string> saved;while(std::getline(input,name))saved.push_back(name);
         if(project){
             // Only project a native paired child or its authenticated native prefix.

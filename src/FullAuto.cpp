@@ -139,6 +139,43 @@ bool VerifiedCompatibleExecutable(const std::string& executable,const std::strin
     }
     return matched;
 }
+// A checkpoint can span several controller upgrades. Do not infer native
+// equivalence transitively or open an executable named by a checkpoint.
+// The installation can pin an intermediate build to this exact original,
+// current executable and native profile after *direct* numerical tests.
+// Missing or stale optional evidence only prevents reuse of these windows.
+std::set<std::string> VerifiedCutoffSources(const std::string& executable,
+        const std::string& origin,const std::string& current,const std::string& profile){
+    const auto path=executable+".native-windows.tsv";
+    if(!Exists(path))return {};
+    std::set<std::string> accepted;
+    try {
+        const auto text=Read(path);const auto split=text.find('\n');
+        Require(split!=std::string::npos&&Hash(text.substr(split+1))==text.substr(0,split),
+                "native window receipt changed");
+        std::istringstream rows(text.substr(split+1));std::string line;
+        Require(bool(std::getline(rows,line))&&line=="FULLAUTO_NATIVE_WINDOWS_V1","unsupported native window receipt");
+        while(std::getline(rows,line)){
+            if(line.empty())continue;
+            std::istringstream row(line);
+            std::string rootHash,targetHash,profileHash,sourceHash,source,evidence,digest,extra;
+            Require(bool(row>>rootHash>>targetHash>>profileHash>>sourceHash>>source>>evidence>>digest)&&!(row>>extra),
+                    "invalid native window record");
+            if(rootHash!=origin||targetHash!=current||profileHash!=Hash(profile))continue;
+            struct stat info;
+            if(source[0]!='/'||evidence[0]!='/'||lstat(source.c_str(),&info)||!S_ISREG(info.st_mode)||
+               lstat(evidence.c_str(),&info)||!S_ISREG(info.st_mode)||info.st_size==0||
+               FileHash(source)!=sourceHash||FileHash(evidence)!=digest)continue;
+            // A direct test of source vs current is mandatory even when both
+            // builds have passed their respective original-resume tests.
+            if(VerifiedCompatibleExecutable(source,origin,sourceHash))accepted.insert(source);
+        }
+    }catch(const std::exception& e){
+        std::cerr<<"fullauto: ignoring optional native window sources: "<<e.what()<<'\n';
+        return {};
+    }
+    return accepted;
+}
 // Explicit compatibility bridge for controller scheduling and CUDA scratch
 // allocation changes whose native optical matrices are numerically equivalent.
 // Normal resume still requires the exact executable hash. Never extend this
@@ -848,6 +885,7 @@ struct Engine {
     const ArgPP& args;const RunConfig& config;std::string exe,root,signature,binaryHash,weightFile;
     std::string compatibleBinary,compatibleHash;
     bool certifiedCutoffOrigin=false;
+    std::set<std::string> certifiedCutoffSources;
     std::string publicRoot,lastCompactGeneration;double compactPublishedAt=-1;
     bool refinementWindow=false;double refinementLo=0,refinementHi=0,refinementEps=0;
     std::string refinementParent,refinementPolicy,meanReferenceOverride;
@@ -1560,6 +1598,7 @@ struct Engine {
         analyticMeanThreads=Int("analytic_mean_threads",config.threads>0?config.threads:std::min(32,share));
         Require(analyticMeanThreads>0,"analytic mean threads must be positive");
         std::set<std::string> drop={"fullauto","autofull","o","n","grid","tgrid","nphi","haar_alpha","mirror_gamma","analytic_facet_average","analytic_shadow_control","analytic_mean_cache","analytic_control_weights","close","profile_phases","orientation_pipeline","checkpoint","maxorient","max_theta_points","max_phi_points","adaptive_config","owen_seeds","convergence_passes","threads","chunk","analytic_mean_threads"};
+        std::string compatibleProfile;
         if(args.IsCatched("fullauto_resume_compatible")){
             compatibleBinary=args.GetStringValue("fullauto_resume_compatible");
             Require(Exists(root+"/configuration.txt")&&Exists(root+"/controller_command.json")&&Exists(root+"/fullauto_parameters.json"),
@@ -1579,12 +1618,15 @@ struct Engine {
             // combining new native windows with the previous executable.
             certifiedCutoffOrigin=oldVersion.substr(oldLine)==newVersion.substr(newLine)
                 &&VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash);
+            if(certifiedCutoffOrigin)compatibleProfile=newVersion.substr(newLine);
         }
         std::ostringstream fingerprint;fingerprint<<(compatibleHash.empty()?binaryHash:compatibleHash)<<'\n';
         const auto planningReceipt=root+"/coherent_cuda_planning_v1.txt";
         const bool newDefaults=config.useGpu&&coherent&&!go&&(compatibleHash.empty()
             ||(Exists(planningReceipt)&&Read(planningReceipt)=="1\n"));
         ConfigurePlanning(newDefaults);
+        if(productivePadding&&extendCutoffChild&&certifiedCutoffOrigin)
+            certifiedCutoffSources=VerifiedCutoffSources(exe,compatibleHash,binaryHash,compatibleProfile);
         if(extendCutoffChild)fingerprint<<"native-cutoff-window-extension-v2\n";
         if(reuseCutoffDepth)fingerprint<<"paired-native-cutoff-window-v1\n";
         if(shareMiddleDepth)fingerprint<<"shared-middle-depth-v1\n";
@@ -3346,6 +3388,7 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
         controller->Record(controller->root+"/binary_compatibility_resume.json",
             "{\"reason\":\"verified native-kernel compatibility; local independent audit and bounded CUDA workspace\",\"origin_executable\":"+Quoted(controller->compatibleBinary)
             +",\"origin_binary_fnv1a64\":"+Quoted(controller->compatibleHash)+",\"executable\":"+Quoted(controller->exe)
+            +",\"certified_cutoff_sources\":"+Number(controller->certifiedCutoffSources.size())
             +",\"binary_fnv1a64\":"+Quoted(controller->binaryHash)+"}");
     }
     char originalDirectory[4096];Require(getcwd(originalDirectory,sizeof(originalDirectory))!=nullptr,"cannot capture original working directory");

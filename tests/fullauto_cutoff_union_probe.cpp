@@ -2,6 +2,39 @@
 #include "fullauto_cutoff_correction_probe.cpp"
 #undef main
 
+static void CheckWindowReceipt(const std::string& root){
+    Directory(root);
+    const auto peer=root+"/prior",current=root+"/current",evidence=root+"/direct.json";
+    const std::string profile="\nCUDA profile\n",origin="112233",target="123abc";
+    Atomic(peer,"never execute this test fixture\n");
+    const auto priorHash=FileHash(peer);
+    const auto receipt=current+".native-windows.tsv";
+    auto query=[&](){return VerifiedCutoffSources(current,origin,target,profile);};
+    Require(query().empty(),"missing direct evidence accepted");
+    Atomic(evidence,"matched\n");
+    const auto digest=FileHash(evidence);
+    const auto row=origin+" "+target+" "+Hash(profile)+" "+priorHash+" "+peer+" "+evidence+" "+digest+"\n";
+    const auto report="FULLAUTO_NATIVE_WINDOWS_V1\n"+row;
+    Atomic(receipt,Hash(report)+"\n"+report);
+    Require(query().empty(),"missing original to intermediate test accepted");
+    const auto p0=root+"/previous.json";
+    Atomic(p0,"matched prior\n");
+    const auto previous="FULLAUTO_NATIVE_COMPATIBILITY_V1\n"+origin+" "+priorHash+" "+p0+" "+FileHash(p0)+"\n";
+    Atomic(peer+".native-compatibility.tsv",Hash(previous)+"\n"+previous);
+    Require(query()==std::set<std::string>{peer},"certified direct intermediate test ignored");
+    Require(VerifiedCutoffSources(current,"000",target,profile).empty(),"other original accepted");
+    Require(VerifiedCutoffSources(current,origin,"000",profile).empty(),"other target accepted");
+    Require(VerifiedCutoffSources(current,origin,target,profile+"changed").empty(),"other profile accepted");
+    Atomic(receipt,Hash(report)+"\n"+report+"tamper");
+    Require(query().empty(),"changed receipt accepted");
+    Atomic(receipt,Hash(report)+"\n"+report);
+    Atomic(evidence,"changed\n");
+    Require(query().empty(),"changed direct evidence accepted");
+    Atomic(evidence,"matched\n");
+    Atomic(peer,"replacement\n");
+    Require(query().empty(),"changed source accepted");
+}
+
 static void ConfigureUnion(Engine& e,const std::string& root,const std::string& binary,bool cv){
     Setup(e,root,binary,cv,false);
     e.balancedCorrection=true;
@@ -83,17 +116,23 @@ static void CheckGuards(Engine& source,Engine& assembled,const Job& joined){
         wrong=request;wrong.weightHash=FileHash(weights[1]);
         Require(!source.CutoffWindowSource(wrong,512,other),"mixed control weights");
     }
-    source.compatibleBinary=source.exe;
+    const auto previous=source.exe;
+    source.compatibleBinary=previous;
     source.exe+=".new";
     Require(!source.CutoffWindowSource(request,512,cmd),"uncertified binary accepted");
     source.certifiedCutoffOrigin=true;
     Require(source.CutoffWindowSource(request,512,cmd).parts.size()==2,"same-profile receipt ignored");
     source.compatibleBinary+=".different";
     Require(!source.CutoffWindowSource(request,512,cmd),"wrong origin accepted");
+    source.certifiedCutoffSources.insert(previous);
+    Require(source.CutoffWindowSource(request,512,cmd).parts.size()==2,"intermediate ignored");
+    source.certifiedCutoffOrigin=false;
+    Require(!source.CutoffWindowSource(request,512,cmd),"uncertified bridge accepted");
 }
 int main(int argc,char** argv){
     try{
         Require(argc==3,"OUTPUT BINARY");
+        CheckWindowReceipt(std::string(argv[1])+"/receipts");
         ArgPP args;RunConfig config;
         for(bool cv:{false,true})for(bool grow:{true,false}){
             const auto path=std::string(argv[1])+"/"+Number(cv)+"-"+Number(grow);
