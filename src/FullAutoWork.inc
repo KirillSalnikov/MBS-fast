@@ -420,6 +420,61 @@ public:
             width=std::min(width,capacity(3,legs.correction));
         return width;
     }
+    // A long prefix may be the first job of that length even after many
+    // cheaper observations on the same worker. Interpolate throughput only
+    // within one Sobol window kind. The two counts must bracket or approach
+    // the target and share at least four scrambles. The caller prices any
+    // extension separately, after protecting the original row selection.
+    size_t NearbyTraceWidth(int depth,int count,size_t occupied)const{
+        if(occupied>64||count<512||count>e.orientationBlock)return 0;
+        auto capacity=[&](int role,int n)->size_t{
+            const auto found=profiles.find(Depth{depth,0,role});
+            if(found==profiles.end())return 0;
+            const auto& p=found->second;
+            double best=0.,ceiling=48.;
+            const auto space=[](size_t width,const PacketRate::Sample& s){
+                return .8*width*s.seconds/std::max(1.e-9,s.seconds-s.waiting);
+            };
+            for(const auto* rate:{&p.rate,&p.secondHalf}){
+                const int target=rate==&p.rate?n:n/2;
+                if(target<128)continue;
+                const auto& samples=rate->samples;
+                const auto same=samples.find(target);
+                if(same!=samples.end())for(const auto& item:same->second){
+                    const auto& a=item.second;const size_t width=item.first;
+                    if(width<2||a.seconds<1.||!PacketRate::Replicated(a.seeds))continue;
+                    if(width<=std::max(size_t(4),occupied)&&a.waiting<.50*a.seconds)return 0;
+                    if(width>=std::max(size_t(16),occupied))ceiling=std::min(ceiling,space(width,a));
+                }
+                const auto stop=samples.upper_bound(int(std::min(8LL*target,(long long)INT_MAX)));
+                for(auto lo=samples.lower_bound(target/8);lo!=stop;++lo){
+                    if(lo->first>2LL*target)break;
+                    for(auto hi=std::next(lo);hi!=stop;++hi){
+                        if(2LL*hi->first<target)continue;
+                        for(const auto& a:lo->second)for(const auto& b:hi->second){
+                            const auto& x=a.second;const auto& y=b.second;
+                            const size_t narrow=std::min(a.first,b.first),wide=std::max(a.first,b.first);
+                            if(narrow<2||wide>128||std::min(x.seconds,y.seconds)<1.||
+                               !PacketRate::Replicated(x.seeds&y.seeds)||
+                               x.waiting<.5*x.seconds||y.waiting<.5*y.seconds)continue;
+                            const double relative=x.seconds*y.orientations/(y.seconds*x.orientations);
+                            if(relative<.80||relative>1.25)continue;
+                            // Setup and transfers dominate at very small widths.
+                            // Use the wider observation and retain 20% headroom.
+                            const double room=a.first==b.first?std::min(space(wide,x),space(wide,y)):
+                                              space(wide,a.first>b.first?x:y);
+                            best=std::max(best,std::min({room,2.*wide,4.*narrow}));
+                        }
+                    }
+                }
+            }
+            return size_t(std::min(ceiling,best));
+        };
+        size_t width=capacity(1,count);
+        const Engine::CutoffSampleCounts legs(count);
+        if(!legs.BalancedTermsCancel())width=std::min(width,capacity(3,legs.correction));
+        return width;
+    }
     // Production coverage, including projected and assembled sources. Never
     // add work to a partially populated set of scrambles.
     bool FreshTraceRow(int depth,int count,double theta){

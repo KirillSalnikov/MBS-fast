@@ -472,10 +472,52 @@ void RequiredBaseTraces(const std::string& root){
     };
     for(size_t k=0;k<4;++k){nearby(k,1024,18);nearby(k,4096,19);}
     Require(!capacity(),"combined measurements from different CPU placements");
+    auto estimateWidth=[&](){return AdditionalWork(e,e.seeds.data()).NearbyTraceWidth(14,2048,2);};
+    Require(!estimateWidth(),"extrapolated across CPU placements");
     for(size_t k=0;k<3;++k)nearby(k,4096,18);
     Require(!capacity(),"three nearby observations are insufficient");
+    Require(!estimateWidth(),"three common seeds allowed extrapolation");
     nearby(3,4096,18);
     Require(capacity()==10,"ignored four shared seeds at two nearby counts");
+    Require(estimateWidth()==20,"expected at most twice the measured width");
+    {
+        AdditionalWork timing(e,e.seeds.data());
+        Require(!timing.NearbyTraceWidth(16,2048,2)&&!timing.NearbyTraceWidth(14,2048,65)&&
+                !timing.NearbyTraceWidth(14,131072,2),"invalid widening by depth, width or count");
+        auto prior=base;
+        prior[0][27]=prior[0][28]=512;
+        Budgets direct;
+        // The first eight requests fit the measured width. The next ten
+        // must never displace them, even if the full proposal fails pricing.
+        for(int test:{0,2,1,3,4,5}){
+            auto proposal=prior;
+            proposal[0][27]=proposal[0][28]=2048;
+            auto forecast=[&](const Budgets& b){
+                WorkForecast q;
+                const auto n=std::count(b[0].begin(),b[0].end(),2048);
+                const bool attached=b[0][27]==2048;
+                q.jobs=8;
+                q.seconds=attached?1100.+n*5.:400.+n*(test==2?5.:20.);
+                if(test==3&&n>10)++q.jobs;
+                if(test==4&&!attached)q.profiled=false;
+                if(test==5&&n>10)q.seconds=2000.;
+                return q;
+            };
+            auto price=forecast(proposal);
+            const auto result=FillRequiredBaseTraces(e,timing,prior,wanted,required,nullptr,depths,ids,
+                rank,{0,1,3,4,27,28},proposal,price,forecast,1800.,test==0);
+            // Recovery additionally filters in-progress children on this
+            // fixture. Compare the row IDs only between fresh forecasts.
+            if(test==2)direct=proposal;
+            if(test!=1)Require(result.rows==8&&(!test||proposal==direct),"invalid neighboring fill case "+
+                Number(test)+" rows "+Number(result.rows));
+            else{
+                Require(result.rows==18&&result.windows.find("\"nearby_count_rows\":10")!=std::string::npos,
+                        "missed a profitable neighboring count");
+                for(size_t id:ids)Require(proposal[0][id]>=direct[0][id],"lost directly priced row");
+            }
+        }
+    }
     // At 95% wait two local widths support extending beyond the 4x
     // startup cap. Both the main and correction windows need evidence.
     e.dispatchThreads=21;

@@ -41,7 +41,7 @@ BaseTraceFill FillRequiredBaseTraces(
         bool fresh=true,anchor=false,keepHalf=false,keepQuarter=false,checkResiduals=false;
         std::set<int> residuals;
         std::vector<size_t> initial,extra;
-        size_t same=0;
+        size_t nearby=0;
     };
     std::map<int,Group> groups;
     size_t total=0;
@@ -79,12 +79,13 @@ BaseTraceFill FillRequiredBaseTraces(
         const int n=residual->front()[id];
         return n>0&&n<=current[0][id]&&work.HasBasePrefix(depth,n,e.theta[id],false);
     };
+    std::set<size_t> reserved;
     auto admit=[&](bool mixed,bool fresh){
         for(const auto& item:rank){
             if(total>=128)break;
             if(item.second.size()!=1)continue;
             const auto id=item.second.front();
-            if(coupled.count(id))continue;
+            if(coupled.count(id)||reserved.count(id))continue;
             const int end=required[0][id];
             auto at=groups.find(end);
             if(at==groups.end()||end!=2LL*current[0][id]||wanted[0][id]<end)continue;
@@ -112,19 +113,38 @@ BaseTraceFill FillRequiredBaseTraces(
     };
     // Keep previously eligible rows ahead of partly covered groups, also
     // when several Sobol windows have to share the same latency allowance.
-    for(bool fresh:{true,false}){
-        if(!fresh&&(restoring||total>=128))break;
-        admit(false,fresh);
-        bool additional=false;
+    auto collect=[&](){
+        for(bool fresh:{true,false}){
+            if(!fresh&&(restoring||total>=128))break;
+            admit(false,fresh);
+            bool additional=false;
+            for(auto& entry:groups){
+                auto& g=entry.second;
+                if(g.fresh!=fresh)continue;
+                if(!g.checkResiduals||total>=128||g.width+g.pending>=g.limit||g.attempts>=512)continue;
+                g.checkResiduals=std::all_of(g.initial.begin(),g.initial.end(),storedResidual);
+                additional=additional||g.checkResiduals;
+            }
+            if(additional)admit(true,fresh);
+        }
+    };
+    collect();
+    const size_t direct=rankedExtras.size();
+    // Reserve all original rows, even those in a different window. A wider
+    // early window must never crowd out a later group at the latency cap.
+    if(!restoring&&price.profiled&&total<128){
+        bool room=false;
         for(auto& entry:groups){
             auto& g=entry.second;
-            if(g.fresh!=fresh)continue;
-            g.same=g.pending;
-            if(!g.checkResiduals||total>=128||g.width+g.pending>=g.limit||g.attempts>=512)continue;
-            g.checkResiduals=std::all_of(g.initial.begin(),g.initial.end(),storedResidual);
-            additional=additional||g.checkResiduals;
+            if(!g.anchor||g.limit>=48||g.width>=48||g.attempts>=512)continue;
+            const auto estimated=work.NearbyTraceWidth(depth,entry.first,g.width);
+            if(estimated<=std::max(g.width,g.limit))continue;
+            g.limit=estimated;g.checkResiduals=false;room=true;
         }
-        if(additional)admit(true,fresh);
+        if(room){
+            for(const auto& row:rankedExtras)reserved.insert(row.second);
+            collect();
+        }
     }
     if(rankedExtras.empty())return result;
     // The full proposal can lack a price because of another depth. Both
@@ -145,26 +165,52 @@ BaseTraceFill FillRequiredBaseTraces(
     const double limit=!before.profiled?before.seconds+std::min(.05*before.seconds,budget/10.):
                        before.seconds<=budget?budget:1.20*before.seconds;
     Budgets candidate=selected;
-    WorkForecast after;
-    size_t lo=0,hi=rankedExtras.size()+1,trial=rankedExtras.size();
-    while(lo+1<hi){
-        for(size_t i=0;i<rankedExtras.size();++i){
-            const auto& row=rankedExtras[i];
-            candidate[0][row.second]=i<trial?row.first:selected[0][row.second];
+    WorkForecast after=before;
+    size_t lo=0;
+    auto fit=[&](size_t end){
+        size_t hi=end+1,trial=end;
+        while(lo+1<hi){
+            for(size_t i=0;i<end;++i){
+                const auto& row=rankedExtras[i];
+                candidate[0][row.second]=i<trial?row.first:selected[0][row.second];
+            }
+            const auto cost=quote(candidate);
+            if(cost.CoversBase(depth)&&before.profiled==cost.profiled&&before.unknownJobs==cost.unknownJobs&&
+               before.firstUnknown==cost.firstUnknown&&before.jobs==cost.jobs&&cost.seconds>0.&&cost.seconds<=limit){
+                after=cost;lo=trial;
+            }else hi=trial;
+            trial=lo+(hi-lo)/2;
         }
-        const auto cost=quote(candidate);
-        if(cost.CoversBase(depth)&&before.profiled==cost.profiled&&before.unknownJobs==cost.unknownJobs&&
-           before.firstUnknown==cost.firstUnknown&&before.jobs==cost.jobs&&cost.seconds>0.&&cost.seconds<=limit){
-            after=cost;lo=trial;
-        }else hi=trial;
-        trial=lo+(hi-lo)/2;
+    };
+    fit(direct);
+    if(lo==direct&&direct<rankedExtras.size()){
+        const auto primary=after;
+        fit(rankedExtras.size());
+        if(lo>direct){
+            // Compare against the same union of rows performed separately.
+            // Do not count savings from a trace already shared by prior rows.
+            auto separate=[&](size_t end){
+                auto extras=current;
+                for(size_t i=0;i<end;++i)extras[0][rankedExtras[i].second]=rankedExtras[i].first;
+                return quote(extras);
+            };
+            const auto old=direct?separate(direct):WorkForecast{};
+            const auto all=separate(lo);
+            const double marginal=all.seconds-old.seconds;
+            if(!old.profiled||!all.profiled||!std::isfinite(marginal)||!(marginal>0.)||
+               !(after.seconds-primary.seconds<.80*marginal)){
+                lo=direct;after=primary;
+            }
+        }
     }
     if(!lo)return {};
     candidate=selected;
     for(size_t i=0;i<lo;++i){
         const auto& row=rankedExtras[i];
         candidate[0][row.second]=row.first;
-        groups.at(row.first).extra.push_back(row.second);
+        auto& g=groups.at(row.first);
+        g.extra.push_back(row.second);
+        if(i>=direct)++g.nearby;
     }
     result.rows=lo;
     result.unchangedUnpricedJobs=before.unknownJobs;
@@ -173,10 +219,13 @@ BaseTraceFill FillRequiredBaseTraces(
     for(const auto& entry:groups){
         const auto& g=entry.second;if(g.extra.empty())continue;
         if(result.groups++)log<<',';
+        size_t mixed=0;
+        if(residual)for(auto id:g.extra)mixed+=!g.residuals.count(residual->front()[id]);
         log<<"{\"depth\":"<<depth<<",\"phi\":"<<e.phi<<",\"count\":"<<entry.first
            <<",\"selected_before\":"<<g.width<<",\"capacity\":"<<g.limit
+           <<",\"nearby_count_rows\":"<<g.nearby
            <<",\"partial_coverage\":"<<(g.fresh?"false":"true")
-           <<",\"different_cached_residual_rows\":"<<(g.extra.size()-std::min(g.extra.size(),g.same))
+           <<",\"different_cached_residual_rows\":"<<mixed
            <<",\"added_theta_ids\":[";
         for(size_t i=0;i<g.extra.size();++i){
             if(i)log<<',';
