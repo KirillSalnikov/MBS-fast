@@ -245,6 +245,51 @@ void PricedStencil(const std::string& root){
                     std::count(selected[0].begin(),selected[0].end(),2048)>2,
                     "unprofitable or empty shortened trace packet");
         }
+        if(test!=0)continue;
+        // A fourfold request on the base level may coexist with a
+        // separate 2x request and a correction on a higher depth.
+        for(int variant=0;variant<=9;++variant){
+            auto prior=base,goal=base,mandatory=base;
+            prior[0][20]=prior[0][21]=4096;
+            prior[0][19]=2048;
+            prior[1][21]=512;
+            goal=prior;
+            for(size_t id=3;id<18;++id)goal[0][id]=mandatory[0][id]=2048;
+            std::vector<std::pair<double,std::vector<size_t>>> order={{1.,{20,21}}};
+            for(size_t id=3;id<18;++id)order.push_back({.1,{id}});
+            std::set<size_t> paired={20,21};
+            if(variant==1)mandatory[0][20]=4096;
+            if(variant==2)paired.erase(21);
+            if(variant==3)prior[0][20]=goal[0][20]=8192;
+            if(variant==4)prior[0][21]=goal[0][21]=2048;
+            if(variant==5)std::fill(mandatory[0].begin(),mandatory[0].end(),1024);
+            if(variant==6){
+                prior[0][0]=goal[0][0]=4096;
+                paired.insert(0); // a cached fast child already exists
+            }
+            auto cost=[&](const Budgets& b){
+                WorkForecast w;w.jobs=80;w.seconds=500.;
+                if(b[0][20]==2048){
+                    w.seconds=300.+10.*(std::count(b[0].begin(),b[0].end(),2048)-3);
+                    if(variant==7)++w.jobs;
+                    if(variant==8)w.profiled=false;
+                    if(variant==9)w.seconds=405.;
+                }
+                return w;
+            };
+            auto prices=cost(prior);auto result=prior;size_t probes=0;
+            BaseTraceFill fill;fill.rows=1;fill.groups=1;fill.before=490.;fill.after=500.;
+            fill.windows="[{\"count\":2048}]";
+            const auto count=RepriceBaseStencil(e,timing,base,goal,mandatory,nullptr,depths,ids,
+                order,paired,result,prices,cost,1800.,fill,probes);
+            if(!variant){
+                Require(count==2&&probes==1&&result[1]==prior[1]&&result[0][19]==2048&&
+                        result[0][20]==2048&&result[0][21]==2048&&prices.seconds<=392.&&
+                        fill.rows>=3&&fill.groups==2&&fill.windows.find("},{")!=std::string::npos,
+                        "missing complete base step, prior trace or correction");
+            }else Require(!count&&result==prior&&prices.seconds==500.&&fill.rows==1,
+                          "invalid shorter base step "+Number(variant));
+        }
     }
 }
 void RequiredBaseTraces(const std::string& root){

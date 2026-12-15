@@ -491,6 +491,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         active+=tracePack.cohorts;
     }
     BaseTraceFill fill;OutputTraceFill outputFill;bool pricedStencilShortened=false;
+    size_t repackedBaseRows=0;double previousBaseSeconds=0.;
     if(accepted&&requiredPrefixes&&!separatePhi&&cohorts.empty()&&
        (knots.empty()||residualCounts)&&e.executionRound<e.roundLimit-2){
         const bool rates=forecast.packetRates;
@@ -528,6 +529,16 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
                 }
             }
         }
+        if(!boundedPrefixStep&&!original.profiled&&observe&&active<=4&&!tracePack.added){
+            const double previous=forecast.seconds;
+            repackedBaseRows=RepriceBaseStencil(e,work,current,wanted,*requiredPrefixes,residualCounts,
+                                                 depths,ids,rank,coupled,selected,forecast,quote,budget,
+                                                 fill,prefixStepForecasts);
+            if(repackedBaseRows){
+                previousBaseSeconds=previous;
+                pricedStencilShortened=boundedPrefixStep=true;
+            }
+        }
         if(!boundedPrefixStep&&original.profiled&&!failedBaseSupports.empty())
             outputFill=FillFailedOutputTraces(e,work,current,wanted,residualCounts,depths,ids,
                 failedBaseSupports,coupled,selected,forecast,quote,budget,fill,tracePack);
@@ -548,6 +559,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
+        +",\"repacked_base_stencil_rows\":"+Number(repackedBaseRows)
+        +",\"repacked_base_prior_worker_seconds\":"+Number(previousBaseSeconds)
         +",\"original_forecast_profiled\":"+(original.profiled?"true":"false")
         +",\"native_jobs_priced_from_measured_widths\":"+Number(accepted?forecast.measuredWidthJobs:original.measuredWidthJobs)
         +",\"native_jobs_priced_from_packet_rates\":"+Number(accepted?forecast.packetRateJobs:0)

@@ -140,7 +140,7 @@ BaseTraceFill FillRequiredBaseTraces(
         const Budgets& required,const Budgets* residual,const std::vector<int>& depths,
         const std::vector<size_t>& ids,const std::vector<std::pair<double,std::vector<size_t>>>& rank,
         const std::set<size_t>& coupled,Budgets& selected,WorkForecast& price,const Quote& quote,double budget,
-        bool restoring=false){
+        bool restoring=false,double maxSeconds=std::numeric_limits<double>::infinity()){
     BaseTraceFill result;
     if(!e.productivePadding||!e.automaticJoinedRosette||!e.coherent||!e.nonconvexGeometry||
        !e.config.useGpu||e.go||!e.local||!e.incremental||!e.angularCache||!e.QueueEnabled()||
@@ -321,8 +321,8 @@ BaseTraceFill FillRequiredBaseTraces(
     // known seconds, at most one tenth of the round budget. Never report
     // these partial sums as the price of the complete round.
     if(price.profiled!=before.profiled)return {};
-    const double limit=!before.profiled?before.seconds+std::min(.05*before.seconds,budget/10.):
-                       before.seconds<=budget?budget:1.20*before.seconds;
+    const double limit=std::min(maxSeconds,!before.profiled?before.seconds+std::min(.05*before.seconds,budget/10.):
+                               before.seconds<=budget?budget:1.20*before.seconds);
     Budgets candidate=selected;
     WorkForecast after=before;
     size_t lo=0;
@@ -445,6 +445,53 @@ BaseTraceFill FillRequiredBaseTraces(
     log<<']';result.windows=log.str();
     selected.swap(candidate);price=after;
     return result;
+}
+// A mixed 4x stencil often misses a large group of pending 2x prefix checks.
+// Take the first dyadic step for the *whole* base stencil or none. Preserve
+// all other admitted work, including any independently packed rows. Price
+// the whole candidate with the same audit requests as the original.
+template<class Quote>
+size_t RepriceBaseStencil(Engine& e,AdditionalWork& work,const Budgets& current,
+        const Budgets& wanted,const Budgets& required,const Budgets* residual,
+        const std::vector<int>& depths,const std::vector<size_t>& ids,
+        const std::vector<std::pair<double,std::vector<size_t>>>& rank,
+        const std::set<size_t>& coupled,Budgets& selected,WorkForecast& price,
+        const Quote& quote,double budget,BaseTraceFill& fill,size_t& probes){
+    if(!price.profiled||!price.jobs||!(price.seconds>0.)||!std::isfinite(price.seconds)||
+       depths.empty()||!e.ShareCutoffSlices()||!e.extendCutoffChild||!e.pricedSubround||
+       !e.nonconvexGeometry||!e.local||!e.incremental||!e.angularCache||!e.config.useGpu||
+       !e.QueueEnabled()||!e.balancedCorrection||!e.kernel.pipeline||RoundPhysicalGpus(e)!=1||
+       fill.rows>2||rank.empty()||rank.front().second.size()<2)return 0;
+    const int depth=depths.front();
+    size_t cnt=0,changed=0;
+    auto shorter=selected;
+    for(size_t id:ids){
+        const int n=current[0][id],end=selected[0][id];
+        if(end<=n)continue;
+        if(++cnt>16)return 0;
+        if(end==2LL*n)continue;
+        if(n<512||end!=4LL*n||end>e.orientationBlock||!coupled.count(id)||
+           required[0][id]>end/2||!work.HasBasePrefix(depth,n,e.theta[id],true)||
+           work.HasStartedTrace(depth,end,e.theta[id])||
+           work.HasStartedTrace(depth,end/2,e.theta[id]))return 0;
+        shorter[0][id]=end/2;
+        ++changed;
+    }
+    if(changed<2)return 0;
+    const double limit=.80*(fill.rows?std::min(fill.before,price.seconds):price.seconds);
+    auto next=quote(shorter);++probes;
+    auto better=[&](){return next.profiled&&next.jobs&&next.jobs<=price.jobs&&
+                           next.seconds>0.&&next.seconds<=limit;};
+    if(!better())return 0;
+    auto extra=FillRequiredBaseTraces(e,work,current,wanted,required,residual,depths,ids,
+                                     rank,coupled,shorter,next,quote,budget,false,limit);
+    if(!better()||extra.rows<changed)return 0;
+    if(fill.rows){
+        extra.windows=fill.windows.substr(0,fill.windows.size()-1)+","+extra.windows.substr(1);
+        extra.rows+=fill.rows;extra.groups+=fill.groups;
+    }
+    selected.swap(shorter);price=next;fill=std::move(extra);
+    return changed;
 }
 template<class Forecast>
 TracePackDecision PackWaitingTraceRows(
