@@ -42,6 +42,22 @@ double nativeTraceSeconds=0,nativeConsumerSeconds=0,nativeProcessingSeconds=0;
 double nativeGpuDiffractionSeconds=0,nativeAnalyticControlSeconds=0,nativeAnalyticSetupSeconds=0;
 double nativePreparedWaitSeconds=0,nativeProducerWaitSeconds=0;
 uint64_t nativeProfiledBlocks=0,nativeGpuProfiledBlocks=0,nativePipelineChunks=0;
+// Memory-backed runs throttle individual history events. Aggregate the same
+// completed jobs as native_phase_totals here, without per-block I/O.
+struct WidthTiming {
+    uint64_t jobs=0,timedWait=0,orientations=0;
+    double processing=0,wait=0,waitWall=0;
+};
+std::array<WidthTiming,7> widthTimings{};
+void ObserveWidth(const Job& job){
+    size_t i=0;
+    while(i+1<widthTimings.size()&&job.inputAngles.size()>(size_t(2)<<i))++i;
+    auto& p=widthTimings[i];
+    ++p.jobs;p.orientations+=job.count;p.processing+=job.processingSeconds;
+    if(job.preparedWaitSeconds>=0.){
+        ++p.timedWait;p.wait+=job.preparedWaitSeconds;p.waitWall+=job.processingSeconds;
+    }
+}
 struct DispatchProgress {size_t requested=0,committed=0;};
 std::vector<DispatchProgress> dispatchProgress;
 struct CompletedNativeBlock {std::string folder;unsigned seed;int offset,count,depth,phi;size_t rows;double lo,hi,completed;};
@@ -72,7 +88,18 @@ void WriteExecutionProgress(bool force=false){
         <<",\"pipeline_wait_for_prepared\":"<<nativePreparedWaitSeconds
         <<",\"pipeline_producer_wait\":"<<nativeProducerWaitSeconds
         <<",\"scope\":\"completed native requests in this invocation; stage sums overlap; GPU stages include host overhead, not device busy time\"}"
-        <<",\"completed_job_storage\":"<<Quoted(memoryMode?"memory_with_temporary_spill":packJobs?"packed":"individual_files")
+        <<",\"native_width_seconds\":[";
+    bool comma=false;
+    for(size_t i=0;i<widthTimings.size();++i){
+        const auto& p=widthTimings[i];if(!p.jobs)continue;
+        out<<(comma?",":"")<<"{\"min_rows\":"<<(i?(size_t(1)<<i)+1:1)
+           <<",\"max_rows\":"<<(i+1==widthTimings.size()?"null":Number(size_t(2)<<i))
+           <<",\"blocks\":"<<p.jobs<<",\"orientations\":"<<p.orientations
+           <<",\"processing_wall\":"<<p.processing<<",\"wait_measured_blocks\":"<<p.timedWait
+           <<",\"wait_measured_wall\":"<<p.waitWall<<",\"pipeline_wait_for_prepared\":"<<p.wait<<"}";
+        comma=true;
+    }
+    out<<"],\"completed_job_storage\":"<<Quoted(memoryMode?"memory_with_temporary_spill":packJobs?"packed":"individual_files")
         <<",\"native_blocks_durable\":"<<(memoryMode?"false":"true")
         <<",\"recovery_snapshot_interval_seconds\":"<<(memoryMode?checkpointInterval:0)
         <<",\"packed_inodes_released_this_invocation\":"<<packedInodesReleased
@@ -157,7 +184,7 @@ double MatchingTraceWait(int depth,int phi,size_t rows)const{
 }
 void NativeCommitted(const Job& job,double checkpointSeconds){
     ++nativeCommitted;ObserveTraceWait(job);nativeOrientations+=uint64_t(job.count);nativeWorkerSeconds+=job.seconds;
-    if(job.processingSeconds>=0){++nativeProfiledBlocks;nativeTraceSeconds+=job.traceSeconds;
+    if(job.processingSeconds>=0){ObserveWidth(job);++nativeProfiledBlocks;nativeTraceSeconds+=job.traceSeconds;
         nativeConsumerSeconds+=job.diffractionSeconds;nativeProcessingSeconds+=job.processingSeconds;
         nativePreparedWaitSeconds+=std::max(0.,job.preparedWaitSeconds);
         nativeProducerWaitSeconds+=std::max(0.,job.producerWaitSeconds);nativePipelineChunks+=job.pipelineChunks;}

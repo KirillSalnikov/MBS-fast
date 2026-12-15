@@ -77,7 +77,7 @@ CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<st
             const auto path=parent.substr(0,tab);
             if(path.compare(0,root.size()+7,root+"/jobs/c")!=0)return nullptr;
             const auto id=path.substr(root.size()+7);
-            if(Hash(id+"\nembedded cutoff prefix v1 "+Number(count))!=s.identity)return nullptr;
+            if(Hash(id+"\nembedded cutoff prefix v1 "+Number(s.count))!=s.identity)return nullptr;
             commandFolder=path;
         }
         std::istringstream input(Read(commandFolder+"/command.args"));std::string name;
@@ -139,29 +139,42 @@ CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<st
             it=samplingIndex.upper_bound(SamplingSlot(count,target.seed,depth,INT_MAX));
         }
     }
-    // Short refinements often straddle previous angular packets. Only join
-    // same-depth legs on an identical Sobol window. Keep the saved provenance
-    // bounded and use the native fallback for incomplete covers.
+    // Short refinements often straddle previous angular packets. Prefer
+    // sources of one length. A singleton refinement also has an anchor:
+    // it may already have the complete N rows but no stored half. In that
+    // case keep the full row intact and extend only the other rows.
     if(!productivePadding||target.pairedDepth||target.paired||target.inputAngles.size()<2||
-        target.inputAngles.size()>256||candidates.size()<2)return {};
+        target.inputAngles.size()>256||candidates.empty())return {};
+    const bool allowComplete=2LL*count==target.count&&count>=64&&coherent&&!go&&
+        !depthSharing&&(!target.hasControls||sharedMeans)&&CanGrowCutoffQuarter(target,cmd);
+    if(candidates.size()<2&&!allowComplete)return {};
     CutoffWindow covered;
     const size_t maxParts=automaticJoinedRosette&&StagedCutoff()&&target.inputAngles.size()<=128?128:32;
     auto remaining=target.inputAngles;
     std::vector<double> common,next;
-    for(const auto& item:candidates){
-        const auto& s=*item.second;
-        if(s.executionHash!=target.executionHash||s.pairedDepth||
-                (s.folder!=root+"/jobs/c"+s.identity&&s.folder!=root+"/jobs/v"+s.identity))continue;
-        common.clear();
-        std::set_intersection(remaining.begin(),remaining.end(),s.inputAngles.begin(),s.inputAngles.end(),std::back_inserter(common));
-        if(common.empty()||!match(s,false,common))continue;
-        covered.parts.push_back(&s);
-        if(common.size()==remaining.size())return covered;
-        if(covered.parts.size()==maxParts)break;
-        next.clear();
-        std::set_difference(remaining.begin(),remaining.end(),common.begin(),common.end(),std::back_inserter(next));
-        remaining.swap(next);
-    }
+    const auto append=[&](const JobBucket& bucket){
+        for(const auto& item:bucket){
+            if(covered.parts.size()>=maxParts)break;
+            const auto& s=*item.second;
+            if(s.executionHash!=target.executionHash||s.pairedDepth||
+                    (s.folder!=root+"/jobs/c"+s.identity&&s.folder!=root+"/jobs/v"+s.identity))continue;
+            common.clear();
+            std::set_intersection(remaining.begin(),remaining.end(),s.inputAngles.begin(),s.inputAngles.end(),std::back_inserter(common));
+            if(common.empty()||!match(s,false,common))continue;
+            covered.parts.push_back(&s);
+            if(common.size()==remaining.size())return true;
+            next.clear();
+            std::set_difference(remaining.begin(),remaining.end(),common.begin(),common.end(),std::back_inserter(next));
+            remaining.swap(next);
+        }
+        return false;
+    };
+    if(append(candidates))return covered;
+    // A verified half is always first. Do not mix a quarter with a half:
+    // their integral source windows would overlap. A complete source, on
+    // the other hand, is already one exact representative of the integral.
+    if(allowComplete&&!covered.parts.empty()&&
+       append(SamplingCandidates(target.count,target.seed,target.depth,target.offset)))return covered;
     return {};
 }
 Job CutoffWindowRows(const Job& source,const std::vector<double>& x){
@@ -176,7 +189,7 @@ Job CutoffWindowRows(const Job& source,const std::vector<double>& x){
     s.rowRefinement.swap(bounds);
     s.matrix.swap(selected);s.controls.swap(cv);s.angles=x;return s;
 }
-Job JoinCutoffRows(const CutoffWindow& window,const Job& target){
+Job JoinCutoffRows(const CutoffWindow& window,const Job& target,std::vector<bool>& complete){
     const auto& x=target.inputAngles;
     Job out;out.matrix.resize(x.size());out.angles=out.inputAngles=x;
     out.hasControls=target.hasControls;
@@ -187,14 +200,17 @@ Job JoinCutoffRows(const CutoffWindow& window,const Job& target){
         ValidateStoredJob(source->folder,visited);
         const auto part=Payload(*source);
         out.controlSetup+=part->controlSetup;
-        // These are repeated measurements of one interval on different
-        // directions. Do not model them as disjoint orientation counts.
-        out.seconds=std::max(out.seconds,part->seconds);
+        // Model one interval, even if it came from multiple angular grids.
+        // A retained full row already includes the suffix. Charging it as
+        // a half would count that same interval a second time downstream.
+        if(source->count==window.parts.front()->count)
+            out.seconds=std::max(out.seconds,part->seconds);
         for(size_t r=0;r<x.size();++r){
             if(filled[r])continue;
             auto at=std::lower_bound(part->inputAngles.begin(),part->inputAngles.end(),x[r]);
             if(at==part->inputAngles.end()||*at!=x[r])continue;
             const auto idx=at-part->inputAngles.begin();
+            complete[r]=source->count==target.count;
             out.matrix[r]=part->matrix.at(idx);
             if(out.hasControls){
                 out.controls[r]=part->controls.at(idx);
@@ -285,7 +301,8 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
     for(const Job* p:parts)
         Require(p->hasControls==j.hasControls&&p->pairedDepth==j.pairedDepth&&p->offset==j.offset&&
                 p->seed==j.seed&&p->depth==j.depth&&p->executionHash==j.executionHash&&
-                p->count==(extend?prefix.count:j.count),"incompatible native cutoff prefix");
+                (p->count==(extend?prefix.count:j.count)||(extend&&!quarter&&!j.pairedDepth&&
+                    p->count==j.count&&CanGrowCutoffQuarter(j,g.command))),"incompatible native cutoff prefix");
     auto checkWindow=[&](const Job& part,int n){
         Require(n>0&&part.count==n&&part.offset==j.offset+n&&part.depth==j.depth&&
                 part.pairedDepth==j.pairedDepth&&part.seed==j.seed&&part.executionHash==j.executionHash&&
@@ -305,7 +322,8 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
     if(extend)checkWindow(*suffix,j.count/2);
     auto meanAt=[&](int depth){
         const auto view=[&](const Job& src){return CutoffWindowRows(depth==j.depth?src:LowerView(src,depth),j.inputAngles);};
-        Job left=parts.size()==1?view(prefix):JoinCutoffRows(g.prefix,j);
+        std::vector<bool> complete(j.inputAngles.size(),false);
+        Job left=parts.size()==1?view(prefix):JoinCutoffRows(g.prefix,j,complete);
         if(!extend){
             Require(!j.hasControls||!left.rowRefinement.empty(),"missing projected analytic bound");
             return left;
@@ -313,6 +331,7 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
         const auto right=view(*suffix);
         const auto middle=quarter?view(*quarter):Job{};
         for(size_t r=0;r<left.matrix.size();++r){
+            if(complete[r])continue;
             if(quarter){
                 for(int k=0;k<16;++k)left.matrix[r][k]=.5*left.matrix[r][k]+.5*middle.matrix[r][k];
                 if(j.hasControls)for(int k=0;k<5;++k)left.controls[r][k]=.5*left.controls[r][k]+.5*middle.controls[r][k];
@@ -350,7 +369,8 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
     {DerivedFileBatch files(j.folder,PrepareDerivedPublication(),false);
         publish(upper,j.folder+"/result/result");
         std::ostringstream command;command<<exe<<'\n';for(const auto& arg:g.command)command<<arg<<'\n';Atomic(j.folder+"/command.args",command.str());
-        Atomic(j.folder+"/stdout.log",std::string(quarter?"Exact mean of three disjoint native cutoff windows with weights 1/4, 1/4 and 1/2.":extend?"Exact mean of two disjoint native cutoff windows.":"Exact direction subset of a native cutoff window.")+"\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
+        const bool mixed=extend&&parts.back()->count==j.count;
+        Atomic(j.folder+"/stdout.log",std::string(mixed?"Complete angular rows retained. Other rows use two disjoint native cutoff windows.":quarter?"Exact mean of three disjoint native cutoff windows with weights 1/4, 1/4 and 1/2.":extend?"Exact mean of two disjoint native cutoff windows.":"Exact direction subset of a native cutoff window.")+"\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
         const auto origin=[](const Job& part){return part.folder+"\t"+FileHash(part.folder+"/complete.txt")+"\n";};
         std::string sources;
         for(const auto* part:parts)sources+=origin(*part);
@@ -371,6 +391,7 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
     }
     std::set<std::string> seen;ValidateStoredJob(j.folder,seen);j.matrix.clear();j.angles.clear();j.controls.clear();j=Load(j);CacheJob(j);
     if(parts.size()>1)Log("cutoff_window_union","{\"parts\":"+Number(parts.size())+",\"angles\":"+Number(j.inputAngles.size())
+        +",\"retained_full_rows\":"+std::string(extend&&parts.back()->count==j.count?"true":"false")
         +",\"seed\":"+Number(j.seed)+",\"offset\":"+Number(j.offset)+",\"depth\":"+Number(j.depth)
         +",\"saved_native_orientations\":"+Number(prefix.count)+",\"suffix\":"+Number(j.count-prefix.count)+"}");
     return j;

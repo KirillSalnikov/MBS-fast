@@ -3,6 +3,7 @@
 // It never accepts accuracy or combines matrices from different phi rules.
 struct WorkingPhiPlan {
     int phase=0,oldPhi=0,newPhi=0,count=0,attempt=0,peak=0;std::string sourceHash;
+    int directTailCount=0;
     Budgets counts;std::vector<size_t> rows,retained;
 };
 std::string WorkingPhiPath(const Engine& e){return e.root+"/working_phi_n"+Number(e.target)+".tsv";}
@@ -12,6 +13,7 @@ void SaveWorkingPhi(Engine& e,const WorkingPhiPlan& plan){
     file<<'\n';
     for(const auto& level:plan.counts){file<<level.size();for(int n:level)file<<' '<<n;file<<'\n';}
     file<<"retry "<<plan.attempt<<' '<<plan.peak<<'\n';
+    if(plan.directTailCount)file<<"direct_tail "<<plan.directTailCount<<'\n';
     if(!plan.retained.empty()){file<<"retained "<<plan.retained.size();for(size_t row:plan.retained)file<<' '<<row;file<<'\n';}
     Atomic(WorkingPhiPath(e),Hash(file.str())+"\n"+file.str());
 }
@@ -26,7 +28,13 @@ WorkingPhiPlan ReadWorkingPhi(Engine& e){
         for(auto& count:level)Require(bool(file>>count)&&count>0&&count<=e.maxCount&&(count&(count-1))==0,"invalid working phi budget");}
     std::string extra;
     if(file>>extra){Require(extra=="retry"&&bool(file>>p.attempt>>p.peak)&&p.attempt>=0&&p.attempt<3&&p.peak>=0,"invalid working phi retry metadata");
-        if(file>>extra){size_t size;Require(extra=="retained"&&bool(file>>size)&&size<=e.theta.size(),"invalid retained phi rows");
+        if(file>>extra){
+            if(extra=="direct_tail"){
+                Require(bool(file>>p.directTailCount)&&p.directTailCount==256&&p.directTailCount<=p.count&&p.attempt==0,
+                        "invalid working phi direct tail count");
+                if(!(file>>extra))return p;
+            }
+            size_t size;Require(extra=="retained"&&bool(file>>size)&&size<=e.theta.size(),"invalid retained phi rows");
             for(size_t i=0;i<size;++i){size_t row;Require(bool(file>>row)&&row<e.theta.size()&&(p.retained.empty()||row>p.retained.back()),"invalid retained phi index");p.retained.push_back(row);}
             Require(!(file>>extra),"extra working phi fields");}}return p;
 }
@@ -59,16 +67,45 @@ void RestoreWorkingPhi(Engine& e,AdaptiveState& state){
         if(!published){BoundPhiProduction(e,state);SaveAdaptive(e,state);}
     }
 }
-struct WorkingPhiPilot {double error=1e100;std::vector<double> cost;std::string sources;};
+struct WorkingPhiPilot {
+    double error=1e100,workerSeconds=0;
+    std::vector<double> cost;
+    std::string sources;
+    int tailCount=0;
+};
 struct PhiCutoffPilotScope {
     Engine& e;bool previous;
     explicit PhiCutoffPilotScope(Engine& engine,bool corrected=true):e(engine),previous(engine.phiCutoffPilot){e.phiCutoffPilot=e.balancedCorrection&&corrected;}
     ~PhiCutoffPilotScope(){e.phiCutoffPilot=previous;}
 };
+// In a phi diagnostic the two direct corrections use the same scrambled
+// orientations. Only their sum enters the forecast. This identity does NOT
+// hold for production level diagnostics, corrected samples or unequal scales.
+bool DirectPhiTail(const Engine& e,const std::vector<int>& depths,const Budgets& current,
+                   const std::vector<size_t>& ids){
+    if(!e.automaticJoinedRosette||!e.coherent||e.go||!e.StagedCutoff()||!e.balancedCorrection||
+       e.depthSharing||depths.size()!=3||current.size()!=3||ids.empty()||depths[0]<6||
+       !(depths[0]<depths[1]&&depths[1]<depths[2]))return false;
+    for(size_t id:ids){
+        if(id>=current[1].size()||id>=current[2].size())return false;
+        const int n=current[1][id];
+        if(n<=0||n>=512||n!=current[2][id])return false;
+    }
+    return true;
+}
 WorkingPhiPilot EvaluateWorkingPhi(Engine& e,const std::vector<int>& depths,const Budgets& current,
-        const std::vector<size_t>& ids,const Matrix& reference,int n,const unsigned* seeds){
+        const std::vector<size_t>& ids,const Matrix& reference,int n,const unsigned* seeds,int directTailCount=0){
     WorkingPhiPilot result;Samples projected(8,reference);std::ostringstream sources;
+    const bool directTail=DirectPhiTail(e,depths,current,ids);
+    if(directTailCount)Require(directTail&&directTailCount==256&&directTailCount<=n&&
+        std::all_of(ids.begin(),ids.end(),[&](size_t i){return current[1][i]==directTailCount;}),
+        "working phi direct sample no longer matches the production levels");
     for(size_t l=0;l<depths.size();++l){
+        // (M_b-M_a)+(M_c-M_b) = M_c-M_a, before demeaning. Keep the
+        // production estimator at a separate from the direct M_a here.
+        const bool fused=directTail&&l==1;
+        const int upperDepth=fused?depths[2]:depths[l];
+        const int count=fused&&directTailCount?directTailCount:n;
         // Small correction prefixes (<512) remain direct-off in production.
         // Match that row/level too, rather than extrapolating a corrected pilot.
         std::map<bool,std::vector<size_t>> groups;
@@ -79,21 +116,35 @@ WorkingPhiPilot EvaluateWorkingPhi(Engine& e,const std::vector<int>& depths,cons
             Require(!group.first||std::min(n,e.incremental?e.orientationBlock:n)>=512,"phi pilot too small for the production cutoff estimator");
             std::vector<double> x;for(size_t r:group.second)x.push_back(e.theta[ids[r]]);
             if(x.size()==1){x.push_back(e.theta.front()==x[0]?e.theta.back():e.theta.front());std::sort(x.begin(),x.end());}
-            std::vector<Engine::WorkRequest> requests={{n,0,depths[l],l&&e.depthSharing?depths[l-1]:0,x}};
-            if(l&&!e.depthSharing)requests.push_back({n,0,depths[l-1],0,x});
+            std::vector<Engine::WorkRequest> requests={{count,0,upperDepth,l&&e.depthSharing?depths[l-1]:0,x}};
+            if(l&&!e.depthSharing)requests.push_back({count,0,depths[l-1],0,x});
             e.Prefetch(requests,seeds);
             std::vector<Job> upper,lower;
             if(l&&e.depthSharing){auto pair=e.SharedStage(n,seeds,8,depths[l],depths[l-1],x);upper=pair.first;lower=pair.second;}
-            else upper=e.Stage(n,seeds,8,depths[l],x);
-            auto data=e.Data(upper);seconds+=8*n*e.Cost(upper,n);
-            for(const auto& job:upper)sources<<l<<" 1 "<<n<<' '<<job.seed<<' '<<job.folder<<'\n';
-            if(l){if(lower.empty())lower=e.Stage(n,seeds,8,depths[l-1],x);data=Subtract(data,e.Data(lower));seconds+=8*n*e.Cost(lower,n);
-                for(const auto& job:lower)sources<<l<<" -1 "<<n<<' '<<job.seed<<' '<<job.folder<<'\n';}
+            else upper=e.Stage(count,seeds,8,upperDepth,x);
+            auto data=e.Data(upper);const double upperSeconds=8*count*e.Cost(upper,count);
+            seconds+=upperSeconds;
+            for(const auto& job:upper)sources<<(fused?2:l)<<" 1 "<<count<<' '<<job.seed<<' '<<job.folder<<'\n';
+            if(l){if(lower.empty())lower=e.Stage(count,seeds,8,depths[l-1],x);data=Subtract(data,e.Data(lower));
+                const double lowerSeconds=8*count*e.Cost(lower,count);seconds+=lowerSeconds;
+                for(const auto& job:lower)sources<<l<<" -1 "<<count<<' '<<job.seed<<' '<<job.folder<<'\n';
+                if(fused){
+                    // A production forecast still needs costs for both
+                    // differences. Interpolate only the missing time.
+                    const double f=double(depths[1]-depths[0])/(depths[2]-depths[0]);
+                    const double middle=lowerSeconds+f*(upperSeconds-lowerSeconds);
+                    result.cost.push_back((lowerSeconds+middle)/count/ids.size());
+                    result.cost.push_back((upperSeconds+middle)/count/ids.size());
+                    result.tailCount=count;
+                }
+            }
             const auto mean=Mean(data);
-            for(size_t row:group.second){const size_t at=std::lower_bound(x.begin(),x.end(),e.theta[ids[row]])-x.begin();const double scale=std::sqrt(double(n)/current[l][ids[row]]);
+            for(size_t row:group.second){const size_t at=std::lower_bound(x.begin(),x.end(),e.theta[ids[row]])-x.begin();const double scale=std::sqrt(double(count)/current[l][ids[row]]);
                 for(int s=0;s<8;++s)for(int j=0;j<16;++j)projected[s][row][j]+=scale*(data[s][at][j]-mean[at][j]);}
         }
-        result.cost.push_back(seconds/n/ids.size());
+        result.workerSeconds+=seconds;
+        if(fused)++l;
+        else result.cost.push_back(seconds/n/ids.size());
     }
     result.error=StatisticalError(e,Estimate(projected));result.sources=sources.str();return result;
 }
@@ -185,6 +236,13 @@ bool TryWorkingPhi(Engine& e,AdaptiveState& state,const std::vector<int>& depths
         int cap=e.maxCount;if(e.config.adaptive.loadedFromFile&&e.config.adaptive.maxPilotOrientations>0)cap=std::min(cap,e.config.adaptive.maxPilotOrientations);
         plan.count=retryCount?retryCount:std::min(4096,Power2(std::max(1024.,4.*e.pilot)));plan.count=std::min(plan.count,16384);while(plan.count>cap)plan.count/=2;
         if(plan.count<2*e.pilot)return false;
+        // Freeze both screening and confirmation before sampling. The first
+        // diagnostic can sample a uniform direct correction at its true
+        // production count instead of modelling it from a longer prefix.
+        // A retry or a legacy pending pilot keeps the longer experiment.
+        if(plan.attempt==0&&plan.count>256&&DirectPhiTail(e,depths,state.counts,plan.rows)&&
+           std::all_of(plan.rows.begin(),plan.rows.end(),[&](size_t id){return state.counts[1][id]==256;}))
+            plan.directTailCount=256;
         plan.oldPhi=e.phi;plan.peak=PeakBudgets(state.counts)[0];plan.sourceHash=Hash(production.sources);
         SaveWorkingPhi(e,plan);
     }else Require(e.phi==plan.oldPhi&&plan.sourceHash==Hash(production.sources),"pending working phi production changed");
@@ -203,30 +261,31 @@ bool TryWorkingPhi(Engine& e,AdaptiveState& state,const std::vector<int>& depths
     std::ostringstream report;report<<"{\"attempt\":"<<plan.attempt<<",\"cutoff_estimator_matches_production\":true,\"cutoff_estimator\":"<<Quoted(e.balancedCorrection?"balanced_with_paired_off_correction":"direct")<<",\"production_peak\":"<<plan.peak<<",\"count_per_seed\":"<<plan.count<<",\"theta_rows\":"<<plan.rows.size()
         <<",\"baseline_policy\":\"observed completed production interval is a floor and fallback for an unbounded short pilot; scheduling only\",\"observed_production95\":"<<Number(productionError)<<",\"screening\":[";
     try{
-        for(size_t c=0;c<candidates.size();++c){e.phi=candidates[c];auto value=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,screen.data());
+        for(size_t c=0;c<candidates.size();++c){e.phi=candidates[c];auto value=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,screen.data(),plan.directTailCount);
             const double sampled=value.error;
             // Millions of actual production samples must not be replaced by
             // an accidentally quiet short pilot of the SAME estimator.
             // This floor affects scheduling only; no production CI changes.
             if(c==0)value.error=WorkingPhiBaselineError(value.error,productionError);
-            for(double cost:value.cost)probeCost+=cost*plan.count*plan.rows.size();
+            probeCost+=value.workerSeconds;
             Atomic(e.root+"/working_phi_n"+Number(e.target)+"_phi"+Number(e.phi)+"_screen_sources.tsv",value.sources);
             const double cost=WorkingPhiCost(e,value,state.counts,ids,c==0);
             e.Log("working_phi_candidate","{\"attempt\":"+Number(plan.attempt)+",\"count_per_seed\":"+Number(plan.count)+",\"phi\":"+Number(e.phi)
                 +",\"projected95\":"+Number(value.error)+",\"projected_worker_cost\":"+Number(cost)+",\"forecast_only\":true}");
             if(c==0){baseline=value;oldCost=cost;}else if(cost<best){best=cost;winner=value;selected=e.phi;}
-            report<<(c?",":"")<<"{\"phi\":"<<e.phi<<",\"pilot_projected95\":"<<Number(sampled)<<",\"projected95\":"<<Number(value.error)<<",\"projected_worker_cost\":"<<Number(cost)<<",\"level_cost\":[";
+            report<<(c?",":"")<<"{\"phi\":"<<e.phi<<",\"pilot_projected95\":"<<Number(sampled)<<",\"projected95\":"<<Number(value.error)<<",\"projected_worker_cost\":"<<Number(cost)
+                <<",\"direct_tail_count_per_seed\":"<<value.tailCount<<",\"screen_worker_seconds\":"<<Number(value.workerSeconds)
+                <<",\"interpolated_middle_cost\":"<<(value.tailCount?"true":"false")<<",\"level_cost\":[";
             for(size_t l=0;l<value.cost.size();++l)report<<(l?",":"")<<Number(value.cost[l]);
             report<<"]}";
             if(probeCost>.05*oldCost){budgetExhausted=true;break;} // Bound optional search overhead.
         }
         report<<"],\"screening_old_remaining_cost\":"<<Number(oldCost)<<",\"candidate\":"<<selected;
         bool accepted=selected!=plan.oldPhi&&WorkingPhiImproves(baseline,winner,oldCost,best,probeCost);double ratio=1;
-        if(accepted){confirmed=true;e.phi=plan.oldPhi;auto before=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,confirm.data());
+        if(accepted){confirmed=true;e.phi=plan.oldPhi;auto before=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,confirm.data(),plan.directTailCount);
             const double sampledBefore=before.error;before.error=WorkingPhiBaselineError(before.error,productionError);
-            e.phi=selected;const auto after=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,confirm.data());
-            for(double cost:before.cost)probeCost+=cost*plan.count*plan.rows.size();
-            for(double cost:after.cost)probeCost+=cost*plan.count*plan.rows.size();
+            e.phi=selected;const auto after=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,confirm.data(),plan.directTailCount);
+            probeCost+=before.workerSeconds+after.workerSeconds;
             Atomic(e.root+"/working_phi_n"+Number(e.target)+"_confirmation_old_sources.tsv",before.sources);Atomic(e.root+"/working_phi_n"+Number(e.target)+"_confirmation_new_sources.tsv",after.sources);
             const double old=WorkingPhiCost(e,before,state.counts,ids,true),next=WorkingPhiCost(e,after,state.counts,ids,false);
             accepted=WorkingPhiImproves(before,after,old,next,probeCost);

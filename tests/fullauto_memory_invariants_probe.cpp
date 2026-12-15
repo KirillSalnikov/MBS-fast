@@ -107,6 +107,15 @@ int main(int argc,char** argv){try{
         const std::string published((std::istreambuf_iterator<char>(observer)),{});
         Require(published.find("\"native_phase_totals\":")!=std::string::npos
             &&published.find("\"native_requests_committed\":1")!=std::string::npos,"live memory progress was not physically published");
+        Require(published.find("\"native_width_seconds\":[{\"min_rows\":1,\"max_rows\":2,\"blocks\":1")!=std::string::npos&&
+                e.widthTimings[0].orientations==16&&e.widthTimings[0].wait==.2&&e.widthTimings[0].waitWall==4.,
+                "missing width-specific beam wait");
+        Job dummy=job;dummy.inputAngles.resize(3);dummy.preparedWaitSeconds=-1;
+        e.ObserveWidth(dummy);dummy.inputAngles.resize(64);e.ObserveWidth(dummy);
+        dummy.inputAngles.resize(65);e.ObserveWidth(dummy);
+        Require(e.widthTimings[1].jobs==1&&e.widthTimings[1].timedWait==0&&e.widthTimings[1].waitWall==0&&
+                e.widthTimings[5].jobs==1&&e.widthTimings[6].jobs==1,
+                "missing timing treated as zero wait or width bucket overlap");
         struct stat st{};Require(stat((e.root+"/fullauto_checkpoint.bin").c_str(),&st)!=0,"observer created a recovery snapshot");
 
         auto raw=[](const std::string& path){std::ifstream file(path,std::ios::binary);Require(bool(file),"missing physical publication "+path);

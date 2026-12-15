@@ -68,11 +68,14 @@ static void CompareWindow(const Job& used,const Job& direct){
     Close(a.ext,b.ext,"window counted twice in Cext");
     Close(a.area,b.area,"window counted twice in area");
 }
-static std::vector<std::string> Parts(const Job& result){
+static std::string FastChild(const Job& result){
     std::istringstream corrected(Read(result.folder+"/cutoff_sources.tsv"));
     int depth,sign;std::string fast;
     Require(bool(corrected>>depth>>sign>>fast)&&depth==8&&sign==1,"missing fast child");
-    std::istringstream rows(Read(fast+"/angular_sources.tsv"));
+    return fast;
+}
+static std::vector<std::string> Parts(const Job& result){
+    std::istringstream rows(Read(FastChild(result)+"/angular_sources.tsv"));
     std::vector<std::string> sources;std::string folder,marker;
     while(rows>>folder>>marker){
         Require(FileHash(folder+"/complete.txt")==marker,"wrong saved source hash");
@@ -253,6 +256,62 @@ static void CheckSharedSuffix(const std::string& path,const std::string& binary,
     }
     std::cout<<"common interval controls="<<cv<<" interrupted="<<stop<<" verified\n";
 }
+// With one missing angle the native grid contains a second, already
+// complete direction. Its full F_N is not an F_(N/2) prefix.
+static void CheckCompleteAnchor(const std::string& path,const std::string& binary,bool cv,bool stop){
+    ArgPP args;RunConfig config;
+    const std::string root=path+"/cache";
+    const std::vector<double> rows={0,170};
+    auto init=[&](Engine& e,const std::string& folder){
+        ConfigureUnion(e,folder,binary,cv);e.depthSharing=false;
+    };
+    Engine e(args,config);init(e,root);
+    e.DirectStage(512,e.seeds.data(),1,8,{90,170,175});
+    e.DirectStage(1024,e.seeds.data(),1,8,{0,12.5});
+    e.collecting=true;e.DirectStage(1024,e.seeds.data(),1,8,rows);e.collecting=false;
+    Require(e.pendingJobs.size()==1,"missing singleton transaction");
+    const auto parent=e.pendingJobs.front().folder;
+    std::string suffix,marker;
+    struct Interrupt {};
+    bool interrupted=false;
+    try{
+        e.ExecutePrepared(e.pendingJobs,e.pendingCommands,{0},[&](size_t){
+            for(const auto& record:e.cache){
+                const auto& job=record.second;
+                if(job.count!=512||job.offset!=512||job.inputAngles!=rows||
+                   job.folder!=root+"/jobs/h"+job.identity)continue;
+                suffix=job.folder;marker=Read(suffix+"/complete.txt");
+                if(stop)throw Interrupt{};
+            }
+        });
+    }catch(const Interrupt&){interrupted=true;}
+    Require(interrupted==stop&&!suffix.empty(),"complete anchor prevented use of the other half");
+    if(stop)Require(!Exists(parent+"/complete.txt"),"published before suffix assembly");
+    Engine resumed(args,config),direct(args,config);
+    init(resumed,root);resumed.WarmCache();init(direct,path+"/reference");
+    if(!stop)resumed.forbidNativeWork=true;
+    const auto mixed=resumed.DirectStage(1024,resumed.seeds.data(),1,8,rows).at(0);
+    const auto fresh=direct.DirectStage(1024,direct.seeds.data(),1,8,rows).at(0);
+    CompareWindow(mixed,fresh);
+    const auto parts=Parts(mixed);
+    Require(parts.size()==3&&parts.back()==suffix&&marker==Read(suffix+"/complete.txt"),
+        "lost or reran the singleton suffix");
+    const auto& half=*resumed.folderIndex.at(parts[0]);
+    const auto& whole=*resumed.folderIndex.at(parts[1]);
+    Require(half.count==512&&!half.offset&&whole.count==1024&&!whole.offset,
+        "incorrect whole and half windows");
+    const auto& tail=*resumed.folderIndex.at(parts.back());
+    const auto& fast=*resumed.folderIndex.at(FastChild(mixed));
+    Require(std::abs(fast.seconds-(half.seconds+tail.seconds))<=1e-10*std::max(1.,fast.seconds),
+        "complete anchor charged again as a half");
+    auto stored=Read(parts[1]+"/complete.txt");
+    Atomic(parts[1]+"/complete.txt",stored+"altered");
+    bool rejected=false;
+    try{std::set<std::string> seen;ValidateStoredJob(mixed.folder,seen);}
+    catch(const std::exception&){rejected=true;}
+    Require(rejected,"corrupt anchor accepted");
+    std::cout<<"cached anchor controls="<<cv<<" interrupted="<<stop<<" verified\n";
+}
 int main(int argc,char** argv){
     try{
         Require(argc==3,"OUTPUT BINARY");
@@ -260,6 +319,8 @@ int main(int argc,char** argv){
         CheckSliceGuards(std::string(argv[1])+"/guards",argv[2]);
         for(bool cv:{false,true})for(bool stop:{false,true})
             CheckSharedSuffix(std::string(argv[1])+"/common"+Number(cv)+Number(stop),argv[2],cv,stop);
+        for(bool cv:{false,true})for(bool stop:{false,true})
+            CheckCompleteAnchor(std::string(argv[1])+"/anchor"+Number(cv)+Number(stop),argv[2],cv,stop);
         ArgPP args;RunConfig config;
         for(bool cv:{false,true})for(int count:{512,1024,2048}){
             const bool grow=count>512;

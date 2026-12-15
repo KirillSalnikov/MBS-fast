@@ -2,6 +2,61 @@
 #include "../src/FullAuto.cpp"
 using namespace FullAuto;
 void Close(double a,double b,const char* message){Require(std::fabs(a-b)<1e-10*std::max(1.,std::fabs(b)),message);}
+void PhiTailFixture(const std::string& root){
+    // No worker is allowed. A stale decision, a wrong subset, a changed
+    // count or even one intermediate short job would miss this cache.
+    ArgPP args;RunConfig config;Engine e(args,config);
+    e.root=root;Directory(root);e.signature="direct_tail_v1";e.exe="/bin/false";e.binaryHash=FileHash(e.exe);
+    e.controls=false;e.depthSharing=false;e.phi=32;e.minPhi=1;e.maxPhi=64;e.target=18;
+    e.initial=512;e.minimum=256;e.maxCount=1<<20;e.gpus={""};e.seeds.assign(production,production+8);
+    e.balancedCorrection=true;e.cutoffPolicy="staged-trace";e.automaticJoinedRosette=true;
+    e.theta={150.,157.,179.5};const std::vector<size_t> rows{0,1,2};
+    const std::vector<int> depths{14,16,18};Budgets current={{1024,512,512},{256,256,256},{256,256,256}};
+    Require(DirectPhiTail(e,depths,current,rows),"eligible direct corrections not recognised");
+    current[1][1]=128;
+    Require(!DirectPhiTail(e,depths,current,rows),"unequal projections cancelled");
+    current[1][1]=current[2][1]=512;
+    Require(!DirectPhiTail(e,depths,current,rows),"corrected pilot cancelled");
+    current[1][1]=current[2][1]=256;
+    e.depthSharing=true;Require(!DirectPhiTail(e,depths,current,rows),"paired depth route changed");e.depthSharing=false;
+    e.coherent=false;Require(!DirectPhiTail(e,depths,current,rows),"incoherent route changed");e.coherent=true;
+    e.cutoffPolicy="auto";Require(!DirectPhiTail(e,depths,current,rows),"non-staged cutoff changed");e.cutoffPolicy="staged-trace";
+    unsigned seed[8];Matrix reference(3);
+    for(auto& row:reference)row[0]=100;
+    e.forbidNativeWork=true;
+    for(int s=0;s<8;++s){
+        seed[s]=1758000000u+s*17;
+        auto cache=[&](int count,int depth,bool corrected){
+            PhiCutoffPilotScope scope(e,corrected);Job j;e.SetSampling(j,count,seed[s],depth,e.theta,false);
+            j.angles=e.theta;j.weightHash=Hash("");j.matrix=reference;
+            for(size_t r=0;r<3;++r)for(int m=0;m<16;++m)
+                j.matrix[r][m]+=(corrected?.02:.01*depth)*(s-3.5)*(1+r)/(m+1.);
+            j.seconds=count*.0001*depth;j.identity=Number(depth)+"_"+Number(seed[s])+"_"+
+                Number(count)+(corrected?"_corrected":"_direct");j.folder=e.root+"/"+j.identity;e.CacheJob(j);
+        };
+        cache(2048,14,true);
+        for(int d:depths)cache(2048,d,false);
+        cache(256,14,false);cache(256,18,false);
+    }
+    e.automaticJoinedRosette=false;
+    const auto legacy=EvaluateWorkingPhi(e,depths,current,rows,reference,2048,seed);
+    e.automaticJoinedRosette=true;
+    const auto collapsed=EvaluateWorkingPhi(e,depths,current,rows,reference,2048,seed);
+    const auto matched=EvaluateWorkingPhi(e,depths,current,rows,reference,2048,seed,256);
+    Require(legacy.error<1.&&legacy.error>0&&legacy.tailCount==0&&collapsed.tailCount==2048&&
+            matched.tailCount==256,"direct phi forecast did not take the selected path");
+    Close(legacy.error,collapsed.error,"cancellation changed the full forecast");
+    Require(matched.cost.size()==3&&matched.sources.find("/16_")==std::string::npos,"unexpected middle job");
+    for(size_t i=0;i<3;++i)Close(legacy.cost[i],matched.cost[i],"level forecast was divided by the wrong sample count");
+    Close(matched.workerSeconds,8*.0001*(2048*14+256*(14+18)),"pilot cost includes synthetic work");
+    WorkingPhiPlan plan;plan.rows=rows;plan.count=2048;plan.oldPhi=32;plan.sourceHash="test";
+    SaveWorkingPhi(e,plan);Require(!ReadWorkingPhi(e).directTailCount,"pending legacy diagnostic shortened");
+    plan.directTailCount=256;SaveWorkingPhi(e,plan);Require(ReadWorkingPhi(e).directTailCount==256,"direct count lost");
+    plan.retained={1};SaveWorkingPhi(e,plan);Require(ReadWorkingPhi(e).retained==plan.retained,"retained rows lost");
+    plan.directTailCount=128;SaveWorkingPhi(e,plan);bool rejected=false;
+    try{ReadWorkingPhi(e);}catch(const std::exception&){rejected=true;}
+    Require(rejected,"invalid direct count accepted");
+}
 void PhiDecisionBranches(const std::string& root,bool rejectConfirmation,bool resolveOnRetry=false,bool resumeInconclusive=false,bool retainFirst=false){
     // Fault-injected statistical decisions, not optical measurements. Real
     // native phi matrices and production accuracy are checked separately.
@@ -78,6 +133,7 @@ int main(int argc,const char* argv[]){try{
     if(argc==3&&std::string(argv[1])=="--decisions")return Decisions(argv[2]);
     if(argc==3&&std::string(argv[1])=="--bulk-decisions")return Decisions(argv[2],false);
     if(argc==3&&std::string(argv[1])=="--phi-decisions"){
+        PhiTailFixture(std::string(argv[2])+"/direct");
         {ArgPP args;RunConfig config;Engine e(args,config);e.initial=512;e.minimum=64;e.maxCount=8192;e.statistical=.01;
             WorkingPhiPilot high,low;high.error=.2;low.error=.05;high.cost=low.cost={1.};
             const Budgets counts={{8192}};const std::vector<size_t> ids={0};

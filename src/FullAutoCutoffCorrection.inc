@@ -293,7 +293,8 @@ bool UseBalancedCutoffPrefix(const Job& parent,const std::vector<std::string>& c
         Require(profile!=cmd.end()&&std::next(profile)!=cmd.end(),"missing staged balanced profile");
         *std::next(profile)="balanced";
         if(CutoffWindowSource(leg,m,cmd)||CutoffWindowSource(leg,k,cmd)
-            ||(m/2!=k&&CutoffWindowSource(leg,m/2,cmd)))return false;
+            ||(m/2!=k&&CutoffWindowSource(leg,m/2,cmd))
+            ||(m/4!=k&&CanGrowCutoffQuarter(leg,cmd)&&CutoffWindowSource(leg,m/4,cmd)))return false;
     }
     leg.executionHash=parent.executionHash;
     return VerifyCutoffPrefix(leg,command,validationKey,demand,true);

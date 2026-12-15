@@ -38,9 +38,10 @@ BaseTraceFill FillRequiredBaseTraces(
     const int depth=depths.front();
     struct Group {
         size_t width=0,limit=0,attempts=0,pending=0;
-        bool fresh=true,keepHalf=false,keepQuarter=false;
+        bool fresh=true,keepHalf=false,keepQuarter=false,checkResiduals=false;
         std::set<int> residuals;
-        std::vector<size_t> extra;
+        std::vector<size_t> initial,extra;
+        size_t same=0;
     };
     std::map<int,Group> groups;
     size_t total=0;
@@ -58,6 +59,7 @@ BaseTraceFill FillRequiredBaseTraces(
         g.keepHalf=g.keepHalf||(e.extendCutoffChild&&end>=1024&&2LL*current[0][id]==end);
         g.keepQuarter=g.keepQuarter||(e.extendCutoffChild&&end>=2048&&4LL*current[0][id]==end);
         g.residuals.insert(residual?residual->front()[id]:0);
+        if(residual)g.initial.push_back(id);
     }
     if(groups.empty())return result;
     for(auto& group:groups){
@@ -68,28 +70,54 @@ BaseTraceFill FillRequiredBaseTraces(
         // the bounded rosette union used in CutoffWindowSource.
         if(g.keepHalf)g.limit=std::min(g.limit,size_t(128));
     }
-    for(const auto& item:rank){
-        if(total>=128)break;
-        if(item.second.size()!=1)continue;
-        const auto id=item.second.front();
-        if(coupled.count(id))continue;
-        const int end=required[0][id];
-        auto at=groups.find(end);
-        if(at==groups.end()||end!=2LL*current[0][id]||wanted[0][id]<end)continue;
-        auto& g=at->second;
-        if(g.width+g.pending>=g.limit||!g.residuals.count(residual?residual->front()[id]:0))continue;
-        bool untouched=true;
-        for(size_t l=0;l<current.size();++l)untouched=untouched&&selected[l][id]==current[l][id];
-        // Avoid an exhaustive child-window search on a very fragmented
-        // restored cache. This is optional work, in descending error order.
-        if(!untouched||g.attempts>=512)continue;
-        ++g.attempts;
-        if(!work.FreshTraceRow(depth,end,e.theta[id])||
-           (restoring&&work.HasStartedTrace(depth,end,e.theta[id]))||
-           !work.HasBasePrefix(depth,end/2,e.theta[id],g.keepHalf))continue;
-        if(!price.profiled&&g.keepQuarter&&!work.HasBasePrefix(depth,end/4,e.theta[id],true))continue;
-        ++g.pending;rankedExtras.emplace_back(end,id);++total;
+    // Keep the original ranking first. A different residual count is
+    // harmless only when both sides already hold their own exact samples
+    // for all scrambles. The angular stencil and its counts stay frozen.
+    auto storedResidual=[&](size_t id){
+        const int n=residual->front()[id];
+        return n>0&&n<=current[0][id]&&work.HasBasePrefix(depth,n,e.theta[id],false);
+    };
+    auto admit=[&](bool mixed){
+        for(const auto& item:rank){
+            if(total>=128)break;
+            if(item.second.size()!=1)continue;
+            const auto id=item.second.front();
+            if(coupled.count(id))continue;
+            const int end=required[0][id];
+            auto at=groups.find(end);
+            if(at==groups.end()||end!=2LL*current[0][id]||wanted[0][id]<end)continue;
+            auto& g=at->second;
+            if(g.width+g.pending>=g.limit)continue;
+            const bool different=residual&&!g.residuals.count(residual->front()[id]);
+            if(different!=mixed){
+                if(different)g.checkResiduals=true;
+                continue;
+            }
+            if(mixed&&!g.checkResiduals)continue;
+            bool untouched=true;
+            for(size_t l=0;l<current.size();++l)untouched=untouched&&selected[l][id]==current[l][id];
+            // Avoid an exhaustive child-window search on a very fragmented
+            // restored cache. This is optional work, in descending error order.
+            if(!untouched||g.attempts>=512)continue;
+            ++g.attempts;
+            if(mixed&&!storedResidual(id))continue;
+            if(!work.FreshTraceRow(depth,end,e.theta[id])||
+               (restoring&&work.HasStartedTrace(depth,end,e.theta[id]))||
+               !work.HasBasePrefix(depth,end/2,e.theta[id],g.keepHalf))continue;
+            if(!price.profiled&&g.keepQuarter&&!work.HasBasePrefix(depth,end/4,e.theta[id],true))continue;
+            ++g.pending;rankedExtras.emplace_back(end,id);++total;
+        }
+    };
+    admit(false);
+    bool additional=false;
+    for(auto& entry:groups){
+        auto& g=entry.second;
+        g.same=g.pending;
+        if(!g.checkResiduals||total>=128||g.width+g.pending>=g.limit||g.attempts>=512)continue;
+        g.checkResiduals=std::all_of(g.initial.begin(),g.initial.end(),storedResidual);
+        additional=additional||g.checkResiduals;
     }
+    if(additional)admit(true);
     if(rankedExtras.empty())return result;
     // The full proposal can lack a price because of another depth. Both
     // versions of the actual selected work must have a complete quote.
@@ -138,7 +166,9 @@ BaseTraceFill FillRequiredBaseTraces(
         const auto& g=entry.second;if(g.extra.empty())continue;
         if(result.groups++)log<<',';
         log<<"{\"depth\":"<<depth<<",\"phi\":"<<e.phi<<",\"count\":"<<entry.first
-           <<",\"selected_before\":"<<g.width<<",\"capacity\":"<<g.limit<<",\"added_theta_ids\":[";
+           <<",\"selected_before\":"<<g.width<<",\"capacity\":"<<g.limit
+           <<",\"different_cached_residual_rows\":"<<(g.extra.size()-std::min(g.extra.size(),g.same))
+           <<",\"added_theta_ids\":[";
         for(size_t i=0;i<g.extra.size();++i){
             if(i)log<<',';
             log<<g.extra[i];

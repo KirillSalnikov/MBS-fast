@@ -256,7 +256,16 @@ void RequiredBaseTraces(const std::string& root){
         e.productivePadding=test!=1;e.sharedMeans=test!=2;e.depthSharing=test==3;
         e.automaticJoinedRosette=test!=4;e.dispatchThreads=test==5?0:4;
         e.cutoffPolicy=test==6?"staged":"staged-trace";e.coherent=test!=7;
-        Budgets res(2,std::vector<int>(32,256));if(test==8)res[0][0]=res[0][1]=512;
+        Budgets res(2,std::vector<int>(32,256));
+        if(test==8)res[0][0]=res[0][1]=128;  // Uncached on the selected rows.
+        if(test==13)res[0][0]=res[0][1]=512; // Both exact residual prefixes exist.
+        if(test==14)for(size_t i=2;i<32;++i)res[0][i]=128;
+        if(test==15){
+            res[0][0]=res[0][1]=512;
+            res[0][5]=128;
+            res[0][6]=2048;
+        }
+        const auto frozen=res;
         auto guarded=[&](const Budgets& b){
             WorkForecast q=quote(b);
             if(b!=initial){
@@ -269,10 +278,17 @@ void RequiredBaseTraces(const std::string& root){
         };
         auto decision=FillRequiredBaseTraces(e,work,base,wanted,required,&res,depths,ids,
             rank,{0,1,4},proposal,price,guarded,test==12?start.seconds+1.:1800.);
-        if(test)Require(!decision.rows&&proposal==initial,"unsafe base trace widening");
+        Require(res==frozen&&proposal[1]==initial[1],"changed residual counts or higher depth");
+        if(test==13||test==15){
+            Require(decision.rows==6&&decision.windows.find("\"different_cached_residual_rows\":6")!=std::string::npos,
+                "missed independent, already stored angular residuals");
+            Require(proposal[0][4]==base[0][4]&&proposal[0][3]==base[0][3],"disturbed coupled or partial trace");
+            if(test==15)Require(proposal[0][5]==base[0][5]&&proposal[0][6]==base[0][6],
+                "used uncached or growing residuals to widen a trace");
+        }else if(test)Require(!decision.rows&&proposal==initial,"unsafe base trace widening");
         else Require(decision.rows==6&&proposal[0][4]==base[0][4],"split another output stencil");
     };
-    for(int test=1;test<=12;++test)verify(test);
+    for(int test=1;test<=15;++test)verify(test);
     verify(0);
     // The first higher-depth measurement need not serialize an unrelated,
     // already profiled base trace. Never infer the missing upper cost from
