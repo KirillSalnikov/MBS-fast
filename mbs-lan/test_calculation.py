@@ -1,0 +1,113 @@
+import shlex
+import unittest
+from unittest.mock import patch
+import calculation
+from mesh_io import obj_to_native
+import parameters
+
+TETRA=b"""# mesh
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+f 1/1 3/3 2/2
+f 1 2 4
+f 2 3 4
+f -2 -4 -1
+"""
+
+
+class CalculationTests(unittest.TestCase):
+    def setUp(self):
+        node=dict(standalone=True,cpu_binary='/test/mbs',adda_binary='/test/adda',pip_binary='/test/pip')
+        fixture=patch.dict(calculation.SERVERS,{'cpu':node,'gpu':{}})
+        fixture.start()
+        self.addCleanup(fixture.stop)
+
+    def plan(self,method,edited=None,**opts):
+        p=dict(shape='bullet',size_um=.1)
+        body=dict(threads=2,method=method,backend='cpu',**opts)
+        cmd=calculation.prepare(body,p,'cpu',{'threads':4},'geom','out',edited)
+        return cmd,p['_direct']
+
+    def test_obj(self):
+        data=obj_to_native(TETRA)
+        self.assertTrue(data.startswith(b'0\n0\n180 360\n'))
+        self.assertEqual(len(data.strip().split(b'\n\n')),5)
+        for damaged in [TETRA.replace(b'f 1 2 4',b''),TETRA.replace(b'-1',b'0'),TETRA.replace(b'1 0 0',b'nan 0 0')]:
+            with self.assertRaises(ValueError):
+                obj_to_native(damaged)
+
+    def test_mbs(self):
+        for method in ('po','go'):
+            cmd,run=self.plan(method)
+            self.assertIn('--method '+method,cmd)
+            self.assertIn('--threads 2',cmd)
+            self.assertIn('--symmetry 1 6',cmd)
+            self.assertEqual('--fullauto-theta-range' in cmd,method=='po')
+            edited=cmd.replace('--fullauto 0.03' if method=='go' else '--fullauto 0.04','--fullauto 0.02')+' --max-reflections 2'
+            self.assertEqual(self.plan(method,edited)[1]['argv'],shlex.split(edited))
+            for invalid in [cmd+' --output out',cmd.replace('--threads 2','--threads 200'),cmd+'; echo x',
+                            cmd+' --save-geometry /tmp/out',cmd+' --fullauto-pilot 3 && bad']:
+                with self.assertRaises(ValueError):
+                    self.plan(method,invalid)
+
+    @patch('mesh_io.pip_input',return_value=(TETRA,1,.4))
+    def test_adda(self,pip):
+        cmd,run=self.plan('adda')
+        self.assertEqual(run['pip'],['/test/pip','38','shape.obj'])
+        self.assertIn('beta:\nmin=0\nmax=180',run['avg'])
+        self.assertIn('gamma:\nmin=0\nmax=60',run['avg'])
+        self.assertIn('-np 2 /test/adda -shape read shape.dat',cmd)
+        self.assertIn('-orient avg avg_params.dat',cmd)
+        edited=cmd.replace('-eps 5','-eps 6')+' -iter bicgstab'
+        self.assertEqual(self.plan('adda',edited)[1]['argv'],shlex.split(edited))
+        for bad in [cmd.replace('-np 2','-np 5'),cmd+' -dir /tmp/x',cmd+' -iter qmr | cat',cmd+' -shape read /etc/test']:
+            with self.assertRaises(ValueError):
+                self.plan('adda',bad)
+
+    def test_go_cones(self):
+        cmd,run=self.plan('go')
+        self.assertIn('--fullauto 0.03',cmd)
+        self.assertIn('--convergence-passes 2',cmd)
+        self.assertIn('--scattering-grid 0 180 1 180',cmd)
+        self.assertEqual(run['go_control'],[3,175])
+        cmd,run=self.plan('go',go_intervals=720)
+        self.assertIn('--fullauto-go-check-range 3 175',cmd)
+        self.assertIn('--scattering-grid 0 180 1 720',cmd)
+        self.assertEqual(self.plan('go',go_control='manual',go_min=3.1,go_max=174.6,go_intervals=720)[1]['go_control'],[3.25,174.5])
+        self.assertNotIn('--fullauto-go-check-range',self.plan('go',go_control='all')[0])
+        for lo,hi in [(1,1.5),(-1,180),(180,0),(0,181)]:
+            with self.assertRaises(ValueError):
+                self.plan('go',go_control='manual',go_min=lo,go_max=hi)
+        po,_=self.plan('po')
+        self.assertIn('--fullauto 0.04',po)
+        self.assertNotIn('go-check-range',po)
+
+    def test_custom_go_grid(self):
+        for step,intervals in [('0,25',720),(.1,1800),(1.5,120),(2,90),(.3,600)]:
+            cmd,run=self.plan('go',go_step=step)
+            self.assertEqual(run['go_intervals'],intervals)
+            self.assertIn(f'--scattering-grid 0 180 1 {intervals} ',cmd)
+        for step in (0,-1,'',None,'nan',False,7,0.00001,0.11,181):
+            with self.assertRaises(ValueError):
+                self.plan('go',go_step=step)
+        with self.assertRaises(ValueError):
+            self.plan('go',go_step=1,go_intervals=90)
+
+    def test_all_shapes_explicit(self):
+        for s in parameters.parameter_schema()['shapes']:
+            args=parameters.build_arguments(dict(shape=s['value']),geometry_file='input.dat')
+            n=args.index('--symmetry')
+            self.assertEqual(list(s['symmetry']),list(map(int,args[n+1:n+3])))
+
+    def test_cuda(self):
+        p=dict(shape='column',size_um=1)
+        cmd=calculation.prepare({},p,'gpu',{},'geom','/test',None)
+        self.assertNotIn('_direct',p)
+        self.assertIn('--backend cuda',cmd)
+        calculation.prepare({},p,'gpu',{},'geom','/test',cmd+' --max-reflections 2')
+        self.assertNotIn('--output',p['_argv'])
+        self.assertEqual(p['_argv'][-2:],['--max-reflections','2'])
+        with self.assertRaises(ValueError):
+            calculation.prepare({},p,'gpu',{},'geom','/test',None)

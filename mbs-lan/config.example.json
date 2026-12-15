@@ -1,0 +1,49 @@
+{
+  "web": {
+    "listen": [
+      "127.0.0.1"
+    ],
+    "port": 8765,
+    "allowed_hosts": [
+      "localhost:8765",
+      "127.0.0.1:8765"
+    ]
+  },
+  "relay": {
+    "server": "gpu-example",
+    "listen": "192.0.2.10",
+    "subnet": "192.0.2.0/24",
+    "tunnel_port": 18765
+  },
+  "paths": {
+    "grapher_exchange": null,
+    "state": "~/.local/state/mbs-lan",
+    "artifacts": "~/mbs-data/artifacts",
+    "scice": "~/mbs-data/scice",
+    "go_verification": "~/mbs-data/go",
+    "geometry_binary": "~/MBS-fast/cpu/bin/mbs_po_mpi",
+    "reference_particle": "~/mbs-data/geometry/arb1_planar_mbs.dat"
+  },
+  "queue_service": "mbs-queue.service",
+  "servers": {
+    "gpu-example": {
+      "address": "gpu.example.invalid",
+      "user": "operator",
+      "port": 22,
+      "campaign": "/srv/mbs/gpu",
+      "go_binary": "/opt/mbs/bin/mbs_go"
+    },
+    "cpu-example": {
+      "address": "cpu.example.invalid",
+      "user": "operator",
+      "port": 22,
+      "campaign": "/srv/mbs/cpu",
+      "standalone": true,
+      "cpu_binary": "/opt/mbs/bin/mbs_po_mpi",
+      "go_binary": "/opt/mbs/bin/mbs_go",
+      "adda_binary": "/opt/adda/bin/adda_mpi",
+      "pip_binary": "/opt/adda/bin/pip",
+      "threads": 8
+    }
+  }
+}

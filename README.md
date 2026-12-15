@@ -1,5 +1,9 @@
 # MBS-fast
 
+[Установка портала с нуля на русском языке](mbs-lan/SETUP_RU.md)
+
+[LAN portal setup and usage](mbs-lan/README.md) covers CPU and GPU jobs, GO convergence controls, ADDA and matrix exports. The server settings and data stay on the operator’s machine.
+
 [Reproducible hardware benchmark v1](benchmarks/hardware_v1/README.md): fixed workloads, frozen numerical references and validated equipment comparisons.
 
 [Minute-scale GPU test](benchmarks/gpu_thermal_v1/README.md): excluded thermal warmup, full Mueller validation and measured GPU dominance.

@@ -1,0 +1,168 @@
+# This read-only probe is also run on Python 3.6 hosts.
+import csv
+import hashlib
+import re
+import sys
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+r = CAMPAIGN_ROOT
+
+
+def read(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def cpu():
+    fields = list(map(int, Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+    return sum(fields), fields[3] + fields[4]
+
+
+def live_acceptance(name, rec):
+    command = rec.get('command') or []
+    if (rec.get('state') != 'running' or '--rosette-joined' not in command or
+            not rec.get('pid') or config.get('rosette6_watch', {}).get(name) !=
+            [rec['pid'], rec.get('process_start')]):
+        return {}
+    # Use the same evaluator as the live queue. Published snapshot folders are immutable.
+    match = re.search(r'import (rosette_accept_([a-f0-9]{10})) as rosette_matrix_accept', runner)
+    if not match:
+        return {}
+    try:
+        if hashlib.sha256((r/(match.group(1)+'.py')).read_bytes()).hexdigest()[:10] != match.group(2):
+            return {}
+        sys.path.insert(0, str(r))
+        try:
+            policy = __import__(match.group(1))
+        finally:
+            sys.path.pop(0)
+        original = policy.launch_target(command)
+        target = policy.TARGET
+        if original == target:
+            return {}
+        result = dict(launch_target_percent=100*original, target_percent=100*target)
+        out = Path(rec['output'])
+        pub = read(out/'intermediate_current.json')
+        if not pub.get('snapshot_folder') or 'combined_output95' not in pub:
+            return dict(result, acceptance=dict(state='awaiting'))
+        key = [rec['process_start'], pub['snapshot_folder'], pub['round'], match.group(1)]
+        previous = cached_acceptance.get(name, {})
+        if previous.get('cache_key') == key:
+            return dict(result, acceptance=previous)
+        folder, grid, direct_bound, output_bound = policy.budget(out, pub, original)
+        gate = policy.angular_gate(out, folder, pub, grid, original)
+        return dict(result, acceptance=dict(cache_key=key, round=pub['round'],
+                    bound=max(direct_bound, output_bound), violations=gate.get('violations'),
+                    angular_pass=gate['passed'], angular_reason=gate.get('reason'),
+                    interpolation=gate.get('interpolation95'), state='evaluated'))
+    except Exception:
+        # A concurrent publication or an older evaluator should not hide host telemetry.
+        return dict(result, acceptance=dict(state='unavailable')) if 'result' in locals() else {}
+
+
+before = cpu()
+started = time.monotonic()
+mem = dict((l.split(':')[0], int(l.split()[1]) / 1024) for l in
+           Path('/proc/meminfo').read_text().splitlines() if l.startswith(
+               ('MemTotal:', 'MemAvailable:', 'SwapTotal:', 'SwapFree:')))
+config = json.loads((r/'config.json').read_text())
+if config['host'] != EXPECTED_HOST or Path(config['campaign_root']) != r:
+    raise ValueError('campaign identity mismatch')
+s = json.loads((r/'status.json').read_text())
+runner = (r/'run_queue_v2.py').read_text()
+manifest = {j['id']: j for j in read(r / 'jobs.json').get('jobs', [])}
+queue_order = [k for k in manifest if s.get('jobs',{}).get(k,{}).get('state')=='queued']
+positions = {key:i for i,key in enumerate(queue_order,1)}
+jobs = []
+for name, rec in s.get('jobs', {}).items():
+    meta = manifest.get(name, {})
+    a = rec.get('fullauto') or {}
+    row = dict(id=name,queue_position=positions.get(name), reason=rec.get('reason'),output=rec.get('output'), state=rec.get('state'), gpu=rec.get('gpu'),
+               shape=meta.get('shape'), particle_name=meta.get('particle_name'),size=meta.get('size_um'), wave=meta.get('wavelength_um'),
+               started=rec.get('started'), finished=rec.get('finished'), revision=rec.get('binary_commit'),
+               error=a.get('combined_error95'), n=a.get('target_depth'), phi=a.get('phi'),
+               round=a.get('round'), rows=a.get('evaluated_theta'), counts=a.get('counts_per_seed'),
+               phase=a.get('status'), error_time=rec.get('accuracy_updated_unix'))
+    if s.get('lan_lifecycle_version'):
+        if rec.get('state') in ('running','stopped'):
+            saved = checkpoint(rec)
+            row.update(run_identity=attempt(rec), checkpoint_time=saved['time'] if saved else None,
+                       can_stop=rec['state']=='running' and direct(rec),
+                       can_resume=rec['state']=='stopped' and bool(saved) and direct(rec) and rec.get('resume_env') is not None)
+            req=meta.get('lan_lifecycle',{})
+            row['lifecycle_pending']=req.get('action') if req.get('token')!=rec.get('lifecycle_ack') or (rec.get('operator_stop') and rec['state']=='running') else None
+            row['lifecycle_error']=rec.get('lifecycle_error')
+        if rec.get('state')=='queued' and meta.get('lan_refinement',{}).get('mode') in (None,'fresh'):
+            recovery=config.get('durable_resume',{})
+            if rec.get('restore_attempt') or name==recovery.get('job'):
+                row.update(planned_revision=rec.get('binary_commit') or recovery.get('commit'),planned_binary=(rec.get('command') or recovery.get('command') or [None])[0])
+            else:
+                row.update(planned_revision=config['commit'],planned_binary=config['binary'])
+    if rec.get('state') == 'queued':
+        row['output'] = rec.get('next_output') or str(Path(meta.get('lan_parent') or r/'results') / name)
+    if rec.get('command') and rec.get('state') != 'queued':
+        row['binary_path'] = rec['command'][0]
+    row['transfer_from'] = meta.get('transfer_from')
+    row['transfer_to'] = rec.get('transferred_to') or meta.get('transfer_to')
+    if meta.get('review_angles'):
+        row['angles'] = meta['review_angles']
+    if name in s.get('extra_gpu_wave_wait', {}) and rec.get('state')=='queued':
+        row['reason'] = s['extra_gpu_wave_wait'][name].get('reason')
+    args=meta.get('arguments',[])
+    row['mode'] = 'incoherent' if '--incoherent' in args else 'coherent'
+    try:
+        row['target_percent']=meta.get('lan_refinement',{}).get('percent',100*float(args[args.index('--fullauto')+1]))
+        offset=args.index('--fullauto-theta-range')+1
+        row['angles']=[float(args[offset]),float(args[offset+1])]
+    except (ValueError,IndexError,TypeError):
+        pass
+    if rec.get('state') == 'running' and rec.get('started') is not None:
+        row['elapsed_seconds'] = max(0, time.time() - rec['started'])
+    elif rec.get('elapsed_seconds') is not None:
+        row['elapsed_seconds'] = rec['elapsed_seconds']
+    elif rec.get('finished') is not None and rec.get('started') is not None:
+        row['elapsed_seconds'] = max(0, rec['finished'] - rec['started'])
+    row.update(live_acceptance(name, rec))
+    jobs.append(row)
+disks = []
+for p in [Path('/'), r, Path('/mnt/mbs-data')]:
+    if p.exists() and (p != Path('/mnt/mbs-data') or os.path.ismount(str(p))):
+        d = shutil.disk_usage(str(p))
+        v = os.statvfs(str(p))
+        disks.append(dict(path=str(p), total=d.total, free=d.free,
+                          percent=round(100*d.used/max(1,d.used+d.free),1),
+                          inodes_free=v.f_favail, inodes_total=v.f_files))
+btrfs = []
+for allocation in Path('/sys/fs/btrfs').glob('*/allocation'):
+    try:
+        m = allocation/'metadata'
+        btrfs.append(dict(devices=', '.join(p.name for p in (allocation.parent/'devices').iterdir()),
+                          meta_used=int((m/'bytes_used').read_text()),meta_total=int((m/'total_bytes').read_text())))
+    except (OSError,ValueError):
+        pass
+gpus = []
+try:
+    cmd = shutil.which('nvidia-smi') or '/usr/lib/wsl/lib/nvidia-smi'
+    rows = subprocess.check_output([cmd, '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu',
+                                     '--format=csv,noheader,nounits'], universal_newlines=True,timeout=6)
+    def num(x):
+        try:return int(float(x.strip()))
+        except ValueError:return None
+    for i,name,u,used,total,temp in csv.reader(rows.splitlines(),skipinitialspace=True):
+        gpus.append(dict(index=num(i),name=name,util=num(u),used=num(used),total=num(total),temp=num(temp)))
+except (OSError,subprocess.SubprocessError):
+    pass
+time.sleep(max(0, 0.5 - (time.monotonic()-started)))
+end=cpu()
+print(json.dumps(dict(cpu=round(100*(1-(end[1]-before[1])/max(1,end[0]-before[0])),1),
+                      threads=os.cpu_count(), mem=mem, disks=disks,btrfs=btrfs,gpus=gpus,jobs=jobs,
+                      queue_updated=s.get('updated'),paused=(r/'operator.pause').exists(),
+                      runner_sha256=hashlib.sha256(runner.encode()).hexdigest(),
+                      binary=config.get('binary'), revision=config.get('commit'))))

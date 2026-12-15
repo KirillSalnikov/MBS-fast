@@ -1,0 +1,10 @@
+[Unit]
+Description=MBS-fast portal entry for secondary laboratory subnet
+After=mbs-lan.service network-online.target
+[Service]
+ExecStart=@PYTHON@ @RELAY@
+StandardOutput=null
+Restart=always
+RestartSec=7
+[Install]
+WantedBy=default.target
