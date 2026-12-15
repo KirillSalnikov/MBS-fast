@@ -85,7 +85,7 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
         const AdaptiveData& data,const std::vector<std::pair<size_t,double>>& weights,
         const ErrorMetric& metric,const Mueller& reference,double query,const std::string& reason,
         std::ostringstream& log,const std::vector<double>& discrepancy={},const Budgets& observedCounts={},
-        std::vector<size_t>* scheduledSupport=nullptr){
+        std::vector<size_t>* scheduledSupport=nullptr,size_t* scheduledLevel=nullptr){
     auto values=WeightedLevels(data,evaluated,weights);
     if(!observedCounts.empty()){
         Require(observedCounts.size()==depths.size(),"audit refinement budget level mismatch");
@@ -153,6 +153,7 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
         }
     }
     if(scheduledSupport)*scheduledSupport=nodes;
+    if(scheduledLevel)*scheduledLevel=best;
     for(size_t l=0;l<choices.size();++l){const auto& c=choices[l];log<<reason<<','<<Number(query)<<",M"<<metric.element/4+1<<metric.element%4+1<<(metric.ratio?"/M11":"/scale(M11)")<<','<<l
         <<','<<Number(metric.error)<<','<<Number(c.variance)<<','<<Number(c.reduction)<<','<<Number(c.seconds)<<','<<c.profiled<<','<<(l==best)<<','<<weights.size();
         if(l==best&&!plan.growing.empty()){

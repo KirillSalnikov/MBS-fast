@@ -19,6 +19,121 @@ struct BaseTraceFill {
     double before=0,after=0;
     std::string windows="[]";
 };
+// Refinement of a failing interpolated output can request several neighbouring
+// rows at once. These rows need not have failed the separate prefix test.
+// Retain the requested sets so that filling a spare interval will not split
+// a set merely because a different tolerance happened to fail first.
+struct OutputTraceFill {
+    std::vector<size_t> ids;
+    size_t cohorts=0;
+    double before=0,after=0,apart=0;
+    std::string Ids()const{
+        std::ostringstream s;s<<'[';
+        for(size_t i=0;i<ids.size();++i){if(i)s<<',';s<<ids[i];}
+        s<<']';return s.str();
+    }
+};
+template<class Quote>
+OutputTraceFill FillFailedOutputTraces(
+        Engine& e,AdditionalWork& work,const Budgets& current,const Budgets& wanted,
+        const Budgets* residual,const std::vector<int>& depths,const std::vector<size_t>& ids,
+        const std::vector<RoundOutputPriority>& failed,const std::set<size_t>& coupled,
+        Budgets& selected,WorkForecast& price,const Quote& quote,double budget,
+        const BaseTraceFill& prior,const TracePackDecision& pack){
+    if(failed.empty()||!e.ShareCutoffSlices()||!e.extendCutoffChild||!e.nonconvexGeometry||
+       !e.config.useGpu||!e.local||!e.incremental||!e.angularCache||!e.QueueEnabled()||
+       !e.balancedCorrection||!e.kernel.pipeline||RoundPhysicalGpus(e)!=1||!residual||
+       depths.empty()||depths.front()<6||!price.profiled||!price.jobs||
+       !(price.seconds>budget)||!std::isfinite(price.seconds))return {};
+    // Share the latency allowance with earlier passes. Never spend the same
+    // allowance twice, even if the primary estimate was already over budget.
+    double origin=prior.rows?prior.before:price.seconds;
+    if(pack.added&&pack.base>0.)origin=std::min(origin,pack.base);
+    const double limit=1.20*origin;
+    if(!(price.seconds<limit))return {};
+    const int depth=depths.front();
+    struct Bin {size_t width=0,limit=0;bool doubles=true,anchor=false;};
+    std::map<int,Bin> bins;
+    size_t occupied=0;
+    for(size_t id:ids){
+        const int end=selected[0][id];
+        if(end<=current[0][id])continue;
+        if(++occupied>=128)return {};
+        auto& b=bins[end];++b.width;
+        b.doubles=b.doubles&&2LL*current[0][id]==end;
+        b.anchor=b.anchor||work.FreshTraceRow(depth,end,e.theta[id]);
+    }
+    bool room=false;
+    for(auto& p:bins){
+        const int n=p.first;auto& b=p.second;
+        if(n<1024||n>e.orientationBlock||!b.anchor||!b.doubles||b.width>=48)continue;
+        b.limit=std::min(size_t(48),work.SpareTraceWidth(depth,n,b.width));
+        room=room||b.limit>b.width;
+    }
+    if(!room)return {};
+    std::vector<const RoundOutputPriority*> order;
+    for(const auto& item:failed)if(std::isfinite(item.error)&&item.error>0.
+       &&!item.nodes.empty()&&item.nodes.size()<=5)order.push_back(&item);
+    std::stable_sort(order.begin(),order.end(),[](const RoundOutputPriority* a,const RoundOutputPriority* b){
+        return a->error>b->error;
+    });
+    std::map<size_t,bool> checked;
+    std::set<size_t> assigned;
+    std::vector<size_t> extras,ends;
+    for(const auto* item:order){
+        if(checked.size()>=512||occupied+extras.size()>=128)break;
+        std::set<size_t> group;
+        std::map<int,size_t> added;
+        bool eligible=true;
+        for(size_t id:item->nodes){
+            if(!std::binary_search(ids.begin(),ids.end(),id)){eligible=false;break;}
+            const int end=wanted[0][id];
+            if(end<=current[0][id]){eligible=false;break;}
+            if(selected[0][id]>=end||assigned.count(id)||group.count(id))continue;
+            auto it=bins.find(end);
+            if(it==bins.end()||coupled.count(id)||2LL*current[0][id]!=end||
+               it->second.width+added[end]>=it->second.limit){eligible=false;break;}
+            ++added[end];
+            for(size_t l=0;l<current.size();++l)
+                if(selected[l][id]!=current[l][id]||(l&&wanted[l][id]!=current[l][id]))eligible=false;
+            if(!eligible)break;
+            const double angle=e.theta[id];
+            const int guard=residual->front()[id];
+            if(!checked.count(id))checked[id]=guard>0&&guard<=current[0][id]&&
+                work.FreshTraceRow(depth,end,angle)&&!work.HasStartedTrace(depth,end,angle)&&
+                work.HasBasePrefix(depth,end/2,angle,true)&&
+                work.HasBasePrefix(depth,guard,angle,false);
+            if(!checked[id]){eligible=false;break;}
+            group.insert(id);
+        }
+        if(!eligible||group.empty()||occupied+extras.size()+group.size()>128)continue;
+        for(const auto& a:added)bins.at(a.first).width+=a.second;
+        assigned.insert(group.begin(),group.end());
+        extras.insert(extras.end(),group.begin(),group.end());
+        ends.push_back(extras.size());
+    }
+    OutputTraceFill out;
+    if(ends.empty())return out;
+    auto consider=[&](size_t k){
+        auto together=selected,apart=current;
+        for(size_t j=0;j<ends[k-1];++j){
+            const size_t id=extras[j];
+            together[0][id]=apart[0][id]=wanted[0][id];
+        }
+        const auto both=quote(together);
+        if(!both.profiled||both.jobs!=price.jobs||!(both.seconds>0.)||!(both.seconds<=limit))return false;
+        const auto extra=quote(apart);
+        if(!extra.profiled||!extra.jobs||!(extra.seconds>0.)||!std::isfinite(extra.seconds)||
+           both.seconds>price.seconds+.70*extra.seconds||
+           both.seconds>.85*(price.seconds+extra.seconds))return false;
+        out.ids.assign(extras.begin(),extras.begin()+ends[k-1]);
+        out.cohorts=k;out.before=price.seconds;out.after=both.seconds;out.apart=extra.seconds;
+        price=both;selected.swap(together);return true;
+    };
+    // A smaller complete group can still fit if the union was too expensive.
+    for(size_t k=ends.size();k;k/=2)if(consider(k))break;
+    return out;
+}
 template<class Quote>
 BaseTraceFill FillRequiredBaseTraces(
         Engine& e,AdditionalWork& work,const Budgets& current,const Budgets& wanted,

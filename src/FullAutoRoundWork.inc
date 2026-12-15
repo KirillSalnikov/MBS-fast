@@ -12,7 +12,8 @@ long long PrefixMinimumCount(const Engine&,size_t,size_t);
 void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budgets& proposed,
         const std::vector<int>& depths,const std::vector<size_t>& ids,const Statistics& stats,
         const std::vector<size_t>& knots={},const std::vector<std::vector<size_t>>& cohorts={},const Budgets* residualCounts=nullptr,
-        const std::vector<RoundOutputPriority>& outputPriorities={},const Budgets* requiredPrefixes=nullptr){
+        const std::vector<RoundOutputPriority>& outputPriorities={},const Budgets* requiredPrefixes=nullptr,
+        const std::vector<RoundOutputPriority>& failedBaseSupports={}){
     e.paddingDemand.clear();
     if(e.productivePadding&&(!e.controls||e.sharedMeans)&&requiredPrefixes){
         for(size_t l=0;l<depths.size();++l){
@@ -489,7 +490,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             selected,forecast,original,budget,estimate,&depths,boundedPrefixStep);
         active+=tracePack.cohorts;
     }
-    BaseTraceFill fill;bool pricedStencilShortened=false;
+    BaseTraceFill fill;OutputTraceFill outputFill;bool pricedStencilShortened=false;
     if(accepted&&requiredPrefixes&&!separatePhi&&cohorts.empty()&&
        (knots.empty()||residualCounts)&&e.executionRound<e.roundLimit-2){
         const bool rates=forecast.packetRates;
@@ -527,7 +528,10 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
                 }
             }
         }
-        active+=fill.rows;
+        if(!boundedPrefixStep&&original.profiled&&!failedBaseSupports.empty())
+            outputFill=FillFailedOutputTraces(e,work,current,wanted,residualCounts,depths,ids,
+                failedBaseSupports,coupled,selected,forecast,quote,budget,fill,tracePack);
+        active+=fill.rows+outputFill.cohorts;
     }
     if(accepted)proposed=selected;
     size_t growing=0;for(size_t id:ids){bool grows=false;for(size_t l=0;l<current.size();++l)grows=grows||proposed[l][id]>current[l][id];growing+=grows;}
@@ -576,12 +580,15 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"trace_pack_combined_seconds\":"+Number(tracePack.combined)
         +",\"required_base_trace_rows\":"+Number(fill.rows)+",\"required_base_trace_windows\":"+fill.windows
         +",\"required_base_before_seconds\":"+Number(fill.before)+",\"required_base_after_seconds\":"+Number(fill.after)
+        +",\"failed_output_trace_rows\":"+Number(outputFill.ids.size())+",\"failed_output_trace_cohorts\":"+Number(outputFill.cohorts)
+        +",\"failed_output_trace_ids\":"+outputFill.Ids()+",\"failed_output_trace_before_seconds\":"+Number(outputFill.before)
+        +",\"failed_output_trace_apart_seconds\":"+Number(outputFill.apart)+",\"failed_output_trace_after_seconds\":"+Number(outputFill.after)
         +",\"unchanged_unpriced_upper_jobs\":"+Number(fill.unchangedUnpricedJobs)
         +",\"matching_batch_forecasts\":"+Number(batchForecasts)+",\"matching_batch_cohorts\":"+Number(batchCohorts)
         +",\"sharing_backfill_admissions\":"+sharingDecisions.str()
         +",\"shared_trace_efficiency_preserved\":"+(boundedPrefixStep?"null":(preservedSharing?"true":"false"))
-        +",\"partition_overhead_scope\":"+Quoted(boundedPrefixStep?"before_prefix_step":fill.rows?"before_base_trace_fill":"selected_partition")
-        +",\"final_partition_overhead_fraction\":"+((boundedPrefixStep||fill.rows)?"null":Number(partitionOverhead))
+        +",\"partition_overhead_scope\":"+Quoted(boundedPrefixStep?"before_prefix_step":fill.rows?"before_base_trace_fill":outputFill.cohorts?"before_output_trace_fill":"selected_partition")
+        +",\"final_partition_overhead_fraction\":"+((boundedPrefixStep||fill.rows||outputFill.cohorts)?"null":Number(partitionOverhead))
         +",\"partition_cost_model\":\"selected plus complementary cached-work forecast\",\"partition_overhead_fraction\":"+Number(partitionOverhead)
         +",\"allowed_partition_overhead_fraction\":"+Number(overheadLimit)
         +",\"within_forecast_budget\":"+((accepted?forecast.profiled:original.profiled)&&(accepted?forecast.seconds:original.seconds)<=budget?"true":"false")

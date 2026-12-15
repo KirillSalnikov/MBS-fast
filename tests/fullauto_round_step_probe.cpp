@@ -574,6 +574,50 @@ void RequiredBaseTraces(const std::string& root){
         j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
     }
     Require(suffix.HasBasePrefix(14,1024,e.theta[5],true),"complete fast prefix rejected");
+    // A statistical interpolation failure can use an existing interval
+    // even when its own direct prefix test passed. Preserve its whole group.
+    {
+        for(auto seed:e.seeds){
+            Job j;e.SetSampling(j,1024,seed,14,{e.theta[6],e.theta[7],e.theta[9]},false);
+            j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
+        }
+        AdditionalWork timing(e,e.seeds.data());
+        for(int test=0;test<=11;++test){
+            auto selected=base;
+            selected[0][12]=selected[0][13]=2048;
+            auto requested=selected,guard=base;
+            requested[0][5]=requested[0][6]=requested[0][7]=requested[0][9]=2048;
+            auto failed=std::vector<RoundOutputPriority>{{.074,{5,6,12}},{.070,{6,7}}};
+            if(test==1)failed.clear();
+            if(test==2)guard[0][6]=128;
+            if(test==3)requested[1][6]=512;
+            if(test==4)requested[0][6]=4096;
+            if(test==5)failed={{.074,{5,3}}};
+            if(test==6)failed={{.074,{5,11}}};
+            const auto prior=selected;
+            auto cost=[&](const Budgets& b){
+                WorkForecast w;w.profiled=true;w.jobs=40;w.seconds=5000.;
+                if(b[0][12]==2048&&b[0][5]==2048){
+                    w.seconds=5400.;
+                    if(test==7)++w.jobs;
+                    if(test==8)w.profiled=false;
+                    if(test==9)w.seconds=6001.;
+                }
+                if(test==10&&b[0][12]==1024)w.seconds=200.;
+                return w;
+            };
+            auto p=cost(selected);BaseTraceFill earlier;
+            if(test==11){earlier.rows=2;earlier.before=4400.;}
+            auto result=FillFailedOutputTraces(e,timing,base,requested,&guard,depths,ids,
+                failed,{},selected,p,cost,1800.,earlier,TracePackDecision{});
+            if(!test){
+                auto expected=prior;expected[0][5]=expected[0][6]=expected[0][7]=2048;
+                Require(selected==expected&&result.Ids()=="[5,6,7]"&&result.cohorts==2&&
+                        p.seconds==5400.,"missing, repeated or unrequested output trace rows");
+            }else Require(selected==prior&&result.ids.empty()&&p.seconds==5000.,
+                          "unsafe output trace admission "+Number(test));
+        }
+    }
     {
         Job q;e.SetSampling(q,512,e.seeds[5],14,{e.theta[5],e.theta[8]},false);
         q.executionHash=Hash(recipe+" staged-fast-child-v1");q.offset=512;add(q,true);

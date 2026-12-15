@@ -1051,12 +1051,15 @@ int RunAdaptive(Engine& e){
             +",\"joint_row_cost_proxy\":"+Number(jointWork)+",\"staged_row_cost_proxy\":"+Number(stagedWork)
             +",\"proxy_scope\":\"before shared tracing and local cost gate; not wall time\",\"minimum_efficiency_ratio\":8,\"accuracy_gates_unchanged\":true}");
         std::ostringstream refinement;refinement<<RefinementHeader();
-        std::vector<RoundOutputPriority> outputPriorities;double worstOutputTotal=-1;
+        std::vector<RoundOutputPriority> outputPriorities,failedBaseSupports;double worstOutputTotal=-1;
         if(positive&&!budget.outputPass)for(size_t q=0;q<e.theta.size();++q){const auto residual=ResidualAt(e,interp,ids,q);const auto metric=BudgetMetric(e,output,q,residual);if(MetricWithinBudget(e,metric,residual))continue;
             const auto support=QueryWeights(e,state.knots,e.theta[q]);
             std::vector<size_t> nodes;
-            RefineError(e,work,depths,state.counts,proposed,ids,stage,support,metric,output.mean[q],e.theta[q],"interpolated_output",refinement,{},{},&nodes);
+            size_t level=depths.size();
+            RefineError(e,work,depths,state.counts,proposed,ids,stage,support,metric,output.mean[q],e.theta[q],"interpolated_output",refinement,{},{},&nodes,&level);
             const double total=MetricTotal(e,metric,residual);
+            if(level==0&&e.productivePadding&&e.automaticJoinedRosette&&std::isfinite(total))
+                failedBaseSupports.push_back({total,nodes});
             if(total>worstOutputTotal){worstOutputTotal=total;outputPriorities={{metric.error,nodes}};}}
         MergeGrowingBudgets(proposed,angularSampling.proposed);
         outputPriorities.insert(outputPriorities.end(),angularSampling.priorities.begin(),angularSampling.priorities.end());
@@ -1069,7 +1072,7 @@ int RunAdaptive(Engine& e){
         if(!(phiPlan.oldPhi&&phiPlan.phase==0)&&TryCorrectionProbe(e,state,depths,stage,ids,stats,proposed,lastInterpolation)){--state.round;continue;}
         if(TryWorkingPhi(e,state,depths,stage,ids,stats,lastInterpolation,&interp)){--state.round;continue;}
         GateLocalCost(e,work,proposed,depths,ids);
-        BoundRoundWork(e,work,state.counts,proposed,depths,ids,stats,state.knots,{},state.interpolationCounts.empty()?nullptr:&state.interpolationCounts,outputPriorities,&prefixCheck.required);
+        BoundRoundWork(e,work,state.counts,proposed,depths,ids,stats,state.knots,{},state.interpolationCounts.empty()?nullptr:&state.interpolationCounts,outputPriorities,&prefixCheck.required,failedBaseSupports);
         if(proposed==state.counts)break;
         state.counts=proposed;SaveAdaptive(e,state);
     }
