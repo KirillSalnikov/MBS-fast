@@ -42,7 +42,7 @@ protected:
 	Base base;
 
 	// Creates a BigUnsignedInABase with a capacity; for internal use.
-	BigUnsignedInABase(int, Index c) : NumberlikeArray<Digit>(0, c) {}
+	BigUnsignedInABase(int, Index c) : NumberlikeArray<Digit>(c) {}
 
 	// Decreases len to eliminate any leading zero digits.
 	void zapLeadingZeros() { 

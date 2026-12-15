@@ -20,6 +20,9 @@
 #include <vector>
 #include <iomanip>
 #include <map>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -542,6 +545,13 @@ bool ScatteringNonConvex::ScatterLight(double /*beta*/, double /*gamma*/,
     if (!m_visibilityCacheBuilt)
         BuildFacetVisibilityCache();
     BuildFacetNormalCache();
+    // Intersect uses these edges for this orientation only. Root helpers
+    // copy them with the same rotated facets. Never retain a previous mesh
+    // when an orientation falls back to general nonconvex tracing.
+    if (m_separatedArms && m_traceCpuProjectedPrefilter)
+        PrepareClippingEdges();
+    else
+        m_clippingEdges.clear();
     if (m_traceCpuProjectedPrefilter)
         BuildFacetProjectionCache();
 #ifdef USE_CUDA
@@ -820,6 +830,45 @@ void ScatteringNonConvex::SelectVisibleFacets(const Beam &beam, IntArray &facetI
     SortVisibleFacets(beam, facetIDs);
 }
 
+#if defined(__AVX2__) && defined(__FMA__)
+namespace {
+// Transpose the aperture once, not once for every candidate plane. Repeat
+// the first vertex to fill a final partial vector. No padding is read.
+struct ApertureFour {
+    __m256d x, y, z;
+
+    void load(const Point3f *p, int n) {
+        const auto a = _mm256_loadu_pd(p[0].coordinates);
+        const auto b = _mm256_loadu_pd(p[n>1 ? 1 : 0].coordinates);
+        const auto c = _mm256_loadu_pd(p[n>2 ? 2 : 0].coordinates);
+        const auto d = _mm256_loadu_pd(p[n>3 ? 3 : 0].coordinates);
+        const auto ab = _mm256_unpacklo_pd(a,b), cd = _mm256_unpacklo_pd(c,d);
+        x = _mm256_permute2f128_pd(ab,cd,0x20);
+        y = _mm256_permute2f128_pd(_mm256_unpackhi_pd(a,b),_mm256_unpackhi_pd(c,d),0x20);
+        z = _mm256_permute2f128_pd(ab,cd,0x31);
+    }
+
+    // Bit k means that all four projected vertices are strictly beyond
+    // side k. The second group must miss on the SAME side as the first.
+    unsigned outside(const Point3f& d, const Point3f& normal, double inverse,
+                     int drop, const double *bounds, double margin) const {
+        const auto vec = [](double t) { return _mm256_set1_pd(t); };
+        auto dot = _mm256_mul_pd(vec(normal.cx),x);
+        dot = _mm256_fmadd_pd(vec(normal.cy),y,dot);
+        dot = _mm256_fmadd_pd(vec(normal.cz),z,dot);
+        const auto t = _mm256_mul_pd(_mm256_add_pd(dot,vec(normal.d_param)),vec(inverse));
+        const auto u = _mm256_fnmadd_pd(vec(drop==0 ? d.cy : d.cx),t,drop==0 ? y : x);
+        const auto v = _mm256_fnmadd_pd(vec(drop==2 ? d.cy : d.cz),t,drop==2 ? y : z);
+        const auto allLess = [](__m256d a, __m256d b) -> unsigned {
+            return _mm256_movemask_pd(_mm256_cmp_pd(a,b,_CMP_LT_OQ)) == 15;
+        };
+        return allLess(u,vec(bounds[0]-margin)) | 2*allLess(vec(bounds[1]+margin),u)
+             | 4*allLess(v,vec(bounds[2]-margin)) | 8*allLess(vec(bounds[3]+margin),v);
+    }
+};
+}
+#endif
+
 // Test on the unmodified incident aperture. Two hits require the usual
 // precedence graph. With zero or one, their relative order is already known.
 bool ScatteringNonConvex::FindSoleIntersection(const Beam &beam,
@@ -828,9 +877,71 @@ bool ScatteringNonConvex::FindSoleIntersection(const Beam &beam,
                                                Polygon &intersection) const
 {
     soleFacet = -1;
+    // CheckRosetteSeparators proved that the bisector of the two base
+    // centres separates every pair of arms, with their tips at the origin.
+    // On the outgoing branch require both a strictly positive aperture
+    // distance and motion away from the target. A grazing ray, a fragment
+    // touching the separator or an unverified mesh takes the usual path.
+    const bool separated = m_separatedArms && beam.location == Location::Out &&
+        beam.lastFacetId >= 0 && beam.lastFacetId < rosetteArms*facesPerArm &&
+        std::fabs(DotProduct(beam.direction, m_facets[beam.lastFacetId].ex_normal)) > 1.e-4;
+    const Point3f *origin = separated
+        ? &m_facets[(beam.lastFacetId/facesPerArm)*facesPerArm + baseFace].center
+        : nullptr;
+    const double distanceGuard = 1.e-6*m_geometryScale;
+    int lastArm = -1;
+    bool diverging = false;
+#if defined(__AVX2__) && defined(__FMA__)
+    ApertureFour groups[2];
+    const bool screen = m_separatedArms && beam.nVertices >= 3 && beam.nVertices <= 8;
+    double margin = 0.;
+    if (screen)
+    {
+        groups[0].load(beam.arr,beam.nVertices);
+        if (beam.nVertices > 4)
+            groups[1].load(beam.arr+4,beam.nVertices-4);
+        // Only reject well separated boxes. Keep the configured padding
+        // and leave all borderline decisions to the original scalar code.
+        const double setting = m_traceCpuProjectedPrefilterMargin >= 0.
+            ? m_traceCpuProjectedPrefilterMargin : CpuTraceProjectedPrefilterMargin();
+        margin = distanceGuard + (setting >= 0. ? setting : geometry_length_tolerance(m_geometryScale));
+    }
+#endif
     for (size_t i = 0; i < candidates.size; ++i)
     {
         const int facet = candidates.arr[i];
+        if (origin)
+        {
+            const int arm = facet/facesPerArm;
+            if (arm != lastArm)
+            {
+                lastArm = arm;
+                const Point3f plane = *origin - m_facets[arm*facesPerArm + baseFace].center;
+                diverging = DotProduct(beam.direction, plane) > distanceGuard;
+                for (int v = 0; diverging && v < beam.nVertices; ++v)
+                    diverging = DotProduct(beam.arr[v], plane) > distanceGuard*m_geometryScale;
+            }
+            if (diverging)
+                continue;
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (screen)
+        {
+            const int loc = beam.location == Location::In ? 0 : 1;
+            const Point3f& normal = loc ? m_facets[facet].ex_normal : m_facets[facet].in_normal;
+            const double dp = DotProduct(beam.direction,normal);
+            if (std::fabs(dp) > 1.e-4)
+            {
+                const int drop = m_facetProjectionDrop[loc][facet];
+                const double *bounds = m_facetProjectionBounds[drop][facet];
+                unsigned mask = groups[0].outside(beam.direction,normal,1./dp,drop,bounds,margin);
+                if (beam.nVertices > 4)
+                    mask &= groups[1].outside(beam.direction,normal,1./dp,drop,bounds,margin);
+                if (mask)
+                    continue;
+            }
+        }
+#endif
         if (!MayBeamIntersectFacetProjected(beam, facet))
             continue;
         Polygon hit;

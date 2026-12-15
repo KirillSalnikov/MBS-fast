@@ -72,7 +72,42 @@ struct RosetteOrderingProbe {
     static bool prepare(ScatteringNonConvex &scattering)
     {
         scattering.BuildFacetNormalCache();
+        scattering.BuildFacetVisibilityCache();
+        scattering.BuildFacetProjectionCache();
         return scattering.m_separatedArms;
+    }
+
+    static void compareHits(ScatteringNonConvex &s, int source, Point3f d, int trial)
+    {
+        const Facet& f = s.m_facets[source];
+        Beam beam;
+        beam.location = trial%2 ? Location::Out : Location::In;
+        beam.lastFacetId = source;
+        const auto sign = DotProduct(d, f.ex_normal);
+        beam.direction = ((sign < 0.) == (beam.location == Location::Out)) ? -d : d;
+        if (trial%5 == 0) {
+            beam.SetPolygon(f);
+        } else {
+            // Small, convex apertures inside the source face. Cover lengths
+            // 3..10, including both tails and the non-vectorized fallback.
+            beam.nVertices = 3 + trial%8;
+            const auto u = (f.arr[0]-f.center)*.08, v = (f.arr[1]-f.center)*.08;
+            for (int i = 0; i < beam.nVertices; ++i) {
+                const double angle = 6.283185307179586*i/beam.nVertices;
+                beam.arr[i] = f.center + u*std::cos(angle) + v*std::sin(angle);
+            }
+        }
+        IntArray ids;
+        s.FindVisibleFacets(beam, ids);
+        s.m_traceCpuProjectedPrefilterMargin = trial%3 == 0 ? 1.e-7*s.m_geometryScale : -1.;
+        int first = -1, second = -1;
+        Polygon a, b;
+        s.m_separatedArms = false;
+        const bool ref = s.FindSoleIntersection(beam, ids, first, a);
+        s.m_separatedArms = true;
+        const bool fast = s.FindSoleIntersection(beam, ids, second, b);
+        if (ref != fast || (ref && (first != second || (first >= 0 && !equal(a,b)))))
+            throw std::runtime_error("rosette changed an aperture hit");
     }
 
     static void compare(ScatteringNonConvex &scattering, Point3f dir, IntArray ids)
@@ -146,12 +181,13 @@ int main(int argc, char **argv)
                         if (ids.size >= 2) ids.size = 2 + rnd()%(ids.size - 1);
                     }
                     RosetteOrderingProbe::compare(*tracer, d, ids);
+                    RosetteOrderingProbe::compareHits(*tracer, m, d, trial);
                     ++total;
                 }
             }
         }
     }
-    std::cout << "PASS " << total << " full facet orders and " << apertures
+    std::cout << "PASS " << total << " full facet orders and hit comparisons, " << apertures
               << " aperture differences, 4 scales, separate tips and broad tips guarded\n";
     return 0;
 }

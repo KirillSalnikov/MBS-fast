@@ -30,26 +30,20 @@ public:
 	Index cap;
 	// The actual length of the value stored in this NumberlikeArray (in blocks)
 	Index len;
-	// Heap-allocated array of the blocks (can be NULL if len == 0)
+	// The usual ray path fits in two words plus the carry slot used by
+	// multiplyAdd.  Keep the original cap/len semantics, including zero.
+	// Each copy owns its backing store, even when it fits inside the object.
+private:
+	enum { localCapacity = 3 };
+	Blk local[localCapacity];
+	Blk *storage(Index n) { return n <= localCapacity ? local : new Blk[n]; }
+	void release() { if (cap > localCapacity) delete [] blk; }
+
+public:
 	Blk *blk;
-
-	// Constructs a ``zero'' NumberlikeArray with the given capacity.
-	NumberlikeArray(Index c) : cap(c), len(0) { 
-		blk = (cap > 0) ? (new Blk[cap]) : NULL;
-	}
-
-	/* Constructs a zero NumberlikeArray without allocating a backing array.
-	 * A subclass that doesn't know the needed capacity at initialization
-	 * time can use this constructor and then overwrite blk without first
-	 * deleting it. */
-	NumberlikeArray() : cap(0), len(0) {
-		blk = NULL;
-	}
-
-	// Destructor.  Note that `delete NULL' is a no-op.
-	~NumberlikeArray() {
-		delete [] blk;
-	}
+	NumberlikeArray(Index c) : cap(c), len(0), blk(storage(c)) {}
+	NumberlikeArray() : cap(0), len(0), blk(local) {}
+	~NumberlikeArray() { release(); }
 
 	/* Ensures that the array has at least the requested capacity; may
 	 * destroy the contents. */
@@ -92,39 +86,31 @@ const unsigned int NumberlikeArray<Blk>::N = 8 * sizeof(Blk);
 
 template <class Blk>
 void NumberlikeArray<Blk>::allocate(Index c) {
-	// If the requested capacity is more than the current capacity...
 	if (c > cap) {
-		// Delete the old number array
-		delete [] blk;
-		// Allocate the new array
+		Blk *next = storage(c);
+		release();
+		blk = next;
 		cap = c;
-		blk = new Blk[cap];
 	}
 }
 
 template <class Blk>
 void NumberlikeArray<Blk>::allocateAndCopy(Index c) {
-	// If the requested capacity is more than the current capacity...
 	if (c > cap) {
-		Blk *oldBlk = blk;
-		// Allocate the new number array
+		if (c > localCapacity) {
+			Blk *next = storage(c);
+			for (Index i = 0; i < len; ++i)
+				next[i] = blk[i];
+			release();
+			blk = next;
+		}
 		cap = c;
-		blk = new Blk[cap];
-		// Copy number blocks
-		Index i;
-		for (i = 0; i < len; i++)
-			blk[i] = oldBlk[i];
-		// Delete the old array
-		delete [] oldBlk;
 	}
 }
 
 template <class Blk>
 NumberlikeArray<Blk>::NumberlikeArray(const NumberlikeArray<Blk> &x)
-		: len(x.len) {
-	// Create array
-	cap = len;
-	blk = new Blk[cap];
+		: cap(x.len), len(x.len), blk(storage(x.len)) {
 	// Copy blocks
 	Index i;
 	for (i = 0; i < len; i++)
@@ -137,10 +123,8 @@ void NumberlikeArray<Blk>::operator=(const NumberlikeArray<Blk> &x) {
 	 * causes a problem */
 	if (this == &x)
 		return;
-	// Copy length
+	allocate(x.len);
 	len = x.len;
-	// Expand array if necessary
-	allocate(len);
 	// Copy number blocks
 	Index i;
 	for (i = 0; i < len; i++)
@@ -149,9 +133,7 @@ void NumberlikeArray<Blk>::operator=(const NumberlikeArray<Blk> &x) {
 
 template <class Blk>
 NumberlikeArray<Blk>::NumberlikeArray(const Blk *b, Index blen)
-		: cap(blen), len(blen) {
-	// Create array
-	blk = new Blk[cap];
+		: cap(blen), len(blen), blk(storage(blen)) {
 	// Copy blocks
 	Index i;
 	for (i = 0; i < len; i++)
