@@ -47,6 +47,37 @@ int main(){
         Require(grids.deferred.size()==1&&grids.deferred.begin()->first==std::vector<double>({101,103})&&
                 grids.deferred.begin()->second==std::vector<unsigned>(e.seeds.begin(),e.seeds.begin()+5),
                 "equal missing grids not batched in seed order");
+        // Two expensive neighbours of a failing interpolated row. Retaining
+        // their observations must never mean dropping them from the estimate.
+        e.maxCount=1048576;e.automaticJoinedRosette=true;
+        const std::vector<size_t> ids={0,1,2,3,4};
+        std::vector<int> n={32768,32768,32768,262144,262144};
+        std::vector<std::pair<size_t,double>> weights={{0,.2},{1,.4},{2,.2},{3,.1},{4,.1}};
+        auto candidate=[&](double tail,double amplitude=1.){
+            AdaptiveData d;d.levels.assign(1,Samples(8,Matrix(5)));
+            std::array<double,8> base,total;
+            for(int seed=0;seed<8;++seed){
+                total[seed]=seed%2?1.:-1.;base[seed]=amplitude*total[seed];
+                for(int i=0;i<5;++i)d.levels[0][seed][i][0]=10+
+                    total[seed]*(i<3?(amplitude-tail)/.8:tail/.2);
+            }
+            const double a=(1-std::sqrt(.5))*amplitude;
+            auto plan=ShorterBaseSupport(e,n,ids,d,weights,0,0,base,total,8*a*(2-a)/7);
+            const auto samples=WeightedLevels(d,ids,weights);
+            for(int seed=0;seed<8;++seed)
+                Require(std::abs(samples[0][seed][0][0]-10-base[seed])<1e-12,"lost retained samples");
+            return plan;
+        };
+        auto fast=candidate(-.06);
+        Require(fast.growing==std::vector<size_t>({0,1,2})&&fast.retainedGain>=1&&
+                fast.PriceFraction()==.5,"unnecessary expensive tail");
+        Require(candidate(.06).growing.empty()&&candidate(-.11).growing.empty()&&
+                candidate(-.06,.25).growing.empty(),"weakly predicted gain");
+        n[2]=131072;Require(candidate(-.06).growing.empty(),"expensive remainder");n[2]=32768;
+        e.thetaPhi[4]=16;Require(candidate(-.06).growing.empty(),"mixed phi");e.thetaPhi.clear();
+        e.automaticJoinedRosette=false;
+        Require(candidate(-.06).growing.empty()&&candidate(-.04).growing.size()==3&&
+                candidate(-.04).PriceFraction()==.70,"other geometry changed");
         std::cout<<"PASS fullauto productive singleton padding\n";return 0;
     }catch(const std::exception& ex){std::cerr<<ex.what()<<'\n';return 1;}
 }

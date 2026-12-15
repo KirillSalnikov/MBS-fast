@@ -23,6 +23,7 @@ int Doubled(const Engine& e,int n){return n>e.maxCount/2?e.maxCount:2*n;}
 struct SupportPlan {
     std::vector<size_t> growing;
     double omittedNorm=0,retainedGain=1,seconds=0;
+    double PriceFraction()const{return omittedNorm<=.05?.70:.50;}
 };
 SupportPlan ShorterBaseSupport(const Engine& e,const std::vector<int>& counts,
         const std::vector<size_t>& ids,const AdaptiveData& data,
@@ -56,7 +57,7 @@ SupportPlan ShorterBaseSupport(const Engine& e,const std::vector<int>& counts,
         }
         plan.omittedNorm+=std::sqrt(norm2/squared);
     }
-    if(plan.growing.size()<2||!(plan.omittedNorm<=.05))return {};
+    if(plan.growing.size()<2||!(plan.omittedNorm<=.10))return {};
     // Same paired-seed shrinkage model as for the original level choice.
     // total includes both the unchanged expensive rows and all corrections.
     const double alpha=1-std::sqrt(.5);
@@ -64,6 +65,19 @@ SupportPlan ShorterBaseSupport(const Engine& e,const std::vector<int>& counts,
     for(int s=0;s<8;++s)gain+=alpha*kept[s]*(2*total[s]-alpha*kept[s])/7;
     plan.retainedGain=gain/fullGain;
     if(!(plan.retainedGain>=.95)||!std::isfinite(plan.retainedGain))return {};
+    if(plan.omittedNorm>.05){
+        // A far knot can have a small, *negative* covariance with its
+        // neighbours. Doubling it as well can then lose predictive gain.
+        // Compare both schedules in the space of the same eight scrambles.
+        // The triangle inequality bounds the change in predicted RMS from
+        // freezing the expensive rows by alpha * omittedNorm (relative to
+        // the current RMS). This is a work estimate, never a stopping test.
+        if(e.go||!e.coherent||!e.automaticJoinedRosette||hi<65536||
+           plan.retainedGain<1)return {};
+        for(size_t id:plan.growing)if(counts[id]>hi/4)return {};
+        const double predicted=std::sqrt(std::max(0.,1-7*gain/squared));
+        if(!(predicted+alpha*plan.omittedNorm<=.80))return {};
+    }
     return plan;
 }
 bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
@@ -133,7 +147,7 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
         auto candidate=ShorterBaseSupport(e,current[0],evaluated,data,weights,metric.element,ratio,
                                          centered[0],total,choices[0].reduction);
         if(!candidate.growing.empty()&&price(0,candidate.growing,candidate.seconds)
-           &&candidate.seconds<=.70*choices[0].seconds){
+           &&candidate.seconds<=candidate.PriceFraction()*choices[0].seconds){
             plan=std::move(candidate);
             nodes=plan.growing;
         }
