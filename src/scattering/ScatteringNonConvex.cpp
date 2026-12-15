@@ -260,6 +260,12 @@ bool GpuTraceRuntimeEnabled()
 #endif
 
 namespace {
+// BulletRosette::Concate appends six Bullet meshes. Face 7 is the distal
+// hexagon. The pyramidal faces have their tip in vertex 2.
+constexpr int rosetteArms = 6;
+constexpr int facesPerArm = 13;
+constexpr int baseFace = 7;
+
 bool PgLikePartShadow()
 {
     const char *v = std::getenv("MBS_AGGREGATE_PART_SHADOW");
@@ -1256,6 +1262,19 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
         }
     }
 
+    const double separationMargin = 1.e-6*m_geometryScale;
+    const bool separated = m_separatedArms && facetsPerPart == facesPerArm
+        && count <= rosetteArms*facesPerArm;
+    double orderKeys[rosetteArms*facesPerArm];
+    if (separated)
+    {
+        double armDepth[rosetteArms];
+        for (int i = 0; i < rosetteArms; ++i)
+            armDepth[i] = DotProduct(m_facets[i*facesPerArm + baseFace].center, direction);
+        for (size_t i = 0; i < count; ++i)
+            orderKeys[i] = armDepth[ordered[i].facetId/facesPerArm];
+    }
+
     Point3f reference;
     const double ax = std::fabs(direction.cx);
     const double ay = std::fabs(direction.cy);
@@ -1308,53 +1327,77 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
     std::memset(indegree, 0, count*sizeof(indegree[0]));
     const double areaTolerance = geometry_area_tolerance(
         m_geometryScale);
-    bool needsReordering = false;
-    for (size_t first = 0; first < count; ++first)
-    {
-        for (size_t second = first + 1; second < count; ++second)
+    // Before constructing the complete graph, test only pairs capable
+    // of adding a backward edge. For two separated arms i and j, every
+    // non-tip vertex x of i satisfies (c_i - c_j).x > 0, and every such
+    // vertex y of j satisfies (c_i - c_j).y < 0. Here c_i is arm i's
+    // distal face center. The inequalities hold on the convex faces too,
+    // except at the common tip. If y - x = t * direction,
+    // a strictly smaller projected c_i implies t > 0. Thus the original
+    // order is already valid for that pair. Grazing and near-tied pairs
+    // retain the polygon test. On any inversion rebuild the original graph
+    // including forward edges. The order of disjoint cutouts also matters.
+    const auto scan = [&](bool probe) {
+        bool needsReordering = false;
+        for (size_t first = 0; first < count; ++first)
         {
-            if (ordered[second].depth
-                > ordered[first].maximumDepth + depthTolerance)
-                break;
-            if (facetsPerPart > 0 && facingPart[first] != 0 && facingPart[first] == facingPart[second])
-                continue;
-            Point2f overlapPoint;
-            if (!ProjectedOverlapPoint(projection(first), projection(second),
-                                       areaTolerance, overlapPoint))
-                continue;
-
-            const Point3f rayOrigin = axisU*overlapPoint.x
-                                    + axisV*overlapPoint.y;
-            const Polygon &firstFacet = m_facets[ordered[first].facetId];
-            const Polygon &secondFacet = m_facets[ordered[second].facetId];
-            const Point3f &firstNormal =
-                m_facets[ordered[first].facetId].ex_normal;
-            const Point3f &secondNormal =
-                m_facets[ordered[second].facetId].ex_normal;
-            const double firstDenominator = DotProduct(direction, firstNormal);
-            const double secondDenominator = DotProduct(direction, secondNormal);
-            if (std::fabs(firstDenominator) <= EPS_PROJECTION
-                || std::fabs(secondDenominator) <= EPS_PROJECTION)
-                continue;
-            const double firstDepth = DotProduct(
-                firstFacet.arr[0] - rayOrigin, firstNormal)/firstDenominator;
-            const double secondDepth = DotProduct(
-                secondFacet.arr[0] - rayOrigin, secondNormal)/secondDenominator;
-            if (std::fabs(firstDepth - secondDepth) <= depthTolerance)
-                continue;
-
-            const size_t before = firstDepth < secondDepth ? first : second;
-            const size_t after = firstDepth < secondDepth ? second : first;
-            needsReordering |= before > after;
-            const size_t word = after >> 6;
-            const uint64_t mask = uint64_t(1) << (after & 63);
-            if (!(precedes[before][word] & mask))
+            for (size_t second = first + 1; second < count; ++second)
             {
-                precedes[before][word] |= mask;
-                ++indegree[after];
+                if (ordered[second].depth
+                    > ordered[first].maximumDepth + depthTolerance)
+                    break;
+                if (facetsPerPart > 0 && facingPart[first] != 0 && facingPart[first] == facingPart[second])
+                    continue;
+                if (probe && facingPart[first] != 0 && facingPart[second] != 0
+                    && orderKeys[first] + separationMargin < orderKeys[second])
+                    continue;
+                Point2f overlapPoint;
+                if (!ProjectedOverlapPoint(projection(first), projection(second),
+                                           areaTolerance, overlapPoint))
+                    continue;
+
+                const Point3f rayOrigin = axisU*overlapPoint.x
+                                        + axisV*overlapPoint.y;
+                const Polygon &firstFacet = m_facets[ordered[first].facetId];
+                const Polygon &secondFacet = m_facets[ordered[second].facetId];
+                const Point3f &firstNormal =
+                    m_facets[ordered[first].facetId].ex_normal;
+                const Point3f &secondNormal =
+                    m_facets[ordered[second].facetId].ex_normal;
+                const double firstDenominator = DotProduct(direction, firstNormal);
+                const double secondDenominator = DotProduct(direction, secondNormal);
+                if (std::fabs(firstDenominator) <= EPS_PROJECTION
+                    || std::fabs(secondDenominator) <= EPS_PROJECTION)
+                    continue;
+                const double firstDepth = DotProduct(
+                    firstFacet.arr[0] - rayOrigin, firstNormal)/firstDenominator;
+                const double secondDepth = DotProduct(
+                    secondFacet.arr[0] - rayOrigin, secondNormal)/secondDenominator;
+                if (std::fabs(firstDepth - secondDepth) <= depthTolerance)
+                    continue;
+
+                const size_t before = firstDepth < secondDepth ? first : second;
+                const size_t after = firstDepth < secondDepth ? second : first;
+                if (probe)
+                {
+                    if (before > after)
+                        return true;
+                    continue;
+                }
+                needsReordering |= before > after;
+                const size_t word = after >> 6;
+                const uint64_t mask = uint64_t(1) << (after & 63);
+                if (!(precedes[before][word] & mask))
+                {
+                    precedes[before][word] |= mask;
+                    ++indegree[after];
+                }
             }
         }
-    }
+
+        return needsReordering;
+    };
+    const bool needsReordering = (!separated || scan(true)) && scan(false);
 
     // With only forward edges, the stable topological pass emits the input
     // order: once indices below i are emitted, i has no remaining predecessor.
@@ -2988,8 +3031,55 @@ void ScatteringNonConvex::BuildFacetVisibilityCache()
     m_visibilityCacheBuilt = true;
 }
 
+bool ScatteringNonConvex::CheckRosetteSeparators() const
+{
+    if (!m_particle->IsJoinedBulletRosette() || !m_particle->HasConvexComponents()
+        || m_particle->nFacetsInPart != facesPerArm
+        || m_particle->nFacets != rosetteArms*facesPerArm
+        || !(m_geometryScale > 0.0) || !std::isfinite(m_geometryScale))
+        return false;
+    const char *enabled = std::getenv("MBS_ROSETTE_PART_ORDER");
+    if (enabled && !std::strcmp(enabled, "0"))
+        return false;
+
+    // Check the actual rotated mesh once per orientation. Short, broad or
+    // displaced arms can fail the test and use the general overlap graph.
+    // These margins only decide whether to optimize. They never enter a
+    // geometric intersection, a depth sort key or a beam cutoff.
+    const double guard = 1.e-5*m_geometryScale*m_geometryScale;
+    for (int i = 0; i < rosetteArms; ++i)
+    {
+        Point3f planes[rosetteArms];
+        for (int j = 0; j < rosetteArms; ++j)
+            planes[j] = m_facets[i*facesPerArm + baseFace].center
+                      - m_facets[j*facesPerArm + baseFace].center;
+        for (int f = 0; f < facesPerArm; ++f)
+        {
+            const auto &face = m_facets[i*facesPerArm + f];
+            const bool pyramid = f == 0 || f > baseFace;
+            if (face.nVertices != (pyramid ? 3 : f == baseFace ? 6 : 4))
+                return false;
+            for (int v = 0; v < face.nVertices; ++v)
+            {
+                const Point3f &x = face.arr[v];
+                if (pyramid && v == 2)
+                {
+                    if (x.cx != 0. || x.cy != 0. || x.cz != 0.)
+                        return false;
+                    continue;
+                }
+                for (int j = 0; j < rosetteArms; ++j)
+                    if (j != i && !(DotProduct(planes[j], x) > guard))
+                        return false;
+            }
+        }
+    }
+    return true;
+}
+
 void ScatteringNonConvex::BuildFacetNormalCache()
 {
+    m_separatedArms = CheckRosetteSeparators();
     for (int locInt = 0; locInt < 2; ++locInt)
     {
         for (int facetId = 0; facetId < m_particle->nFacets; ++facetId)

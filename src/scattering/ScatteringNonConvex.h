@@ -30,6 +30,7 @@ public:
     bool ScatterLight(double beta, double gamma, const std::vector<std::vector<int>> &tracks,
                              std::vector<Beam> &scaterredBeams) override;
 private:
+    friend struct RosetteOrderingProbe;
     void SortFacets_faster(const Point3f &beamDir, IntArray &facetIDs);
     bool CutBeamByFacet(const Polygon &intersection, int facetId, Beam &beam,
                         Polygon &reachedIntersection, PolygonArray &result);
@@ -43,6 +44,8 @@ private:
     void FindVisibleFacetsForLight(IntArray &facetIDs);
     void BuildFacetVisibilityCache();
     void BuildFacetNormalCache();
+    bool CheckRosetteSeparators() const;
+    bool m_separatedArms = false;
     void BuildFacetProjectionCache();
     void CopyVisibilityCacheFrom(const ScatteringNonConvex &source);
 

@@ -469,6 +469,10 @@ endif
 -include $(DEPS)
 
 # Frozen-allocation queue probe: no adaptive accuracy decisions in the harness.
+bin/rosette_ordering_probe: tests/rosette_ordering_probe.cpp $(filter-out %/main.o,$(OBJECTS))
+	@mkdir -p bin
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(filter-out %/main.o,$(OBJECTS)) -o $@ $(LDFLAGS)
+
 bin/fullauto_queue_probe: tests/fullauto_queue_probe.cpp src/FullAuto.cpp src/FullAutoPreparation.h src/FullAutoWorkers.inc src/FullAutoPrefixCache.inc src/FullAutoAllocation.inc src/FullAutoIntegrals.inc src/FullAutoAdaptive.inc src/FullAutoCorrectionProbe.inc src/FullAutoWorkingPhi.inc src/FullAutoTuning.inc src/FullAutoGO.inc src/FullAutoPhysics.inc $(filter-out %/main.o %/FullAuto.o,$(OBJECTS))
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) $(INCLUDES) tests/fullauto_queue_probe.cpp $(filter-out %/main.o %/FullAuto.o,$(OBJECTS)) -o $@ $(LDFLAGS)
