@@ -39,6 +39,7 @@ BaseTraceFill FillRequiredBaseTraces(
     struct Group {
         size_t width=0,limit=0,attempts=0,pending=0;
         bool fresh=true,anchor=false,keepHalf=false,keepQuarter=false,checkResiduals=false;
+        bool doublingOnly=true,observedSuffix=false;
         std::set<int> residuals;
         std::vector<size_t> initial,extra;
         size_t nearby=0,partial=0,freshRows=0,missingSeeds=0;
@@ -60,6 +61,7 @@ BaseTraceFill FillRequiredBaseTraces(
         g.anchor=g.anchor||fresh;
         g.fresh=g.fresh&&fresh&&(!restoring||!work.HasStartedTrace(depth,end,e.theta[id]));
         g.keepHalf=g.keepHalf||(e.extendCutoffChild&&end>=1024&&2LL*current[0][id]==end);
+        g.doublingOnly=g.doublingOnly&&2LL*current[0][id]==end;
         g.keepQuarter=g.keepQuarter||(e.extendCutoffChild&&end>=2048&&4LL*current[0][id]==end);
         g.residuals.insert(residual?residual->front()[id]:0);
         if(residual)g.initial.push_back(id);
@@ -154,7 +156,15 @@ BaseTraceFill FillRequiredBaseTraces(
             auto& g=entry.second;
             if(largeRound&&(!g.fresh||g.width>16))continue;
             if(!g.anchor||g.limit>=48||g.width>=48||g.attempts>=512)continue;
-            const auto estimated=work.NearbyTraceWidth(depth,entry.first,g.width);
+            auto estimated=work.NearbyTraceWidth(depth,entry.first,g.width);
+            // A previously measured larger second half can be the only
+            // observation left on this producer count. Reuse its capacity
+            // only for a fresh doubling. All extras still need the exact
+            // prior prefixes, unchanged job count and a separate cost win.
+            if(!estimated&&!g.limit&&g.fresh&&g.keepHalf&&g.doublingOnly){
+                estimated=work.ObservedSuffixWidth(depth,entry.first,g.width);
+                g.observedSuffix=estimated>g.width;
+            }
             if(estimated<=std::max(g.width,g.limit))continue;
             g.limit=estimated;g.checkResiduals=false;room=true;
         }
@@ -306,6 +316,7 @@ BaseTraceFill FillRequiredBaseTraces(
            <<",\"selected_before\":"<<g.width<<",\"capacity\":"<<g.limit
            <<",\"large_round\":"<<(largeRound?"true":"false")
            <<",\"nearby_count_rows\":"<<g.nearby
+           <<",\"measured_suffix_width\":"<<(g.observedSuffix?"true":"false")
            <<",\"partial_rows_added\":"<<g.partial<<",\"missing_row_seeds\":"<<g.missingSeeds
            <<",\"partial_coverage\":"<<(g.fresh?"false":"true")
            <<",\"different_cached_residual_rows\":"<<mixed

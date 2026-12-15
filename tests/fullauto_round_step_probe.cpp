@@ -592,6 +592,30 @@ void RequiredBaseTraces(const std::string& root){
         j.preparationThreads=threads;j.pipelineChunks=8;add(j,true);
     };
     auto capacity=[&](){return AdditionalWork(e,e.seeds.data()).SpareTraceWidth(14,2048,2);};
+    {
+        e.dispatchThreads=16;
+        auto observed=[&](){return AdditionalWork(e,e.seeds.data()).ObservedSuffixWidth(14,2048,3);};
+        for(size_t k=0;k<4;++k){wide(k,16,false,false);wide(k+4,16,false,true);}
+        Require(!observed(),"disjoint suffix scrambles provided a width");
+        for(size_t k=0;k<3;++k)wide(k,16,false,true);
+        wide(3,15,false,true);
+        Require(!observed(),"three common seeds and a different producer count gave a width");
+        wide(3,16,false,true);
+        Require(observed()==12,"lost the measured wide suffix on the new CPU placement");
+        AdditionalWork timing(e,e.seeds.data());
+        Require(!timing.ObservedSuffixWidth(14,4096,3)&&!timing.ObservedSuffixWidth(16,2048,3)&&
+                !timing.ObservedSuffixWidth(14,2048,12),"different suffix length, depth or full width accepted");
+        e.extendCutoffChild=false;
+        Require(!observed(),"used suffix samples with cutoff extension disabled");
+        e.extendCutoffChild=true;
+        for(size_t k=0;k<4;++k){
+            Job j;e.SetSampling(j,1024,e.seeds[k],14,{e.theta[0],e.theta[2]},false);
+            j.executionHash=Hash(recipe+" staged-fast-child-v1");j.offset=j.count;
+            j.seconds=j.traceSeconds=j.processingSeconds=120.;j.preparedWaitSeconds=8.;
+            j.diffractionSeconds=112.;j.preparationThreads=16;j.pipelineChunks=8;add(j,true);
+        }
+        Require(!observed(),"saturated narrow packet did not veto wider packets");
+    }
     e.dispatchThreads=4;
     for(size_t k=0;k<4;++k){wide(k,4,false,false);wide(k+4,4,false,true);}
     Require(capacity()==8,"mixed disjoint scrambles across windows");

@@ -420,6 +420,40 @@ public:
             width=std::min(width,capacity(3,legs.correction));
         return width;
     }
+    // After the CPU placement has changed we may already have a successful
+    // wide suffix, but no narrow calibration on that placement. Stay strictly
+    // inside an observed width on both pruned legs. This is a conservative
+    // fallback, never a cross-device or cross-prefix extrapolation.
+    size_t ObservedSuffixWidth(int depth,int count,size_t occupied)const{
+        if(!occupied||occupied>32||count<2048||count>e.orientationBlock||
+           count%16||!e.extendCutoffChild||!e.dispatchThreads)return 0;
+        const auto f=profiles.find(Depth{depth,0,1}),b=profiles.find(Depth{depth,0,3});
+        if(f==profiles.end()||b==profiles.end())return 0;
+        const auto& fast=f->second.secondHalf.samples;
+        const auto& balanced=b->second.secondHalf.samples;
+        const auto x=fast.find(count/2),y=balanced.find(count/16);
+        if(x==fast.end()||y==balanced.end())return 0;
+        size_t ceiling=48,best=0;
+        for(const auto* observations:{&x->second,&y->second}){
+            for(const auto& item:*observations){
+                const auto& s=item.second;
+                if(item.first<2||s.seconds<1.||!PacketRate::Replicated(s.seeds))continue;
+                if(item.first<=occupied&&s.waiting<.50*s.seconds)return 0;
+                if(s.waiting<.15*s.seconds)ceiling=std::min(ceiling,item.first/2);
+            }
+        }
+        for(const auto& item:x->second){
+            const auto width=item.first;
+            if(width<8||width>128||width*3/4<=occupied)continue;
+            const auto match=y->second.find(width);
+            if(match==y->second.end())continue;
+            const auto& a=item.second;const auto& c=match->second;
+            if(std::min(a.seconds,c.seconds)<1.||!PacketRate::Replicated(a.seeds&c.seeds)||
+               a.waiting<.15*a.seconds||c.waiting<.15*c.seconds)continue;
+            best=std::max(best,width*3/4);
+        }
+        return std::min(best,ceiling);
+    }
     // A long prefix may be the first job of that length even after many
     // cheaper observations on the same worker. Interpolate throughput only
     // within one Sobol window kind. The two counts must bracket or approach
