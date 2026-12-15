@@ -839,6 +839,9 @@ int RunAdaptive(Engine& e){
             Atomic(e.root+"/initial_calibration.json",Read(e.root+"/calibration.json"));
             try{e.Calibrate(WorkingGrid(e,ids),true,false,true);if(!e.VerifyMirror(WorkingGrid(e,ids))){e.SetMirror(false);e.Calibrate(WorkingGrid(e,ids),true,false,true);}}
             catch(const std::exception& error){if(!e.RecoverUnsupportedControls(error,WorkingGrid(e,ids),true))throw;}}
+        // Only the startup re-check above may narrow its candidates; a later
+        // re-calibration (mirror, cutoff audit, control fallback) searches all.
+        e.phiFloorEvidence=Engine::PhiFloorEvidence();
         // On small grids startup, matrix assembly and tracing dominate. The
         // measured regressions do not justify grouping there; retain a
         // common budget. Explicit 'on' remains available for experiments.

@@ -63,6 +63,12 @@ void CompleteNative(Job& j) {
     }
     if(j.pairedDepth){const auto path=j.folder+"/result/result_depth"+Number(j.pairedDepth)+"_integrals_revision.txt";
         if(Exists(path))integrals<<path<<' '<<FileHash(path)<<'\n';}
+    // --phi-subrules outputs enter the same receipt: a split read later is
+    // checked like the request's own files (ValidateStoredJob).
+    for(int rule:j.phiSubrules){const auto stem=j.folder+"/result/phi_"+std::to_string(rule)+"/result";
+        for(const char* suffix:{".dat","_integrals.tsv","_analytic_facets.tsv"}){
+            if(std::string(suffix)=="_analytic_facets.tsv"&&!controls)continue;
+            integrals<<stem+suffix<<' '<<FileHash(stem+suffix)<<'\n';}}
     AppendNativePrefixIntegrity(j,integrals);
     Atomic(j.folder+"/integral_outputs.fnv",integrals.str());
     rememberManifest(integrals.str());remember(j.folder+"/integral_outputs.fnv",Hash(integrals.str()));
