@@ -251,6 +251,51 @@ void RequiredBaseTraces(const std::string& root){
             "extra trace launched or indivisible cost allowance exceeded");
     std::vector<std::pair<double,std::vector<size_t>>> rank;
     for(size_t i=2;i<32;++i)rank.push_back({1.,{i}});
+    // Two short, wide packets are independent of the two-row 2048 trace.
+    // Keep the 128-row native bound while permitting 128 rows in total.
+    {
+        const auto oldTheta=e.theta;
+        auto many=ids;
+        while(many.size()<286){
+            many.push_back(many.size());
+            e.theta.push_back(150+.1*e.theta.size());
+        }
+        for(int test=0;test<8;++test){
+            const size_t total=test==1?256:test==2?255:128;
+            auto prior=base,goal=wanted,need=required,plan=initial;
+            for(auto* grid:{&prior,&goal,&need,&plan})
+                for(auto& row:*grid)row.resize(many.size(),256);
+            for(size_t i=0;i<total-2;++i){
+                const int n=i%2?512:1024;
+                prior[0][i+32]=n/2;
+                plan[0][i+32]=need[0][i+32]=goal[0][i+32]=n;
+            }
+            if(test==3)plan[0][3]=2048; // A scramble already exists.
+            const auto saved=plan;
+            auto p=start;
+            if(test==4)p.profiled=false;
+            auto guarded=[&](const Budgets& b){
+                auto v=start;
+                if(b[0][0]==prior[0][0]){
+                    v.seconds=test==5?1.:100.;
+                    if(test==6)v.profiled=false;
+                }else if(b!=saved){
+                    v.seconds+=10.;
+                    if(test==7)++v.jobs;
+                }
+                return v;
+            };
+            const auto fill=FillRequiredBaseTraces(e,work,prior,goal,need,nullptr,depths,many,
+                rank,{0,1,4},plan,p,guarded,1800.);
+            if(test==0||test==2){
+                Require(fill.rows==(test?1:6)&&p.jobs==start.jobs&&plan[1]==prior[1]&&
+                    plan[0][4]==1024&&std::equal(plan[0].begin()+32,plan[0].end(),saved[0].begin()+32)&&
+                    fill.windows.find("\"large_round\":true")!=std::string::npos,
+                    "unrelated short windows crowded out a narrow trace");
+            }else Require(!fill.rows&&plan==saved,"unsafe large-round fill");
+        }
+        e.theta=oldTheta;
+    }
     auto verify=[&](int test){
         auto proposal=initial;auto price=start;
         e.productivePadding=test!=1;e.sharedMeans=test!=2;e.depthSharing=test==3;
@@ -528,7 +573,7 @@ void RequiredBaseTraces(const std::string& root){
         Budgets direct;
         // The first eight requests fit the measured width. The next ten
         // must never displace them, even if the full proposal fails pricing.
-        for(int test:{0,2,1,3,4,5}){
+        for(int test:{0,6,1,2,3,4,5,7,8,9}){
             auto proposal=prior;
             proposal[0][27]=proposal[0][28]=2048;
             auto forecast=[&](const Budgets& b){
@@ -536,7 +581,14 @@ void RequiredBaseTraces(const std::string& root){
                 const auto n=std::count(b[0].begin(),b[0].end(),2048);
                 const bool attached=b[0][27]==2048;
                 q.jobs=8;
-                q.seconds=attached?1100.+n*5.:400.+n*(test==2?5.:20.);
+                q.seconds=attached?1100.+n*5.:400.+n*(test==2||test>=6?5.:20.);
+                // With a large common setup (case 2), subtracting two
+                // standalone prices leaves only the per-angle cost. The
+                // last ten rows alone must still pay that setup again.
+                if(!attached&&test==6)q.seconds=n*5.;
+                if(!attached&&test==7&&n==10)q.seconds=60.;
+                if(!attached&&test==8&&n==18)q.seconds=110.;
+                if(!attached&&test==9&&n==10)q.profiled=false;
                 if(test==3&&n>10)++q.jobs;
                 if(test==4&&!attached)q.profiled=false;
                 if(test==5&&n>10)q.seconds=2000.;
@@ -547,8 +599,8 @@ void RequiredBaseTraces(const std::string& root){
                 rank,{0,1,3,4,27,28},proposal,price,forecast,1800.,test==0);
             // Recovery additionally filters in-progress children on this
             // fixture. Compare the row IDs only between fresh forecasts.
-            if(test==2)direct=proposal;
-            if(test!=1)Require(result.rows==8&&(!test||proposal==direct),"invalid neighboring fill case "+
+            if(test==6)direct=proposal;
+            if(test!=1&&test!=2)Require(result.rows==8&&(!test||proposal==direct),"invalid neighboring fill case "+
                 Number(test)+" rows "+Number(result.rows));
             else{
                 Require(result.rows==18&&result.windows.find("\"nearby_count_rows\":10")!=std::string::npos,

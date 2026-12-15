@@ -49,7 +49,7 @@ BaseTraceFill FillRequiredBaseTraces(
     for(size_t id:ids){
         const int end=selected[0][id];
         if(end<=current[0][id])continue;
-        if(++total>=128)return result;
+        if(++total>=256)return result;
         if(end<512||end>e.orientationBlock)continue;
         auto& g=groups[end];++g.width;
         // One entirely new row already needs every scramble. Another
@@ -65,10 +65,19 @@ BaseTraceFill FillRequiredBaseTraces(
         if(residual)g.initial.push_back(id);
     }
     if(groups.empty())return result;
+    // The union limit belongs to a single native Sobol window. In particular,
+    // 64 + 57 rows on short prefixes must not disqualify a 4-row and a 3-row
+    // packet on two longer prefixes. For a large round, only fill untouched,
+    // measured narrow windows. Bound both the added work and the final total.
+    const bool largeRound=total>=128;
+    if(largeRound&&(!price.profiled||groups.size()<2))return result;
+    const size_t rowLimit=largeRound?std::min(size_t(256),total+96):128;
     for(auto& group:groups){
         auto& g=group.second;
+        if(largeRound&&(!g.fresh||g.width>16))continue;
         if(!g.anchor||(restoring&&!g.fresh))continue;
         g.limit=work.SpareTraceWidth(depth,group.first,g.width);
+        if(largeRound)g.limit=std::min(size_t(48),g.limit);
         // Even a worst-case cover of one prior source per angle fits
         // the bounded rosette union used in CutoffWindowSource.
         if(g.keepHalf)g.limit=std::min(g.limit,size_t(128));
@@ -83,7 +92,7 @@ BaseTraceFill FillRequiredBaseTraces(
     std::set<size_t> reserved;
     auto admit=[&](bool mixed,bool fresh,bool partial){
         for(const auto& item:rank){
-            if(total>=128)break;
+            if(total>=rowLimit)break;
             if(item.second.size()!=1)continue;
             const auto id=item.second.front();
             if(coupled.count(id)||reserved.count(id))continue;
@@ -122,13 +131,13 @@ BaseTraceFill FillRequiredBaseTraces(
     // when several Sobol windows have to share the same latency allowance.
     auto collect=[&](bool partial){
         for(bool fresh:{true,false}){
-            if(!fresh&&(restoring||total>=128))break;
+            if(!fresh&&(restoring||total>=rowLimit))break;
             admit(false,fresh,partial);
             bool additional=false;
             for(auto& entry:groups){
                 auto& g=entry.second;
                 if(g.fresh!=fresh)continue;
-                if(!g.checkResiduals||total>=128||g.width+g.pending>=g.limit||g.attempts>=512)continue;
+                if(!g.checkResiduals||total>=rowLimit||g.width+g.pending>=g.limit||g.attempts>=512)continue;
                 g.checkResiduals=std::all_of(g.initial.begin(),g.initial.end(),storedResidual);
                 additional=additional||g.checkResiduals;
             }
@@ -139,10 +148,11 @@ BaseTraceFill FillRequiredBaseTraces(
     const size_t direct=rankedExtras.size();
     // Reserve all original rows, even those in a different window. A wider
     // early window must never crowd out a later group at the latency cap.
-    if(!restoring&&price.profiled&&total<128){
+    if(!restoring&&price.profiled&&total<rowLimit){
         bool room=false;
         for(auto& entry:groups){
             auto& g=entry.second;
+            if(largeRound&&(!g.fresh||g.width>16))continue;
             if(!g.anchor||g.limit>=48||g.width>=48||g.attempts>=512)continue;
             const auto estimated=work.NearbyTraceWidth(depth,entry.first,g.width);
             if(estimated<=std::max(g.width,g.limit))continue;
@@ -157,7 +167,7 @@ BaseTraceFill FillRequiredBaseTraces(
     // another requested row. Leave pending recovery jobs unmodified. On a
     // new round append such rows last, never displacing a full-seed row.
     const size_t regular=rankedExtras.size();
-    if(!restoring&&price.profiled&&total<128){
+    if(!largeRound&&!restoring&&price.profiled&&total<rowLimit){
         bool room=false;
         for(auto& step:groups){
             auto& g=step.second;
@@ -213,16 +223,29 @@ BaseTraceFill FillRequiredBaseTraces(
         if(lo>direct){
             // Compare against the same union of rows performed separately.
             // Do not count savings from a trace already shared by prior rows.
-            auto separate=[&](size_t end){
+            auto separate=[&](size_t start,size_t end){
                 auto extras=current;
-                for(size_t i=0;i<end;++i)extras[0][rankedExtras[i].second]=rankedExtras[i].first;
+                for(size_t i=start;i<end;++i)extras[0][rankedExtras[i].second]=rankedExtras[i].first;
                 return quote(extras);
             };
-            const auto old=direct?separate(direct):WorkForecast{};
-            const auto all=separate(lo);
+            const auto old=direct?separate(0,direct):WorkForecast{};
+            const auto all=separate(0,lo);
             const double marginal=all.seconds-old.seconds;
-            if(!old.profiled||!all.profiled||!std::isfinite(marginal)||!(marginal>0.)||
-               !(after.seconds-primary.seconds<.80*marginal)){
+            bool worth=old.profiled&&all.profiled&&std::isfinite(marginal)&&marginal>0.&&
+                       after.seconds-primary.seconds<.80*marginal;
+            // Subtracting two quotes on the same Sobol interval cancels
+            // the trace common to both. The first rows have already been
+            // admitted. Deferring the additional rows would incur that
+            // trace again. Price the deferred rows on their own AND require
+            // the complete extension to beat a single separate union.
+            if(!worth&&direct&&old.profiled&&all.profiled&&old.jobs&&all.jobs&&
+               std::isfinite(marginal)&&all.seconds>0.&&old.seconds>0.&&
+               after.seconds-before.seconds<.80*all.seconds){
+                const auto deferred=separate(direct,lo);
+                worth=deferred.profiled&&deferred.jobs&&std::isfinite(deferred.seconds)&&
+                      deferred.seconds>0.&&after.seconds-primary.seconds<.80*deferred.seconds;
+            }
+            if(!worth){
                 lo=direct;after=primary;
             }
         }
@@ -250,6 +273,15 @@ BaseTraceFill FillRequiredBaseTraces(
         }
     }
     if(!lo)return {};
+    if(largeRound){
+        // A wide, expensive GPU job in a different window must not subsidise
+        // an uneconomic extension through the round-wide latency allowance.
+        auto extra=current;
+        for(size_t i=0;i<lo;++i)extra[0][rankedExtras[i].second]=rankedExtras[i].first;
+        const auto alone=quote(extra);
+        if(!alone.profiled||!alone.jobs||!(alone.seconds>0.)||!std::isfinite(alone.seconds)||
+           !(after.seconds-before.seconds<.80*alone.seconds))return {};
+    }
     candidate=selected;
     for(size_t i=0;i<lo;++i){
         const auto& row=rankedExtras[i];
@@ -272,6 +304,7 @@ BaseTraceFill FillRequiredBaseTraces(
         if(residual)for(auto id:g.extra)mixed+=!g.residuals.count(residual->front()[id]);
         log<<"{\"depth\":"<<depth<<",\"phi\":"<<e.phi<<",\"count\":"<<entry.first
            <<",\"selected_before\":"<<g.width<<",\"capacity\":"<<g.limit
+           <<",\"large_round\":"<<(largeRound?"true":"false")
            <<",\"nearby_count_rows\":"<<g.nearby
            <<",\"partial_rows_added\":"<<g.partial<<",\"missing_row_seeds\":"<<g.missingSeeds
            <<",\"partial_coverage\":"<<(g.fresh?"false":"true")
