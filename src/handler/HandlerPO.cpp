@@ -1838,11 +1838,17 @@ void HandlerPO::PrepareBeams(ReturnedBeams &beams, double sinZenith, PreparedOri
     out.beams.clear();out.beams.resize(beams.size());
     out.integralRays.clear();out.sinZenith=sinZenith;out.extinctionOt=0;
     std::vector<double> energy(beams.size(),0.);
+    // The usual optical theorem needs only Im(S00) and Im(S11). Compute
+    // both while a prepared ray is hot, but fold them separately in DFS
+    // order. The legacy phase rotation needs both complex components.
+    const bool runOt=beams.shareTeam && m_otPingDistance==0.;
+    std::vector<ForwardRay> forward(runOt ? beams.size() : 0);
     std::vector<PreparationSlice> slices(lanes);
     auto run=[&](size_t lane){
         const auto start=beams.profileRoots?CpuTraceSchedule::ThreadCpuSeconds():-1.;
         auto& slice=slices[lane];
         slice.first=beams.size()*lane/lanes;slice.energy=energy.data();
+        slice.forward=runOt?forward.data():nullptr;
         ReturnedSlice portion{beams,slice.first,beams.size()*(lane+1)/lanes};
         if(lane){
             auto paths=m_scattering->OpticalPathWorker();
@@ -1857,17 +1863,22 @@ void HandlerPO::PrepareBeams(ReturnedBeams &beams, double sinZenith, PreparedOri
     m_isBadBeam=slices.back().lastBad;
     size_t kept=0;
     double sum=0.;
+    double t00=0.,t11=0.;
     for(auto& part:slices){
         m_nBadBeams+=part.bad;
         if(part.first)beams.prepareHelperCpuSeconds+=part.cpu;
         for(size_t i=part.first;i<part.first+part.kept;++i){
             if(!out.beams[i].isExternal)sum+=energy[i]*sinZenith;
+            if(runOt){t00+=forward[i].a00;t11+=forward[i].a11;}
             if(kept!=i)out.beams[kept]=std::move(out.beams[i]);
             ++kept;
         }
     }
     out.beams.resize(kept);
-    out.extinctionOt=ComputeForwardExtinctionOt(out);
+    if(runOt){
+        const double t=m_wavelength*(t00+t11)*sinZenith;
+        out.extinctionOt=std::isfinite(t)?t:0.;
+    }else out.extinctionOt=ComputeForwardExtinctionOt(out);
     m_extinctionCrossSectionOt+=out.extinctionOt;
     m_hasExtinctionOt=true;m_outputEnergy+=sum;
     m_beamCutoffStatistics->prepareCalls.fetch_add(1,std::memory_order_relaxed);
@@ -1928,6 +1939,7 @@ void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrienta
 
     // Pass 2: prepare beams, skip negligible ones
     double localEnergy = 0;
+    std::vector<int> track;
     for (Beam &beam : beams)
     {
         if (isBackScatteringConusEnabled && beam.direction.cz < backScatteringConus)
@@ -1939,9 +1951,11 @@ void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrienta
 
         const bool hasInternalPath =
             m_hasAbsorption && HasInternalOpticalPath(beam);
-        std::vector<int> track;
         if (hasInternalPath)
+        {
+            track.clear(); // RecoverTrack appends. Reuse this lane's capacity.
             Tracks::RecoverTrack(beam, m_particle->nFacets, track);
+        }
 
         const bool useCentroid = batchCentroid && hasInternalPath
             && (m_absorptionPointCount == 1 || beam.nVertices <= 0);
@@ -2091,6 +2105,13 @@ void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrienta
         {
             pb.fallback = std::make_shared<PreparedBeamFallback>(beam, info);
         }
+        if(slice && slice->forward){
+            complex a00,a11;
+            if(ForwardDiagonalOt(pb,a00,a11)){
+                auto &t=slice->forward[slice->first+slice->kept-1];
+                t.a00=imag(a00);t.a11=imag(a11);
+            }
+        }
     }
 
     if(slice){
@@ -2127,18 +2148,8 @@ double HandlerPO::ComputeForwardExtinctionOt(
     return ForwardExtinctionOt<false>(prepared, 0, nullptr);
 }
 
-template<bool Paired>
-double HandlerPO::ForwardExtinctionOt(
-    const PreparedOrientation &prepared, int lowerDepth,
-    double *lowerExtinction) const
+bool HandlerPO::ForwardDiagonalOt(const PreparedBeam &pb, complex &a00, complex &a11) const
 {
-    complex f00(0.0, 0.0), f01(0.0, 0.0);
-    complex f10(0.0, 0.0), f11(0.0, 0.0);
-    // Lower-depth subset sums (Paired only). Each beam adds exactly the
-    // same term as to f00/f11, in the same order as a separate pass over
-    // the subset would (PairedDepthSelect::Lower keeps the upper order).
-    complex l00(0.0, 0.0), l11(0.0, 0.0);
-
     const double cos_t = 1.0;
     const double cp = 1.0;
     const double sp = 0.0;
@@ -2149,187 +2160,182 @@ double HandlerPO::ForwardExtinctionOt(
     const double vfy = 1.0;
     const double vfz = 0.0;
 
-    for (const PreparedBeam &pb : prepared.beams)
+    if (m_otPhaseAverage && !pb.isExternal)
+        return false;
+    if (!pb.edgeData.valid && pb.fallback)
     {
-        if (m_otPhaseAverage && !pb.isExternal)
-            continue;
-        const bool inLower = Paired
-            && (pb.nActs <= lowerDepth || pb.isExternal);
-        if (!pb.edgeData.valid && pb.fallback)
-        {
-            const matrixC amplitude = ApplyPreparedFallback(
-                pb, Point3d(dx, dy, dz), Point3d(vfx, vfy, vfz));
-            const double reference = pb.isExternal
-                ? pb.opticalPath : m_otFarReferencePath;
-            const complex phase = exp_im(-m_waveIndex * reference);
-            const complex a00 = amplitude[0][0] * phase;
-            const complex a11 = amplitude[1][1] * phase;
-            f00 += a00;
-            f11 += a11;
-            if (Paired && inLower)
-            {
-                l00 += a00;
-                l11 += a11;
-            }
-            continue;
-        }
-        if (!pb.edgeData.valid
-            || pb.edgeData.nVertices <= 0
-            || pb.edgeData.nVertices >= BeamEdgeData::MAX_EDGES)
-            continue;
+        const matrixC amplitude = ApplyPreparedFallback(
+            pb, Point3d(dx, dy, dz), Point3d(vfx, vfy, vfz));
+        const double reference = pb.isExternal
+            ? pb.opticalPath : m_otFarReferencePath;
+        const complex phase = exp_im(-m_waveIndex * reference);
+        a00 = amplitude[0][0] * phase;
+        a11 = amplitude[1][1] * phase;
+        return true;
+    }
+    if (!pb.edgeData.valid
+        || pb.edgeData.nVertices <= 0
+        || pb.edgeData.nVertices >= BeamEdgeData::MAX_EDGES)
+        return false;
 
-        ThetaCoeffs tc;
-        precompute_theta_coeffs(
+    ThetaCoeffs tc;
+    precompute_theta_coeffs(
+        pb.edgeData.x, pb.edgeData.y, pb.edgeData.nVertices,
+        pb.horAx, pb.horAy, pb.horAz,
+        pb.verAx, pb.verAy, pb.verAz,
+        pb.bdx, pb.bdy, pb.bdz,
+        pb.cenx, pb.ceny, pb.cenz,
+        cp, sp, m_waveIndex,
+        pb.pNTx, pb.pNTy, pb.pNTz,
+        pb.pNPx, pb.pNPy, pb.pNPz,
+        pb.pnxDTx, pb.pnxDTy, pb.pnxDTz,
+        pb.pnxDPx, pb.pnxDPy, pb.pnxDPz,
+        tc);
+
+    const double A = cos_t * tc.a_cos + tc.a0;
+    const double B = cos_t * tc.b_cos + tc.b0;
+    const double absA = std::fabs(A);
+    const double absB = std::fabs(B);
+
+    complex fresnel;
+    double smallPhaseReal = 0.0, smallPhaseImag = 0.0;
+    if (small_phase_polygon_factor(
             pb.edgeData.x, pb.edgeData.y, pb.edgeData.nVertices,
-            pb.horAx, pb.horAy, pb.horAz,
-            pb.verAx, pb.verAy, pb.verAz,
-            pb.bdx, pb.bdy, pb.bdz,
-            pb.cenx, pb.ceny, pb.cenz,
-            cp, sp, m_waveIndex,
-            pb.pNTx, pb.pNTy, pb.pNTz,
-            pb.pNPx, pb.pNPy, pb.pNPz,
-            pb.pnxDTx, pb.pnxDTy, pb.pnxDTz,
-            pb.pnxDPx, pb.pnxDPy, pb.pnxDPz,
-            tc);
+            A, B, m_waveIndex, smallPhaseReal, smallPhaseImag))
+    {
+        const complex areaLimit =
+            (m_legacySign ? m_invComplWave : -m_invComplWave) * pb.beam_area;
+        fresnel = apply_small_phase_factor(
+            areaLimit, smallPhaseReal, smallPhaseImag);
+    }
+    else
+    {
+        const int nv = tc.nv;
+        if (nv <= 0)
+            return false;
+        // The validated aperture has fewer than MAX_EDGES vertices.
+        double phases[BeamEdgeData::MAX_EDGES], vc[BeamEdgeData::MAX_EDGES], vs[BeamEdgeData::MAX_EDGES];
+        for (int v = 0; v < nv; ++v)
+            phases[v] = cos_t * tc.pcos[v] + tc.p0[v];
+        for (int v = 0; v < nv; ++v)
+            fast_sincos(phases[v], vs[v], vc[v]);
 
-        const double A = cos_t * tc.a_cos + tc.a0;
-        const double B = cos_t * tc.b_cos + tc.b0;
-        const double absA = std::fabs(A);
-        const double absB = std::fabs(B);
-
-        complex fresnel;
-        double smallPhaseReal = 0.0, smallPhaseImag = 0.0;
-        if (small_phase_polygon_factor(
-                pb.edgeData.x, pb.edgeData.y, pb.edgeData.nVertices,
-                A, B, m_waveIndex, smallPhaseReal, smallPhaseImag))
+        double sr = 0.0, si = 0.0;
+        if (absB > absA)
         {
-            const complex areaLimit =
-                (m_legacySign ? m_invComplWave : -m_invComplWave) * pb.beam_area;
-            fresnel = apply_small_phase_factor(
-                areaLimit, smallPhaseReal, smallPhaseImag);
+            for (int e = 0; e < nv; ++e)
+            {
+                if (!pb.edgeData.edge_valid_x[e])
+                    continue;
+                int en = (e + 1 < nv) ? e + 1 : 0;
+                double Ci = A + pb.edgeData.slope_yx[e] * B;
+                double absCi = std::fabs(Ci);
+                double inv = (absCi > m_eps1) ? 1.0 / Ci : 0.0;
+                sr += (vc[en] - vc[e]) * inv;
+                si += (vs[en] - vs[e]) * inv;
+                if (__builtin_expect(absCi <= m_eps1, 0))
+                {
+                    add_stable_edge_quotient(
+                        vc[e], vs[e],
+                        pb.edgeData.x[en]-pb.edgeData.x[e],
+                        Ci, m_waveIndex, sr, si);
+                }
+            }
+            if (std::fabs(B) <= m_eps1)
+                return false;
+            sr /= B;
+            si /= B;
         }
         else
         {
-            const int nv = tc.nv;
-            if (nv <= 0)
-                continue;
-            // The validated aperture has fewer than MAX_EDGES vertices.
-            double phases[BeamEdgeData::MAX_EDGES], vc[BeamEdgeData::MAX_EDGES], vs[BeamEdgeData::MAX_EDGES];
-            for (int v = 0; v < nv; ++v)
-                phases[v] = cos_t * tc.pcos[v] + tc.p0[v];
-            for (int v = 0; v < nv; ++v)
-                fast_sincos(phases[v], vs[v], vc[v]);
-
-            double sr = 0.0, si = 0.0;
-            if (absB > absA)
+            for (int e = 0; e < nv; ++e)
             {
-                for (int e = 0; e < nv; ++e)
-                {
-                    if (!pb.edgeData.edge_valid_x[e])
-                        continue;
-                    int en = (e + 1 < nv) ? e + 1 : 0;
-                    double Ci = A + pb.edgeData.slope_yx[e] * B;
-                    double absCi = std::fabs(Ci);
-                    double inv = (absCi > m_eps1) ? 1.0 / Ci : 0.0;
-                    sr += (vc[en] - vc[e]) * inv;
-                    si += (vs[en] - vs[e]) * inv;
-                    if (__builtin_expect(absCi <= m_eps1, 0))
-                    {
-                        add_stable_edge_quotient(
-                            vc[e], vs[e],
-                            pb.edgeData.x[en]-pb.edgeData.x[e],
-                            Ci, m_waveIndex, sr, si);
-                    }
-                }
-                if (std::fabs(B) <= m_eps1)
+                if (!pb.edgeData.edge_valid_y[e])
                     continue;
-                sr /= B;
-                si /= B;
-            }
-            else
-            {
-                for (int e = 0; e < nv; ++e)
+                int en = (e + 1 < nv) ? e + 1 : 0;
+                double Ei = A * pb.edgeData.slope_xy[e] + B;
+                double absEi = std::fabs(Ei);
+                double inv = (absEi > m_eps1) ? 1.0 / Ei : 0.0;
+                sr += (vc[en] - vc[e]) * inv;
+                si += (vs[en] - vs[e]) * inv;
+                if (__builtin_expect(absEi <= m_eps1, 0))
                 {
-                    if (!pb.edgeData.edge_valid_y[e])
-                        continue;
-                    int en = (e + 1 < nv) ? e + 1 : 0;
-                    double Ei = A * pb.edgeData.slope_xy[e] + B;
-                    double absEi = std::fabs(Ei);
-                    double inv = (absEi > m_eps1) ? 1.0 / Ei : 0.0;
-                    sr += (vc[en] - vc[e]) * inv;
-                    si += (vs[en] - vs[e]) * inv;
-                    if (__builtin_expect(absEi <= m_eps1, 0))
-                    {
-                        add_stable_edge_quotient(
-                            vc[e], vs[e],
-                            pb.edgeData.y[en]-pb.edgeData.y[e],
-                            Ei, m_waveIndex, sr, si);
-                    }
+                    add_stable_edge_quotient(
+                        vc[e], vs[e],
+                        pb.edgeData.y[en]-pb.edgeData.y[e],
+                        Ei, m_waveIndex, sr, si);
                 }
-                if (std::fabs(A) <= m_eps1)
-                    continue;
-                double invNegA = -1.0 / A;
-                sr *= invNegA;
-                si *= invNegA;
             }
-            fresnel = m_complWave * complex(sr, si);
+            if (std::fabs(A) <= m_eps1)
+                return false;
+            double invNegA = -1.0 / A;
+            sr *= invNegA;
+            si *= invNegA;
         }
-        if (std::isnan(real(fresnel)))
-            continue;
+        fresnel = m_complWave * complex(sr, si);
+    }
+    if (std::isnan(real(fresnel)))
+        return false;
 
-        double phaseReference = pb.isExternal
-            ? pb.opticalPath
-            : m_otFarReferencePath;
+    double phaseReference = pb.isExternal
+        ? pb.opticalPath
+        : m_otFarReferencePath;
 
-        double dpr = 1.0, dpi = 0.0;
-        double dpArg = -m_waveIndex * (cos_t * tc.dp_cos + phaseReference);
-        fast_sincos(dpArg, dpi, dpr);
+    double dpr = 1.0, dpi = 0.0;
+    double dpArg = -m_waveIndex * (cos_t * tc.dp_cos + phaseReference);
+    fast_sincos(dpArg, dpi, dpr);
 
-        double r00, r01, r10, r11;
-        rotate_jones_inline(
-            pb.pNTx, pb.pNTy, pb.pNTz,
-            pb.pNPx, pb.pNPy, pb.pNPz,
-            pb.pnxDTx, pb.pnxDTy, pb.pnxDTz,
-            pb.pnxDPx, pb.pnxDPy, pb.pnxDPz,
-            vfx, vfy, vfz, dx, dy, dz,
-            r00, r01, r10, r11);
+    double r00, r01, r10, r11;
+    rotate_jones_inline(
+        pb.pNTx, pb.pNTy, pb.pNTz,
+        pb.pNPx, pb.pNPy, pb.pNPz,
+        pb.pnxDTx, pb.pnxDTy, pb.pnxDTz,
+        pb.pnxDPx, pb.pnxDPy, pb.pnxDPz,
+        vfx, vfy, vfz, dx, dy, dz,
+        r00, r01, r10, r11);
 
-        const double fr = real(fresnel);
-        const double fi = imag(fresnel);
-        const double cpr = fr * dpr - fi * dpi;
-        const double cpi = fr * dpi + fi * dpr;
-        const double sr00r = cpr * r00, sr00i = cpi * r00;
-        const double sr01r = cpr * r01, sr01i = cpi * r01;
-        const double sr10r = cpr * r10, sr10i = cpi * r10;
-        const double sr11r = cpr * r11, sr11i = cpi * r11;
+    const double fr = real(fresnel);
+    const double fi = imag(fresnel);
+    const double cpr = fr * dpr - fi * dpi;
+    const double cpi = fr * dpi + fi * dpr;
+    const double sr00r = cpr * r00, sr00i = cpi * r00;
+    const double sr01r = cpr * r01, sr01i = cpi * r01;
+    const double sr10r = cpr * r10, sr10i = cpi * r10;
+    const double sr11r = cpr * r11, sr11i = cpi * r11;
 
-        const double jp00r = pb.jp00r, jp00i = pb.jp00i;
-        const double jp01r = pb.jp01r, jp01i = pb.jp01i;
-        const double jp10r = pb.jp10r, jp10i = pb.jp10i;
-        const double jp11r = pb.jp11r, jp11i = pb.jp11i;
+    const double jp00r = pb.jp00r, jp00i = pb.jp00i;
+    const double jp01r = pb.jp01r, jp01i = pb.jp01i;
+    const double jp10r = pb.jp10r, jp10i = pb.jp10i;
+    const double jp11r = pb.jp11r, jp11i = pb.jp11i;
 
-        const complex a00(sr00r * jp00r - sr00i * jp00i
-                          + sr01r * jp10r - sr01i * jp10i,
-                          sr00r * jp00i + sr00i * jp00r
-                          + sr01r * jp10i + sr01i * jp10r);
-        f00 += a00;
-        f01 += complex(sr00r * jp01r - sr00i * jp01i
-                       + sr01r * jp11r - sr01i * jp11i,
-                       sr00r * jp01i + sr00i * jp01r
-                       + sr01r * jp11i + sr01i * jp11r);
-        f10 += complex(sr10r * jp00r - sr10i * jp00i
-                       + sr11r * jp10r - sr11i * jp10i,
-                       sr10r * jp00i + sr10i * jp00r
-                       + sr11r * jp10i + sr11i * jp10r);
-        const complex a11(sr10r * jp01r - sr10i * jp01i
-                          + sr11r * jp11r - sr11i * jp11i,
-                          sr10r * jp01i + sr10i * jp01r
-                          + sr11r * jp11i + sr11i * jp11r);
-        f11 += a11;
-        if (Paired && inLower)
-        {
-            l00 += a00;
-            l11 += a11;
+    a00 = complex(sr00r * jp00r - sr00i * jp00i
+                      + sr01r * jp10r - sr01i * jp10i,
+                      sr00r * jp00i + sr00i * jp00r
+                      + sr01r * jp10i + sr01i * jp10r);
+    a11 = complex(sr10r * jp01r - sr10i * jp01i
+                      + sr11r * jp11r - sr11i * jp11i,
+                      sr10r * jp01i + sr10i * jp01r
+                      + sr11r * jp11i + sr11i * jp11r);
+    return true;
+}
+
+template<bool Paired>
+double HandlerPO::ForwardExtinctionOt(
+    const PreparedOrientation &prepared, int lowerDepth,
+    double *lowerExtinction) const
+{
+    complex f00(0.0, 0.0), f11(0.0, 0.0);
+    // Lower-depth subset sums (Paired only). Each beam adds exactly the
+    // same term as to f00/f11, in the same order as a separate pass over
+    // the subset would (PairedDepthSelect::Lower keeps the upper order).
+    complex l00(0.0, 0.0), l11(0.0, 0.0);
+
+    for(const PreparedBeam &pb : prepared.beams){
+        complex a00,a11;
+        if(!ForwardDiagonalOt(pb,a00,a11)) continue;
+        f00+=a00; f11+=a11;
+        if(Paired && (pb.nActs<=lowerDepth || pb.isExternal)){
+            l00+=a00; l11+=a11;
         }
     }
 

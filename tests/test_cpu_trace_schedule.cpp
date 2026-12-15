@@ -100,9 +100,17 @@ int main(){
     assert(!PlanRootTeam(8,1,1,32*scratch,0).threads);
     assert(PlanRootTeam(8,1,1,16*scratch,scratch).lanes==8);
     assert(PlanRootTeam(22,17,17,64*scratch,scratch).threads==22);
+    assert(PlanRootTeam(22,6,6,64*scratch,scratch,true).lanes==12);
+    assert(PlanRootTeam(22,6,6,64*scratch,scratch,false).lanes==4);
+    assert(PlanRootTeam(22,6,6,14*scratch,scratch,true).lanes==7);
+    assert(PlanRootTeam(22,6,6,12*scratch,scratch,true).lanes==4);
     for(int t=1;t<=32;++t)for(int count=1;count<=80;++count)for(int m=0;m<=64;++m){
         const int owners=Threads(true,t,count,m*scratch,scratch);
         const auto plan=PlanRootTeam(t,owners,count,m*scratch,scratch);
+        const auto deep=PlanRootTeam(t,owners,count,m*scratch,scratch,true);
+        assert(deep.threads==plan.threads && deep.lanes>=plan.lanes && deep.lanes<=12);
+        assert(deep.lanes<=unsigned(deep.threads));
+        if(count>=plan.threads)assert(deep.lanes==plan.lanes);
         if(!plan.threads)continue;
         assert(plan.threads>=owners && plan.threads<=t && plan.threads*2<=m);
         assert(plan.lanes>=4 && plan.lanes<=8 && plan.lanes<=unsigned(plan.threads));

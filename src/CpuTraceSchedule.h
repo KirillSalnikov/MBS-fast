@@ -29,14 +29,19 @@ struct RootTeam {
     int threads=0;
     unsigned lanes=0;
 };
-inline RootTeam PlanRootTeam(int requested,int owners,int count,size_t budget,size_t scratch){
+inline RootTeam PlanRootTeam(int requested,int owners,int count,size_t budget,size_t scratch,
+                             bool deepUnpruned=false){
     RootTeam result;
     if(requested<4||owners<=0||count<=0||!scratch)return result;
     const size_t available=std::min(size_t(requested),budget/scratch/2);
     const size_t threads=std::min(available,size_t(count)*8);
     if(threads<4||threads<size_t(owners)||size_t(count)>2*threads)return result;
     result.threads=int(threads);
-    result.lanes=unsigned(std::min(threads,std::max<size_t>(4,(threads+count-1)/count)));
+    // Virtual lanes are tasks, not extra OpenMP threads. Near the end of
+    // a small, unpruned packet let idle owners assist the last orientation.
+    // Keep the old cap for cheap traces and for a full wave of owners.
+    const size_t lanes=deepUnpruned&&size_t(count)<threads?12:4;
+    result.lanes=unsigned(std::min(threads,std::max(lanes,(threads+count-1)/count)));
     return result;
 }
 

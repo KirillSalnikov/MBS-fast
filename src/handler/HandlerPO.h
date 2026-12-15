@@ -595,7 +595,10 @@ protected:
 public:
     void SetTracks(Tracks *tracks) override;
 private:
+    struct ForwardRay { double a00=0., a11=0.; };
+    bool ForwardDiagonalOt(const PreparedBeam &pb, complex &a00, complex &a11) const;
     struct PreparationSlice {
+        ForwardRay *forward=nullptr;
         size_t first=0,kept=0;
         double* energy=nullptr;
         double cpu=0;

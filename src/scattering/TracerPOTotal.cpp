@@ -6575,8 +6575,11 @@ void TracerPOTotal::TraceWeightedOrientations(
             const char *mode=std::getenv("MBS_ROSETTE_TEAM_LANES");
             if((!mode||std::strcmp(mode,"0")!=0)&&!m_scattering->m_gpuTracePrefilter&&
                !EnvEnabled("MBS_GPU_TRACE_HYBRID")){
+                const bool deepUnpruned=m_scattering->GetMaxReflections()>=14&&
+                    m_scattering->m_traceCutoffJRel<=0&&m_scattering->m_traceCutoffAreaRel<=0&&
+                    m_scattering->m_traceCutoffImportanceRel<=0;
                 const auto team=CpuTraceSchedule::PlanRootTeam(threadBudget,cpuPrepareThreads,
-                                                               thisChunk,scratchBudget,scratchEstimate);
+                                                               thisChunk,scratchBudget,scratchEstimate,deepUnpruned);
                 if(team.threads){
                     cpuPrepareThreads=team.threads;
                     traceLanes=team.lanes;

@@ -38,7 +38,7 @@ BaseTraceFill FillRequiredBaseTraces(
     const int depth=depths.front();
     struct Group {
         size_t width=0,limit=0,attempts=0,pending=0;
-        bool fresh=true,keepHalf=false,keepQuarter=false,checkResiduals=false;
+        bool fresh=true,anchor=false,keepHalf=false,keepQuarter=false,checkResiduals=false;
         std::set<int> residuals;
         std::vector<size_t> initial,extra;
         size_t same=0;
@@ -52,10 +52,12 @@ BaseTraceFill FillRequiredBaseTraces(
         if(++total>=128)return result;
         if(end<512||end>e.orientationBlock)continue;
         auto& g=groups[end];++g.width;
-        // Require an uncovered angle in all scrambles, so the batch does not
-        // launch an extra worker to complete a partially cached seed set.
-        g.fresh=g.fresh&&work.FreshTraceRow(depth,end,e.theta[id])&&
-            (!restoring||!work.HasStartedTrace(depth,end,e.theta[id]));
+        // One entirely new row already needs every scramble. Another
+        // requested row may have partial coverage without creating a hole
+        // in that set. Never widen a started request during recovery.
+        const bool fresh=work.FreshTraceRow(depth,end,e.theta[id]);
+        g.anchor=g.anchor||fresh;
+        g.fresh=g.fresh&&fresh&&(!restoring||!work.HasStartedTrace(depth,end,e.theta[id]));
         g.keepHalf=g.keepHalf||(e.extendCutoffChild&&end>=1024&&2LL*current[0][id]==end);
         g.keepQuarter=g.keepQuarter||(e.extendCutoffChild&&end>=2048&&4LL*current[0][id]==end);
         g.residuals.insert(residual?residual->front()[id]:0);
@@ -64,7 +66,7 @@ BaseTraceFill FillRequiredBaseTraces(
     if(groups.empty())return result;
     for(auto& group:groups){
         auto& g=group.second;
-        if(!g.fresh)continue;
+        if(!g.anchor||(restoring&&!g.fresh))continue;
         g.limit=work.SpareTraceWidth(depth,group.first,g.width);
         // Even a worst-case cover of one prior source per angle fits
         // the bounded rosette union used in CutoffWindowSource.
@@ -77,7 +79,7 @@ BaseTraceFill FillRequiredBaseTraces(
         const int n=residual->front()[id];
         return n>0&&n<=current[0][id]&&work.HasBasePrefix(depth,n,e.theta[id],false);
     };
-    auto admit=[&](bool mixed){
+    auto admit=[&](bool mixed,bool fresh){
         for(const auto& item:rank){
             if(total>=128)break;
             if(item.second.size()!=1)continue;
@@ -87,7 +89,7 @@ BaseTraceFill FillRequiredBaseTraces(
             auto at=groups.find(end);
             if(at==groups.end()||end!=2LL*current[0][id]||wanted[0][id]<end)continue;
             auto& g=at->second;
-            if(g.width+g.pending>=g.limit)continue;
+            if(g.fresh!=fresh||g.width+g.pending>=g.limit)continue;
             const bool different=residual&&!g.residuals.count(residual->front()[id]);
             if(different!=mixed){
                 if(different)g.checkResiduals=true;
@@ -108,16 +110,22 @@ BaseTraceFill FillRequiredBaseTraces(
             ++g.pending;rankedExtras.emplace_back(end,id);++total;
         }
     };
-    admit(false);
-    bool additional=false;
-    for(auto& entry:groups){
-        auto& g=entry.second;
-        g.same=g.pending;
-        if(!g.checkResiduals||total>=128||g.width+g.pending>=g.limit||g.attempts>=512)continue;
-        g.checkResiduals=std::all_of(g.initial.begin(),g.initial.end(),storedResidual);
-        additional=additional||g.checkResiduals;
+    // Keep previously eligible rows ahead of partly covered groups, also
+    // when several Sobol windows have to share the same latency allowance.
+    for(bool fresh:{true,false}){
+        if(!fresh&&(restoring||total>=128))break;
+        admit(false,fresh);
+        bool additional=false;
+        for(auto& entry:groups){
+            auto& g=entry.second;
+            if(g.fresh!=fresh)continue;
+            g.same=g.pending;
+            if(!g.checkResiduals||total>=128||g.width+g.pending>=g.limit||g.attempts>=512)continue;
+            g.checkResiduals=std::all_of(g.initial.begin(),g.initial.end(),storedResidual);
+            additional=additional||g.checkResiduals;
+        }
+        if(additional)admit(true,fresh);
     }
-    if(additional)admit(true);
     if(rankedExtras.empty())return result;
     // The full proposal can lack a price because of another depth. Both
     // versions of the actual selected work must have a complete quote.
@@ -167,6 +175,7 @@ BaseTraceFill FillRequiredBaseTraces(
         if(result.groups++)log<<',';
         log<<"{\"depth\":"<<depth<<",\"phi\":"<<e.phi<<",\"count\":"<<entry.first
            <<",\"selected_before\":"<<g.width<<",\"capacity\":"<<g.limit
+           <<",\"partial_coverage\":"<<(g.fresh?"false":"true")
            <<",\"different_cached_residual_rows\":"<<(g.extra.size()-std::min(g.extra.size(),g.same))
            <<",\"added_theta_ids\":[";
         for(size_t i=0;i<g.extra.size();++i){

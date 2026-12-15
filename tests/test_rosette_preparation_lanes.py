@@ -10,7 +10,7 @@ import tempfile
 
 
 def compute(binary, folder, split, ri, profile, part_order=1, whole=1,
-            team=0, threads=4, count=1, chunk=1, depth=18):
+            team=0, threads=4, count=1, chunk=1, depth=18, extra=()):
     folder.mkdir()
     grid = folder / 'theta.csv'
     grid.write_text('150.077\n150.488\n')
@@ -30,13 +30,15 @@ def compute(binary, folder, split, ri, profile, part_order=1, whole=1,
                '--orientation-chunk', str(chunk), '--po-prepare-threads', str(threads),
                '--close', '--haar-alpha', '--theta-grid-file', str(grid), '--phi-points',
                '1', '--mirror-gamma', '--profile-phases', '--max-reflections', str(depth),
-               '--output', str(folder / 'out'), '--no-text-reports']
+               '--output', str(folder / 'out'), '--no-text-reports', *extra]
     result = subprocess.run(command, cwd=folder, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, timeout=100, check=True)
     log = result.stdout
     assert ('shared_root_team=1' in log) == bool(team), log
     if team and count == 1:
         assert 'shared_root_team=1 root_lanes=8' in log, log
+    if team and threads == 12 and chunk == 4 and profile == 'off':
+        assert 'shared_root_team=1 root_lanes=12' in log, log
     groups = int(re.search(r'root_trace_groups=(\d+)', log)[1])
     helpers = float(re.search(r'ray_helper_cpu_s=([\d.eE+-]+)', log)[1])
     totals = re.findall(r'(?:Candidate|Kept|Rejected) output beams: (\d+)', log)
@@ -88,6 +90,13 @@ def main():
                             team=mode, threads=8, count=16, chunk=chunk, depth=depth) for mode in (0, 1)]
             compare_batches(*pair)
             print('PASS shared team', chunk, depth, cut, 'matrix and integrals within 1e-12')
+    for extra in [(), ('--ot-ping-distance', '1.75')]:
+        with tempfile.TemporaryDirectory() as work:
+            pair = [compute(binary, Path(work) / str(mode), mode, '1.4898e-9', 'off',
+                            team=1, threads=12, count=8, chunk=4, depth=16, extra=extra)
+                    for mode in (0, 1)]
+            compare_batches(*pair)
+            print('PASS 12 lanes, forward optical theorem', extra or 'default')
 
 
 if __name__ == '__main__':

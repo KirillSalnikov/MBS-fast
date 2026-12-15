@@ -290,6 +290,31 @@ void RequiredBaseTraces(const std::string& root){
     };
     for(int test=1;test<=15;++test)verify(test);
     verify(0);
+    // Row 3 is already priced for one seed. Rows 0 and 1 still need all
+    // seeds. Only add whole fresh rows, and never widen this on recovery.
+    for(int test=0;test<4;++test){
+        auto prior=base;
+        prior[0][3]=512;
+        auto proposal=test==2?prior:initial;
+        proposal[0][3]=2048;
+        const auto original=proposal;
+        auto cost=quote(original);
+        const auto jobs=cost.jobs;
+        auto guarded=[&](const Budgets& b){
+            auto v=quote(b);
+            if(test==3&&b!=original)++v.jobs;
+            return v;
+        };
+        auto d=FillRequiredBaseTraces(e,work,prior,wanted,required,nullptr,depths,ids,
+            rank,{0,1,3,4},proposal,cost,guarded,1800.,test==1);
+        if(test){
+            Require(!d.rows&&proposal==original,"extended a started trace, missing seed set or worker count");
+        }else{
+            Require(d.rows==5&&jobs==cost.jobs&&proposal[0][3]==2048&&proposal[0][4]==1024&&
+                    d.windows.find("\"partial_coverage\":true")!=std::string::npos,
+                    "lost spare capacity next to a partially cached stencil");
+        }
+    }
     // The first higher-depth measurement need not serialize an unrelated,
     // already profiled base trace. Never infer the missing upper cost from
     // the lower worker or charge it as zero in the estimate of the round.
