@@ -214,7 +214,7 @@ Job JoinCutoffRows(const CutoffWindow& window,const Job& target){
 // checkpointable. Neither may publish a partial parent on its own.
 bool CanGrowCutoffQuarter(const Job& j,const std::vector<std::string>& cmd)const{
     return productivePadding&&automaticJoinedRosette&&StagedCutoff()&&!j.paired&&!j.pairedDepth&&
-           j.count>=256&&j.count%4==0&&j.offset>=0&&j.offset<=INT_MAX-j.count&&
+           j.count>=256&&(j.count&(j.count-1))==0&&j.offset>=0&&j.offset<=INT_MAX-j.count&&
            j.inputAngles.size()<=128&&std::find(cmd.begin(),cmd.end(),"--haar-alpha")!=cmd.end();
 }
 void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string>>& commands,

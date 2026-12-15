@@ -274,6 +274,46 @@ void RequiredBaseTraces(const std::string& root){
     };
     for(int test=1;test<=12;++test)verify(test);
     verify(0);
+    // The first higher-depth measurement need not serialize an unrelated,
+    // already profiled base trace. Never infer the missing upper cost from
+    // the lower worker or charge it as zero in the estimate of the round.
+    {
+        auto unpriced=initial;
+        unpriced[1][0]=unpriced[1][1]=512;
+        const auto firstPrice=quote(unpriced);
+        Require(!firstPrice.profiled&&firstPrice.unknownJobs&&firstPrice.firstUnknown==16&&
+                firstPrice.CoversBase(14)&&!firstPrice.CoversBase(16),"lost missing profile depth");
+        auto fillUnknown=[&](int test,AdditionalWork& model){
+            auto proposal=unpriced;
+            auto cost=[&](const Budgets& b){
+                auto q=quote(b);
+                if(test==1)q.firstUnknown=14;
+                if(b!=unpriced){
+                    if(test==2)++q.unknownJobs;
+                    if(test==3)q.seconds=firstPrice.seconds*1.051;
+                    if(test==4)q.seconds=firstPrice.seconds+181.;
+                    if(test==5)q.profiled=true;
+                }
+                return q;
+            };
+            auto price=cost(proposal);
+            const auto d=FillRequiredBaseTraces(e,model,base,wanted,required,nullptr,depths,ids,
+                rank,{0,1,4},proposal,price,cost,1800.);
+            if(test)Require(!d.rows&&proposal==unpriced,"unsafe partially priced fill");
+            else Require(d.rows>0&&proposal[1]==unpriced[1]&&!price.profiled&&
+                d.unchangedUnpricedJobs==firstPrice.unknownJobs&&price.jobs==firstPrice.jobs&&
+                price.seconds<=firstPrice.seconds*1.05&&price.seconds<=firstPrice.seconds+180.,
+                "partial estimate changed a higher request or promoted the forecast");
+        };
+        fillUnknown(6,work); // No signed quarter for any candidate yet.
+        for(unsigned seed:e.seeds){
+            Job j;e.SetSampling(j,512,seed,14,e.theta,false);
+            j.assembled=true;add(j);
+            j.assembled=false;j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
+        }
+        AdditionalWork quarter(e,e.seeds.data());
+        for(int test=0;test<=5;++test)fillUnknown(test,quarter);
+    }
     {
         auto proposal=initial;auto price=start;
         auto cost=[&](const Budgets& b){

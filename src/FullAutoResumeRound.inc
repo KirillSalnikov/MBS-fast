@@ -184,6 +184,7 @@ void FillResumedBaseTraces(Engine& e,AdditionalWork& work,const AdaptiveState& s
     e.Record(e.root+"/resume_trace_pack.json","{\"round\":"+Number(state.round)+",\"snapshot\":"+Quoted(folder)
         +",\"required_base_trace_rows\":"+Number(fill.rows)+",\"required_base_trace_windows\":"+fill.windows
         +",\"required_base_before_seconds\":"+Number(fill.before)+",\"required_base_after_seconds\":"+Number(fill.after)
+        +",\"unchanged_unpriced_upper_jobs\":"+Number(fill.unchangedUnpricedJobs)
         +",\"started_child_traces_protected\":true,\"accuracy_accepted_from_diagnostics\":false}");
 }
 void BoundResumedRound(Engine& e,AdaptiveState& state,const std::vector<int>& depths){

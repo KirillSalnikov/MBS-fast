@@ -4,6 +4,13 @@ struct WorkForecast {
     double seconds=0,packetSaving=0;
     size_t jobs=0,measuredWidthJobs=0,packetRateJobs=0;
     bool profiled=true,packetRates=false;
+    // Unknown work still prevents a whole-round time estimate. Retain
+    // the lowest affected depth for changes confined to a lower level.
+    int firstUnknown=INT_MAX;
+    size_t unknownJobs=0;
+    bool CoversBase(int depth)const{
+        return profiled||(unknownJobs&&firstUnknown>depth);
+    }
     WorkForecast Quote(bool useRates)const{
         WorkForecast out=*this;
         out.packetRates=useRates;
@@ -146,7 +153,12 @@ class AdditionalWork {
         if(profile==profiles.end()&&role==2&&e.balancedCorrection&&e.selectedCutoff=="off")
             profile=profiles.find(Depth{depth,paired,0});
         ++result.jobs;
-        if(profile==profiles.end()){result.profiled=false;return;}
+        if(profile==profiles.end()){
+            result.profiled=false;
+            result.firstUnknown=std::min(result.firstUnknown,paired?std::min(depth,paired):depth);
+            ++result.unknownJobs;
+            return;
+        }
         const auto& p=profile->second;const double trace=count*p.trace;
         const double linear=count*p.diffraction*rows;
         double diffraction=linear;
@@ -503,6 +515,7 @@ public:
         if(!uniformPhi&&!e.thetaPhi.empty()){
             WorkForecast total;total.packetRates=packets;const auto groups=PhiRequests(e,requests);
             for(const auto& group:groups){PhiScope scope(e,group.first);auto& work=phiWork[group.first];if(!work){work.reset(new AdditionalWork(e,seeds.data(),ignoreCoverage,productionOnly,true));work->coverageBudget=coverageBudget;}const auto part=work->Forecast(group.second,packets);
+                total.firstUnknown=std::min(total.firstUnknown,part.firstUnknown);total.unknownJobs+=part.unknownJobs;
                 total.seconds+=part.seconds;total.jobs+=part.jobs;total.measuredWidthJobs+=part.measuredWidthJobs;
                 total.packetRateJobs+=part.packetRateJobs;total.profiled=total.profiled&&part.profiled;}return total;
         }

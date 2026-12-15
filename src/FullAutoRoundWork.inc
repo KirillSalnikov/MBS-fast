@@ -544,6 +544,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"trace_pack_combined_seconds\":"+Number(tracePack.combined)
         +",\"required_base_trace_rows\":"+Number(fill.rows)+",\"required_base_trace_windows\":"+fill.windows
         +",\"required_base_before_seconds\":"+Number(fill.before)+",\"required_base_after_seconds\":"+Number(fill.after)
+        +",\"unchanged_unpriced_upper_jobs\":"+Number(fill.unchangedUnpricedJobs)
         +",\"matching_batch_forecasts\":"+Number(batchForecasts)+",\"matching_batch_cohorts\":"+Number(batchCohorts)
         +",\"sharing_backfill_admissions\":"+sharingDecisions.str()
         +",\"shared_trace_efficiency_preserved\":"+(boundedPrefixStep?"null":(preservedSharing?"true":"false"))

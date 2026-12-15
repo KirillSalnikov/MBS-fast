@@ -15,7 +15,7 @@ struct TracePackDecision {
 // 2048 -> 8192 can carry 4096 -> 8192, since both workers request [0,8192).
 // Do not subdivide a stencil, extend an unrequested count or add a new leaf.
 struct BaseTraceFill {
-    size_t rows=0,groups=0;
+    size_t rows=0,groups=0,unchangedUnpricedJobs=0;
     double before=0,after=0;
     std::string windows="[]";
 };
@@ -32,13 +32,13 @@ BaseTraceFill FillRequiredBaseTraces(
        !e.balancedCorrection||e.cutoffPolicy!="staged-trace"||e.depthSharing||
        !e.thetaPhi.empty()||e.dispatchThreads<=0||RoundPhysicalGpus(e)!=1||
        (e.controls&&(!e.sharedMeans||!AnalyticFacetAverage::IndependentRefinementRows()))||
-       depths.empty()||depths.front()<6||!e.kernel.pipeline||!price.jobs||!price.profiled)return result;
+       depths.empty()||depths.front()<6||!e.kernel.pipeline||!price.jobs||!price.CoversBase(depths.front()))return result;
     // Frozen interpolation counts stay fixed. All growth of higher levels,
     // including the paired lower leg, is left to the original scheduler.
     const int depth=depths.front();
     struct Group {
         size_t width=0,limit=0,attempts=0,pending=0;
-        bool fresh=true,keepHalf=false;
+        bool fresh=true,keepHalf=false,keepQuarter=false;
         std::set<int> residuals;
         std::vector<size_t> extra;
     };
@@ -56,6 +56,7 @@ BaseTraceFill FillRequiredBaseTraces(
         g.fresh=g.fresh&&work.FreshTraceRow(depth,end,e.theta[id])&&
             (!restoring||!work.HasStartedTrace(depth,end,e.theta[id]));
         g.keepHalf=g.keepHalf||(e.extendCutoffChild&&end>=1024&&2LL*current[0][id]==end);
+        g.keepQuarter=g.keepQuarter||(e.extendCutoffChild&&end>=2048&&4LL*current[0][id]==end);
         g.residuals.insert(residual?residual->front()[id]:0);
     }
     if(groups.empty())return result;
@@ -86,6 +87,7 @@ BaseTraceFill FillRequiredBaseTraces(
         if(!work.FreshTraceRow(depth,end,e.theta[id])||
            (restoring&&work.HasStartedTrace(depth,end,e.theta[id]))||
            !work.HasBasePrefix(depth,end/2,e.theta[id],g.keepHalf))continue;
+        if(!price.profiled&&g.keepQuarter&&!work.HasBasePrefix(depth,end/4,e.theta[id],true))continue;
         ++g.pending;rankedExtras.emplace_back(end,id);++total;
     }
     if(rankedExtras.empty())return result;
@@ -96,8 +98,16 @@ BaseTraceFill FillRequiredBaseTraces(
     // the error ranking. Blindly halving all windows can throw away nearly
     // half of the admissible work when a proposal just exceeds the limit.
     const auto before=quote(selected);
-    if(!before.profiled||!before.jobs||!(before.seconds>0.)||!std::isfinite(before.seconds))return {};
-    const double limit=before.seconds<=budget?budget:1.20*before.seconds;
+    if(!before.CoversBase(depth)||!before.jobs||!(before.seconds>0.)||!std::isfinite(before.seconds))return {};
+    // Only the base counts can change here. With shared depths and mixed
+    // phi excluded, the higher requests (including their lower legs) and
+    // the frozen interpolation requests are identical in both forecasts.
+    // When only a higher level is unpriced, bound marginal work to 5% of
+    // known seconds, at most one tenth of the round budget. Never report
+    // these partial sums as the price of the complete round.
+    if(price.profiled!=before.profiled)return {};
+    const double limit=!before.profiled?before.seconds+std::min(.05*before.seconds,budget/10.):
+                       before.seconds<=budget?budget:1.20*before.seconds;
     Budgets candidate=selected;
     WorkForecast after;
     size_t lo=0,hi=rankedExtras.size()+1,trial=rankedExtras.size();
@@ -107,7 +117,8 @@ BaseTraceFill FillRequiredBaseTraces(
             candidate[0][row.second]=i<trial?row.first:selected[0][row.second];
         }
         const auto cost=quote(candidate);
-        if(cost.profiled&&before.jobs==cost.jobs&&cost.seconds>0.&&cost.seconds<=limit){
+        if(cost.CoversBase(depth)&&before.profiled==cost.profiled&&before.unknownJobs==cost.unknownJobs&&
+           before.firstUnknown==cost.firstUnknown&&before.jobs==cost.jobs&&cost.seconds>0.&&cost.seconds<=limit){
             after=cost;lo=trial;
         }else hi=trial;
         trial=lo+(hi-lo)/2;
@@ -120,6 +131,7 @@ BaseTraceFill FillRequiredBaseTraces(
         groups.at(row.first).extra.push_back(row.second);
     }
     result.rows=lo;
+    result.unchangedUnpricedJobs=before.unknownJobs;
     result.before=before.seconds;result.after=after.seconds;
     std::ostringstream log;log<<'[';
     for(const auto& entry:groups){
