@@ -12,6 +12,63 @@
 #include <stdexcept>
 
 struct RosetteOrderingProbe {
+    static bool equal(const Polygon &a, const Polygon &b)
+    {
+        if (a.nVertices != b.nVertices) return false;
+        for (int i = 0; i < a.nVertices; ++i)
+            if (a.arr[i].cx != b.arr[i].cx || a.arr[i].cy != b.arr[i].cy ||
+                a.arr[i].cz != b.arr[i].cz) return false;
+        return true;
+    }
+
+    static int compareApertures(ScatteringNonConvex &s)
+    {
+        if (!s.m_rosetteWholeAperture)
+            throw std::runtime_error("joined aperture optimization not enabled");
+        std::unique_ptr<PolygonArray> before(new PolygonArray), after(new PolygonArray);
+        const double scale = s.m_geometryScale;
+        int tests=0, full=0, partial=0;
+        for (int axis = 0; axis < 3; ++axis) {
+            const auto point = [axis](double x, double y, double z) {
+                if (axis == 0) return Point3f(z, x, y);
+                if (axis == 1) return Point3f(y, z, x);
+                return Point3f(x, y, z);
+            };
+            Point3f normal = point(0., 0., 1.);
+            normal.d_param = 0.;
+            for (int n = 3; n <= 8; ++n)
+            for (double winding : {-1., 1.})
+            for (double aspect : {1., 1e-4, 1e-8})
+            for (double drift : {0., 1e-15, 1e-13, -1e-12, 1e-8, .03, -.2})
+            for (double slope : {0., .3, 1e5}) {
+                const Point3f dir = point(slope, 0., -1.);
+                Polygon source, clip, a, b;
+                source.nVertices = clip.nVertices = n;
+                for (int i = 0; i < n; ++i) {
+                    const double phi = winding * 6.283185307179586 * i / n;
+                    const double x = .113*scale*std::cos(phi), y = .157*aspect*scale*std::sin(phi);
+                    const double dz = .15*scale/(1.+slope);
+                    source.arr[i] = point(x, y, 0.);
+                    clip.arr[i] = point(x-slope*dz+drift*scale, y, dz);
+                }
+                before->Clear(); after->Clear();
+                s.m_rosetteWholeAperture = false;
+                s.Difference(source, normal, clip, normal, dir, *before, &a);
+                s.m_rosetteWholeAperture = true;
+                s.Difference(source, normal, clip, normal, dir, *after, &b);
+                if (!equal(a,b) || before->size != after->size)
+                    throw std::runtime_error("changed reached aperture or number of fragments");
+                for (size_t i = 0; i < before->size; ++i)
+                    if (!equal(before->arr[i], after->arr[i]))
+                        throw std::runtime_error("changed aperture complement");
+                full += equal(source, a) && before->size == 0;
+                partial += a.nVertices >= 3 && before->size;
+                ++tests;
+            }
+        }
+        if (!full || !partial) throw std::runtime_error("aperture cases missing");
+        return tests;
+    }
     static bool prepare(ScatteringNonConvex &scattering)
     {
         scattering.BuildFacetNormalCache();
@@ -41,7 +98,7 @@ int main(int argc, char **argv)
     incident.direction = Point3f(0, 0, -1);
     incident.polarizationBasis = Point3f(0, 1, 0);
     const complex index(1.3116, 1.4898e-9);
-    int total = 0;
+    int total = 0, apertures = 0;
     for (double diameter : {.0007, 54.83577863906333, 1., 7e5}) {
         for (double peak : {.82, .81, 2.1, 1.3, .15, -1.}) {
             const bool joined = peak > 0;
@@ -49,6 +106,7 @@ int main(int argc, char **argv)
                 index, diameter, 3.*diameter, std::abs(peak)*diameter, joined));
             std::unique_ptr<ScatteringNonConvex> tracer(
                 new ScatteringNonConvex(p.get(), &incident, true, 14));
+            if (peak == .82) apertures += RosetteOrderingProbe::compareApertures(*tracer);
             for (int it = 0; it < 10; ++it) {
                 const double a = random(rnd), b = random(rnd), g = random(rnd);
                 p->Rotate(it ? 3*a : 0., it ? 6*b : 0., it ? 6*g : 0.);
@@ -93,6 +151,7 @@ int main(int argc, char **argv)
             }
         }
     }
-    std::cout << "PASS " << total << " full facet orders, 4 scales, separate tips and broad tips guarded\n";
+    std::cout << "PASS " << total << " full facet orders and " << apertures
+              << " aperture differences, 4 scales, separate tips and broad tips guarded\n";
     return 0;
 }

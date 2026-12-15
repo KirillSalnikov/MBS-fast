@@ -150,10 +150,116 @@ static std::string StopAfterSecondQuarter(Engine& e,const std::vector<double>& x
     }
     throw std::runtime_error("missing durable second quarter");
 }
+// Only paths rebuilt for the joint grid may vary on the worker command.
+static void CheckSliceGuards(const std::string& path,const std::string& binary){
+    ArgPP args;RunConfig config;Engine e(args,config);
+    ConfigureUnion(e,path,binary,false);e.depthSharing=false;
+    Job first;first.seed=17;first.depth=8;first.count=first.offset=512;first.phi=4;
+    first.executionHash="test";first.weightHash=Hash("");
+    first.identity="first";first.folder=path+"/jobs/hfirst";first.inputAngles={0,12.5};
+    Job second=first;second.identity="second";second.folder=path+"/jobs/hsecond";
+    second.inputAngles={12.5,90,170};
+    const std::vector<std::string> command={"--haar-alpha","--theta-grid-file","a","--output","b",
+        "--cutoff-profile","fast-trace","--sobol-offset","512"};
+    for(int test=0;test<=17;++test){
+        std::vector<Job> jobs{first,second};std::vector<size_t> launch{0,1};
+        std::vector<std::vector<std::string>> commands{command,command};
+        auto& j=jobs[1];auto& cmd=commands[1];cmd[2]="c";cmd[4]="d";
+        switch(test){
+        case 0: ++j.seed;break;
+        case 1: ++j.depth;break;
+        case 2: ++j.phi;break;
+        case 3: ++j.offset;break;
+        case 4: ++j.count;break;
+        case 5: j.executionHash="other";break;
+        case 6: j.pairedDepth=6;break;
+        case 7: j.weightHash="missing";break;
+        case 8: cmd[6]="balanced";break;
+        case 9: cmd.push_back("--orientation-prefix-output");break;
+        case 10: cmd[8]="1024";break;
+        case 11: j.mirrored=true;break;
+        case 12: j.assembled=true;break;
+        case 13: e.depthSharing=true;break;
+        case 14: e.coherent=false;break;
+        case 15: case 16:
+            j.inputAngles.clear();
+            for(int t=1;t<=(test==15?63:62);++t)j.inputAngles.push_back(t);
+            break;
+        }
+        const auto groups=e.PackCutoffSlices(jobs,commands,launch);
+        e.depthSharing=false;e.coherent=true;
+        if(test<16)Require(groups.empty()&&launch.size()==2,"incompatible workers were packed");
+        else if(test==16)Require(groups.size()==1&&launch.size()==1&&jobs[0].inputAngles.size()==64,
+                                "unequal widths within capacity were not packed");
+        else Require(groups.size()==1&&launch.size()==1&&jobs[0].inputAngles==std::vector<double>({0,12.5,90,170}),
+                     "common angle is missing or repeated");
+    }
+}
+// [512,1024) is needed by two different growths. The side outputs must
+// retain their own theta grids and their own integral normalization even
+// when the controller is interrupted immediately after the shared worker.
+static void CheckSharedSuffix(const std::string& path,const std::string& binary,bool cv,bool stop){
+    ArgPP args;RunConfig config;
+    const std::vector<double> a={0,12.5},b={90,170,175};
+    const std::vector<double> wide={0,12.5,90,170,175};
+    auto init=[&](Engine& e,const std::string& location){
+        ConfigureUnion(e,location,binary,cv);
+        e.depthSharing=false;
+    };
+    const auto root=path+"/shared";
+    Engine e(args,config);init(e,root);
+    e.DirectStage(512,e.seeds.data(),1,8,wide);
+    e.collecting=true;
+    e.DirectStage(1024,e.seeds.data(),1,8,a);
+    e.DirectStage(2048,e.seeds.data(),1,8,b);
+    e.collecting=false;
+    Require(e.pendingJobs.size()==2,"missing concurrent refinements");
+    const auto first=e.pendingJobs[0].folder,second=e.pendingJobs[1].folder;
+    struct Interrupt {};
+    std::string shared,marker;
+    bool interrupted=false;
+    try{
+        std::vector<size_t> order=stop?std::vector<size_t>{1,0}:std::vector<size_t>{0,1};
+        e.ExecutePrepared(e.pendingJobs,e.pendingCommands,order,[&](size_t){
+            for(const auto& record:e.cache){
+                const auto& job=record.second;
+                if(job.count!=512||job.offset!=512||job.inputAngles!=wide||
+                   job.folder!=root+"/jobs/h"+job.identity)continue;
+                shared=job.folder;marker=Read(shared+"/complete.txt");
+                if(stop)throw Interrupt{};
+            }
+        });
+    }catch(const Interrupt&){interrupted=true;}
+    Require(interrupted==stop&&!shared.empty(),"common Sobol interval did not run as one worker");
+    if(stop)Require(!Exists(second+"/complete.txt"),"published a fourfold parent before its final half");
+    else Require(Exists(first+"/complete.txt")&&Exists(second+"/complete.txt"),"missing completed parents");
+    Engine resumed(args,config),ref(args,config);
+    init(resumed,root);resumed.WarmCache();
+    init(ref,path+"/reference");
+    if(!stop)resumed.forbidNativeWork=true;
+    for(int count:{1024,2048}){
+        const auto& x=count==1024?a:b;
+        const auto used=resumed.DirectStage(count,resumed.seeds.data(),1,8,x).at(0);
+        const auto baseline=ref.DirectStage(count,ref.seeds.data(),1,8,x).at(0);
+        CompareWindow(used,baseline);
+        const auto parts=Parts(used);
+        Require(std::count(parts.begin(),parts.end(),shared)==1,"shared trace omitted or charged twice");
+    }
+    Require(marker==Read(shared+"/complete.txt"),"shared native worker was rerun");
+    for(const auto& item:resumed.cache){
+        const auto& j=item.second;
+        if(j.count==512&&j.offset==512&&j.folder==root+"/jobs/h"+j.identity)
+            Require(j.inputAngles==wide,"ran a redundant narrow interval");
+    }
+    std::cout<<"common interval controls="<<cv<<" interrupted="<<stop<<" verified\n";
+}
 int main(int argc,char** argv){
     try{
         Require(argc==3,"OUTPUT BINARY");
         CheckWindowReceipt(std::string(argv[1])+"/receipts");
+        CheckSliceGuards(std::string(argv[1])+"/guards",argv[2]);
+        for(bool cv:{false,true})for(bool stop:{false,true})
+            CheckSharedSuffix(std::string(argv[1])+"/common"+Number(cv)+Number(stop),argv[2],cv,stop);
         ArgPP args;RunConfig config;
         for(bool cv:{false,true})for(int count:{512,1024,2048}){
             const bool grow=count>512;

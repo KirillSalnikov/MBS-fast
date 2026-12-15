@@ -468,8 +468,12 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
     };
     std::map<size_t,CutoffGrowth> growth;
     PlanCutoffGrowth(native,nativeCommands,launch,growth);
+    const auto slices=PackCutoffSlices(native,nativeCommands,launch);
+    // Only the workers actually dispatched need a directory.
+    for(size_t i:launch)PrepareCutoffSlice(native[i],i);
     std::vector<bool> ready(native.size(),true),assembled(recipes.size(),false);
     for(size_t i:launch)ready[i]=false;
+    for(const auto& group:slices)for(size_t child:group.second)ready[child]=false;
     for(const auto& recipe:recipes){
         if(recipe.embeddedPrefix)ready[recipe.children[2]]=false;
         if(recipe.balancedPrefix)ready[recipe.children[4]]=false;
@@ -514,9 +518,19 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
     for(size_t i=0;i<recipes.size();++i)finish(i); // interrupted assembly: children already durable
     const bool wasCollecting=collecting;collecting=false;correctionExecuting=true;
     try{ExecutePrepared(native,nativeCommands,launch,[&](size_t index){
-        nativeReady[index]=true;
-        const auto child=owner[index];
-        if(commit(child))for(size_t parent:dependents[child])finish(parent);
+        auto complete=[&](size_t part){
+            nativeReady[part]=true;
+            const auto child=owner[part];
+            if(commit(child))for(size_t parent:dependents[child])finish(parent);
+        };
+        const auto group=slices.find(index);
+        if(group==slices.end())complete(index);
+        else{
+            // Committing a half overwrites its slot with the parent. Copy
+            // the immutable wide source before either parent can publish.
+            for(size_t slot:group->second)if(slot!=index)native[slot]=native[index];
+            for(size_t slot:group->second)complete(slot);
+        }
         // This is a progress pump, not a parent-completion notification. It may
         // prepare the next bounded batch while current native work runs.
         if(onComplete)onComplete(index);

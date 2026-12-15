@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 
-def compute(binary, folder, split, ri, profile, part_order=1):
+def compute(binary, folder, split, ri, profile, part_order=1, whole=1):
     folder.mkdir()
     grid = folder / 'theta.csv'
     grid.write_text('150.077\n150.488\n')
@@ -17,6 +17,7 @@ def compute(binary, folder, split, ri, profile, part_order=1):
                MBS_HOST_MEM_BUDGET_MB='2048', MBS_TRACE_TREE_RESERVE='8192',
                MBS_CPU_TRACE_FINE_SCHEDULE='1', MBS_ROSETTE_ROOT_SPLIT='1',
                MBS_ROSETTE_PART_ORDER=str(part_order),
+               MBS_ROSETTE_WHOLE_APERTURE=str(whole),
                MBS_ROSETTE_PREPARE_LANES=str(split))
     command = [str(binary), '--method', 'po', '--backend', 'cpu', '--particle', '3',
                '152.49555958917017', '54.83577863906333', '--rosette-joined',
@@ -49,9 +50,11 @@ def main():
     for profile, ri in [('off', '1.4898e-9'), ('off', '0'), ('off', '0.00042407'),
                         ('fast-trace', '1.4898e-9')]:
         with tempfile.TemporaryDirectory() as work:
-            reference = compute(binary, Path(work) / 'general', 0, ri, profile, part_order=0)
-            ordered = compute(binary, Path(work) / 'one', 0, ri, profile)
+            reference = compute(binary, Path(work) / 'general', 0, ri, profile, part_order=0, whole=0)
+            ordered = compute(binary, Path(work) / 'one', 0, ri, profile, whole=0)
             assert ordered == reference, (profile, ri, 'arm order', reference[0], ordered[0])
+            full = compute(binary, Path(work) / 'whole', 0, ri, profile)
+            assert full == ordered, (profile, ri, 'full aperture', ordered[0], full[0])
             test = compute(binary, Path(work) / 'four', 1, ri, profile)
             assert test == reference, (profile, ri, reference, test)
             print('PASS', profile, ri, 'beams', test[0], 'matrix and integrals identical')

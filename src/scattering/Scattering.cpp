@@ -44,6 +44,9 @@ Scattering::Scattering(Particle *particle, Light *incidentLight, bool isOpticalP
       m_nActs(nActs),
       m_incidentEnergy(0.0)
 {
+    const char *whole = std::getenv("MBS_ROSETTE_WHOLE_APERTURE");
+    m_rosetteWholeAperture = particle->IsJoinedBulletRosette()
+        && (!whole || std::string(whole) != "0");
     m_traceCutoffStatistics = std::make_shared<TraceCutoffStatistics>();
     m_facets = m_particle->facets;
     const double unitTolerance = 128.0*DBL_EPSILON;
@@ -620,6 +623,61 @@ std::string Scattering::TraceCutoffReport() const
                                    m_traceMaxBeams);
 }
 
+namespace {
+// A facet often receives the entire beam. Certify the result of the *same*
+// snapped half-space tests before sorting the projected points or cutting
+// twice per edge. A false negative only sends the beam to the general clipper.
+template<int N>
+inline bool wholeAperture(const Point3f *input, const Point3f *p,
+                          const Point3f &normal, double scale)
+{
+    constexpr double eps = GEOMETRY_RELATIVE_EPSILON;
+    if (!(eps == 0x1p-40 && scale > 1e-45 && scale < 1e45)) return false;
+    const auto dist2 = [](const Point3f &a, const Point3f &b) {
+        const double x = a.cx-b.cx, y = a.cy-b.cy, z = a.cz-b.cz;
+        return x*x + y*y + z*z;
+    };
+    // From any edge start at least one endpoint of this span is >= span/2
+    // away. The incident pair therefore snaps to zero at sideTolerance
+    // even after subtracting the endpoint coordinates in double precision.
+    const double span2 = std::max(dist2(p[0], p[1]), dist2(p[0], p[2]));
+    const double limit2 = eps*eps/64 * span2;
+    for (int i = 0; i < N; ++i) {
+        if (!(dist2(input[i], p[i]) <= limit2
+              && std::fabs(p[i].cx) <= 2*scale && std::fabs(p[i].cy) <= 2*scale
+              && std::fabs(p[i].cz) <= 2*scale)) return false;
+    }
+
+    // Use the axis of SetConvexOutputPolygon. Strict turns of *every*
+    // triple certify cyclic hull order (either winding) and a wide margin
+    // for the nonincident vertices, including small projection residuals.
+    const double length2 = normal.cx*normal.cx + normal.cy*normal.cy + normal.cz*normal.cz;
+    if (!(length2 >= .9 && length2 <= 1.1)) return false;
+    const double ax = std::fabs(normal.cx), ay = std::fabs(normal.cy), az = std::fabs(normal.cz);
+    const int drop = ax >= ay && ax >= az ? 0 : (ay >= az ? 1 : 2);
+    double x[N], y[N];
+    for (int i = 0; i < N; ++i) {
+        if (i && !(std::fabs((p[i].cx-p[0].cx)*normal.cx
+                           + (p[i].cy-p[0].cy)*normal.cy
+                           + (p[i].cz-p[0].cz)*normal.cz) <= 8*eps*scale)) return false;
+        x[i] = drop == 0 ? p[i].cy : p[i].cx;
+        y[i] = drop == 2 ? p[i].cy : p[i].cz;
+    }
+    const auto turn = [&](int i, int j, int k) {
+        return (x[j]-x[i])*(y[k]-y[i]) - (y[j]-y[i])*(x[k]-x[i]);
+    };
+    const double margin = 1e-7*scale*scale;
+    const double first = turn(0, 1, 2);
+    if (!(std::fabs(first) > margin)) return false;
+    const double sign = first > 0 ? 1.0 : -1.0;
+    for (int k = 3; k < N; ++k)
+        for (int j = 1; j < k; ++j)
+            for (int i = 0; i < j; ++i)
+                if (!(sign*turn(i, j, k) > margin)) return false;
+    return true;
+}
+}
+
 void Scattering::Difference(const Polygon &subject, const Vector3f &subjNormal,
                          const Polygon &clip, const Vector3f &clipNormal,
                          const Vector3f &clipDir, PolygonArray &difference,
@@ -665,6 +723,17 @@ void Scattering::Difference(const Polygon &subject, const Vector3f &subjNormal,
         return;
     }
 
+    if (overlap && m_rosetteWholeAperture && subject.nVertices == forwardClip->nVertices) {
+        const auto *a = subject.arr;
+        const int n = subject.nVertices;
+        if ((n == 3 && wholeAperture<3>(a, clipProjection, clipNormal, m_geometryScale))
+         || (n == 4 && wholeAperture<4>(a, clipProjection, clipNormal, m_geometryScale))
+         || (n == 5 && wholeAperture<5>(a, clipProjection, clipNormal, m_geometryScale))
+         || (n == 6 && wholeAperture<6>(a, clipProjection, clipNormal, m_geometryScale))) {
+            *overlap = subject;
+            return; // each outside fragment collapses to a single edge
+        }
+    }
     // Clipped target patches inherit the winding of the incident aperture.
     // Enforce the Difference contract after projection instead of relying on
     // the target facet or aperture to have a particular relative orientation.

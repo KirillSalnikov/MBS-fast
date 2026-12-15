@@ -217,6 +217,7 @@ bool CanGrowCutoffQuarter(const Job& j,const std::vector<std::string>& cmd)const
            j.count>=256&&(j.count&(j.count-1))==0&&j.offset>=0&&j.offset<=INT_MAX-j.count&&
            j.inputAngles.size()<=128&&std::find(cmd.begin(),cmd.end(),"--haar-alpha")!=cmd.end();
 }
+#include "FullAutoCutoffSlices.inc"
 void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string>>& commands,
                       std::vector<size_t>& launch,std::map<size_t,CutoffGrowth>& growth){
     if(!extendCutoffChild||!coherent||(controls&&!sharedMeans)||go)return;
@@ -235,9 +236,8 @@ void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string
         if(Exists(j.folder+"/complete.txt")){std::set<std::string> seen;ValidateStoredJob(j.folder,seen);
             std::istringstream marker(Read(j.folder+"/complete.txt"));std::string key;marker>>key>>j.seconds;
             Require(key==j.identity,"cutoff suffix identity changed");j=Load(j);CacheJob(j);return;}
-        Directory(j.folder);
+        if(RestoreCutoffSlice(j,cmd)){++aliases;savedSamples+=count;return;}
         if(Exists(j.folder+"/worker.pid"))Require(!WorkerAlive(j.folder+"/worker.pid"),"cutoff suffix still running");
-        if(Exists(j.folder+"/result"))Require(RenamePath(j.folder+"/result",j.folder+"/result_incomplete_"+Number(getpid())+"_"+Number(i))==0,"cannot preserve incomplete cutoff suffix");
         pending.push_back(i);
     };
     for(size_t i:launch){auto& j=jobs[i];auto& cmd=commands[i];
@@ -289,7 +289,13 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
     auto checkWindow=[&](const Job& part,int n){
         Require(n>0&&part.count==n&&part.offset==j.offset+n&&part.depth==j.depth&&
                 part.pairedDepth==j.pairedDepth&&part.seed==j.seed&&part.executionHash==j.executionHash&&
-                part.hasControls==j.hasControls&&part.inputAngles==j.inputAngles,"incompatible native cutoff suffix");
+                part.hasControls==j.hasControls,"incompatible native cutoff suffix");
+        if(part.inputAngles!=j.inputAngles){
+            Require(ShareCutoffSlices()&&IsCutoffSlice(part)&&part.phi==j.phi&&part.block==j.block&&
+                    part.warp==j.warp&&part.pipeline==j.pipeline&&part.mirrored==j.mirrored&&
+                    std::includes(part.inputAngles.begin(),part.inputAngles.end(),j.inputAngles.begin(),j.inputAngles.end())
+                    &&(!j.hasControls||!part.rowRefinement.empty()),"incompatible native cutoff rows");
+        }
     };
     Require(bool(g.secondQuarter)==bool(quarter),"missing native second quarter");
     if(quarter){
@@ -314,7 +320,7 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
             for(int k=0;k<16;++k)left.matrix[r][k]=.5*left.matrix[r][k]+.5*right.matrix[r][k];
             if(j.hasControls)for(int k=0;k<5;++k)left.controls[r][k]=.5*left.controls[r][k]+.5*right.controls[r][k];
         }
-        // The native suffix evaluated exactly the target theta rows. The shared
+        // The right view selects exactly the target theta rows. The shared
         // analytic reference defines the bound as their maximum, independent
         // of the orientation window. A larger source grid can have a larger maximum.
         left.controlRefinement=right.controlRefinement;

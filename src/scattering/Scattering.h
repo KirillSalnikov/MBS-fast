@@ -37,6 +37,7 @@ protected:
     double m_geometryAreaTolerance;
     double m_geometryDepthTolerance;
     bool m_unitFacetNormals;
+    bool m_rosetteWholeAperture;
     std::vector<std::vector<PreparedClippingEdge>> m_clippingEdges;
     Splitting splitting;
     Light *m_incidentLight;
