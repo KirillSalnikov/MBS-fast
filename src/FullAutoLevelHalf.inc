@@ -1,22 +1,29 @@
 // Included in Engine. The unpruned, 256-orientation level is costly on
 // wide grids. The same worker can record its first 128 orientations before
 // it continues. Do not turn those observations into an early growth test.
-bool LevelHalfEnabled()const{
+bool LevelHalfEnabled(int depth)const{
 #ifdef MBS_GPU_FP32
-    // A changed packet boundary needs a separate FP32 accumulation gate.
-    return false;
+    // The extra boundary can change FP32 accumulation. Keep it confined
+    // to the phase mode, architecture and depths covered by the CUDA check.
+#if defined(MBS_GPU_PHASE_DS) && defined(MBS_GPU_BUILD_ARCH) && MBS_GPU_BUILD_ARCH==86
+    if(depth!=8&&depth!=10&&depth!=12)return false;
 #else
+    (void)depth;
+    return false;
+#endif
+#else
+    (void)depth;
+#endif
     return productivePadding&&automaticJoinedRosette&&nonconvexGeometry&&coherent&&!go&&
            incremental&&angularCache&&balancedCorrection&&cutoffPolicy=="staged-trace"&&
            !depthSharing&&thetaPhi.empty()&&(!config.useGpu||kernel.pipeline)&&seeds.size()==8&&
            (!controls||(sharedMeans&&AnalyticFacetAverage::IndependentRefinementRows()));
-#endif
 }
 bool SaveLevelHalf(const Job& j,const std::vector<std::string>& command)const{
     if(j.count!=256||j.offset||j.paired||j.pairedDepth||j.assembled||j.inputAngles.size()<64||
        !NativeWorkerCapabilities::OrientationPrefixOutput()||executionPhase!="evaluating"||
        !kernelTrialNonce.empty()||measuringPhiMemory||phiCutoffPilot||shortPacketVerifying||
-       !LevelHalfEnabled()||CorrectCutoffJob(j)||j.folder!=root+"/jobs/j"+j.identity||
+       !LevelHalfEnabled(j.depth)||CorrectCutoffJob(j)||j.folder!=root+"/jobs/j"+j.identity||
        std::find(seeds.begin(),seeds.end(),j.seed)==seeds.end())return false;
     const auto profile=std::find(command.begin(),command.end(),"--cutoff-profile");
     if(profile==command.end()||profile+1==command.end()||profile[1]!="off")return false;
@@ -42,7 +49,7 @@ bool SaveLevelHalf(const Job& j,const std::vector<std::string>& command)const{
 // The side output and its integral table are in the parent's authenticated
 // native manifest. Views are materialized only for the needed seeds.
 void UseLevelHalves(int n,int depth,const std::vector<double>& x){
-    if(n!=128||x.empty()||!LevelHalfEnabled())return;
+    if(n!=128||x.empty()||!LevelHalfEnabled(depth))return;
     size_t views=0,rows=0;
     for(unsigned seed:seeds){
         std::set<double> missing(x.begin(),x.end());

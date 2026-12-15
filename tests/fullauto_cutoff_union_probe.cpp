@@ -417,7 +417,17 @@ static void CheckLevelHalf(const std::string& path,const std::string& binary,boo
     const auto root=path+"/shared";
     Engine begin(args,config),direct(args,config);init(begin,root);init(direct,path+"/reference");
     direct.productivePadding=false;
-    Require(begin.LevelHalfEnabled()&&!direct.LevelHalfEnabled(),"wrong level half selection");
+#ifdef MBS_GPU_FP32
+    for(int depth:{6,9,14,16,18})
+        Require(!begin.LevelHalfEnabled(depth),"unverified float depth enabled");
+#if !defined(MBS_GPU_PHASE_DS) || !defined(MBS_GPU_BUILD_ARCH) || MBS_GPU_BUILD_ARCH!=86
+    for(int depth:{8,10,12})
+        Require(!begin.LevelHalfEnabled(depth),"unverified float profile enabled");
+    return;
+#endif
+#endif
+    for(int depth:{8,10,12})
+        Require(begin.LevelHalfEnabled(depth)&&!direct.LevelHalfEnabled(depth),"wrong level half selection");
     Job candidate;begin.SetSampling(candidate,256,begin.seeds[0],8,begin.theta,false);
     candidate.identity="sample";candidate.folder=root+"/jobs/jsample";
     Require(begin.SaveLevelHalf(candidate,begin.base),"eligible parent rejected");
@@ -459,8 +469,59 @@ static void CheckLevelHalf(const std::string& path,const std::string& binary,boo
     }
     std::cout<<"cached level halves controls="<<cv<<" packed="<<pack<<" verified\n";
 }
+// A singleton in the final prefix check should not force tracing unrelated
+// directions from zero. Exercise native files, restoration and fitted controls.
+static void CheckPrefixCompanion(const std::string& path,const std::string& binary,bool cv){
+    ArgPP args;RunConfig config;config.useGpu=false;
+    const auto init=[&](Engine& e,const std::string& folder){
+        ConfigureUnion(e,folder,binary,cv);
+        e.nonconvexGeometry=e.local=e.incremental=e.angularCache=e.extendCutoffChild=true;
+        e.depthSharing=false;e.orientationBlock=8192;e.target=12;e.workQueuePolicy="on";
+        e.executionPhase="level_prefix_validation";e.theta={0,170,170.25,180};
+        WriteGrid(e.root+"/requested_theta.csv",e.theta);
+        if(cv)WriteGrid(e.MeanReferenceGrid(),e.theta);
+    };
+    const std::string root=path+"/shared";
+    Engine begin(args,config);init(begin,root);
+    const std::vector<double> pair={170,170.25};
+    const auto choose=[](Engine& e){return StagedPrefixCompanion(e,8192,8,170.25,0,e.seeds.data());};
+    begin.DirectStage(4096,begin.seeds.data(),7,8,pair);
+    Require(choose(begin)==0,"missing scramble permitted");
+    begin.DirectStage(4096,begin.seeds.data()+7,1,8,pair);
+    Require(choose(begin)==170,"common prefix not found");
+    begin.executionPhase="evaluating";Require(choose(begin)==0,"production grid changed");
+    begin.executionPhase="level_prefix_validation";
+    begin.phi*=2;Require(choose(begin)==0,"phi mismatch");begin.phi/=2;
+    Require(StagedPrefixCompanion(begin,8192,8,170.25,0,training)==0,"training seed changed");
+    begin.DirectStage(8192,begin.seeds.data(),1,8,pair);
+    Engine e(args,config);init(e,root);e.WarmCache();
+    Require(choose(e)==170,"partly committed companion changed");
+    Budgets counts(1,std::vector<int>(e.theta.size(),8192));
+    const auto actual=EvaluateBudget(e,{8},counts,{2},e.seeds.data());
+    Engine ref(args,config);init(ref,path+"/reference");ref.productivePadding=false;
+    const auto direct=ref.DirectStage(8192,ref.seeds.data(),8,8,{0,170.25});
+    Engine resume(args,config);init(resume,root);resume.WarmCache();resume.forbidNativeWork=true;
+    const auto restored=EvaluateBudget(resume,{8},counts,{2},resume.seeds.data(),false);
+    for(size_t s=0;s<8;++s){
+        bool suffix=false;
+        for(const auto& item:e.SamplingCandidates(4096,e.seeds[s],8,4096))
+            if(item.second->inputAngles==pair)suffix=true;
+        Require(suffix,"singleton worker repeated the full trace");
+        Require(actual.levels[0][s].size()==1,"padding promoted into result");
+        for(int k=0;k<16;++k){
+            const auto v=actual.levels[0][s][0][k];
+            Close(v,direct[s].matrix[1][k],"singleton Mueller differs");
+            Close(v,restored.levels[0][s][0][k],"singleton changed on recovery");
+        }
+    }
+    std::cout<<"staged singleton controls="<<cv<<" verified\n";
+}
 int main(int argc,char** argv){
     try{
+        if(argc==4&&std::string(argv[1])=="--prefix-companion"){
+            for(bool cv:{false,true})CheckPrefixCompanion(std::string(argv[2])+"/"+Number(cv),argv[3],cv);
+            return 0;
+        }
         if(argc==4&&std::string(argv[1])=="--level-half"){
             for(bool cv:{false,true})for(bool pack:{false,true})
                 CheckLevelHalf(std::string(argv[2])+"/"+Number(cv)+Number(pack),argv[3],cv,pack);
@@ -477,6 +538,7 @@ int main(int argc,char** argv){
         }
         Require(argc==3,"OUTPUT BINARY");
         CheckWindowReceipt(std::string(argv[1])+"/receipts");
+        CheckPrefixCompanion(std::string(argv[1])+"/companion",argv[2],true);
         CheckSliceGuards(std::string(argv[1])+"/guards",argv[2]);
         for(bool cv:{false,true})
             CheckLevelHalf(std::string(argv[1])+"/halves"+Number(cv),argv[2],cv,cv);

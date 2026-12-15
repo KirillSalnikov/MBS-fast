@@ -115,8 +115,17 @@ AdaptiveData EvaluateUniformBudget(Engine& e,const std::vector<int>& depths,cons
     auto subsetFor=[&](size_t level,int count,const std::vector<size_t>& rows){
         std::vector<double> subset;for(size_t r:rows)subset.push_back(x[r]);
         if(subset.size()==1){double padding;
-            if(!CachedPrefixPadding(e,count,depths[level],level?depths[level-1]:0,subset[0],seeds,padding))
+            if(!CachedPrefixPadding(e,count,depths[level],level?depths[level-1]:0,subset[0],seeds,padding)){
                 padding=x.size()>1?(x[0]==subset[0]?x.back():x[0]):(e.theta.front()==subset[0]?e.theta.back():e.theta.front());
+                if(prefetch&&depths.size()==1){
+                    const double prior=padding;
+                    padding=StagedPrefixCompanion(e,count,depths[level],subset[0],prior,seeds);
+                    if(padding!=prior)e.Log("staged_prefix_companion","{\"target\":"+Number(subset[0])
+                        +",\"previous_padding\":"+Number(prior)+",\"theta\":"+Number(padding)
+                        +",\"orientations\":"+Number(count)+",\"depth\":"+Number(depths[level])
+                        +",\"phi\":"+Number(e.phi)+"}");
+                }
+            }
             subset.push_back(padding);std::sort(subset.begin(),subset.end());}
         return subset;
     };

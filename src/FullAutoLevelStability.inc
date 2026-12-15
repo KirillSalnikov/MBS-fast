@@ -133,7 +133,7 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
                 const auto start=missing.size();
                 std::set_difference(group.second.begin(),group.second.end(),cached.begin(),cached.end(),
                                     std::back_inserter(missing));
-                if(group.first.second==128&&missing.size()>start&&e.LevelHalfEnabled()){
+                if(group.first.second==128&&missing.size()>start){
                     const auto x=Angles(e.theta,std::vector<size_t>(missing.begin()+start,missing.end()));
                     for(int depth:checkDepths)e.UseLevelHalves(group.first.second,depth,x);
                 }
