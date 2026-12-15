@@ -194,6 +194,37 @@ matching sample was insufficient. The
 phase timings to measure the actual change. A pilot, a fixed small set of
 directions or a previously committed packet can still use a narrow grid.
 
+### Required rows at the same final base count
+
+For a coherent joined rosette with automatic depth selection and
+`staged-trace`, a 4× growth request can end at the same count as a 2×
+request. With productive padding enabled, the local single-GPU planner
+can include the latter on the former's base trace. It keeps the leading
+stencil, residual counts, fixed azimuthal rule and higher levels intact.
+This path needs separate depths, a pipelined kernel, explicit dispatch
+threads and the same cache and control rules as above. It admits only
+independent rows already required by the prefix check. All eight previous
+estimates must exist and the requested target must be missing for all
+eight scrambles. The ordinary cutoff window checks still decide reuse.
+
+For each active fast and balanced main term, measure the wait on narrow
+packets with the same worker placement, count and profile. Require at
+least four scrambles and at least 50% wait. For a width W and measured
+wall and non-wait times per orientation t and c, the capacity is bounded
+by min(4W, 0.8 W min(t, t_narrow) / c, 64). A wider sample from a matching
+second half or full window must have at least four common scrambles and
+its cost per orientation must be within a factor of 1.25 of the narrow
+window. Intersect the limits for both main terms. Limit a window that
+can reuse its first half to 32 rows.
+
+Reprice all terms, even when an unrelated depth in the unbounded proposal
+lacks a price. Keep the forecast job count unchanged. Stay within the
+round budget, or within 120% of the original cost if the selected work
+already exceeds it. Inspect `required_base_trace_rows`,
+`required_base_trace_windows`, `required_base_before_seconds` and
+`required_base_after_seconds` in the round receipt. Compare elapsed time
+over the same requested rows, including all signed corrections.
+
 ### Expensive interpolation knots
 
 The same opt-in scheduling mode can defer growth of the longest base

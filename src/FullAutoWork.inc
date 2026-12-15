@@ -106,6 +106,9 @@ class AdditionalWork {
         size_t observations=0;
         std::map<int,CountTimings> measuredPackets;
         PacketRate rate;
+        // Keep suffix timings out of the original zero-offset forecaster.
+        // Only a second half of an exact doubled prefix can use this table.
+        PacketRate secondHalf;
     };
     // Keep native timing recipes separate from physical cache identities.
     // Corrected parents are assembled; their actual workers have child hashes.
@@ -272,15 +275,15 @@ public:
             // An earlier placement survives in the checkpoint. Its timings
             // remain in the base model but cannot calibrate widths for a
             // different fixed producer count (or disable them permanently).
-            if(measureWidths&&!j.offset&&(!e.dispatchThreads||j.preparationThreads==e.dispatchThreads)
+            if(measureWidths&&(!j.offset||(tracePacking&&j.offset==j.count))&&(!e.dispatchThreads||j.preparationThreads==e.dispatchThreads)
                 &&j.inputAngles.size()<=(tracePacking?256u:128u)&&j.preparationThreads>0&&j.processingSeconds>0
                 &&j.diffractionSeconds>0&&std::isfinite(j.diffractionSeconds)){
                 const auto seed=std::find(seeds.begin(),seeds.end(),j.seed);
                 if(seed!=seeds.end()){
                     const unsigned bit=1u<<(seed-seeds.begin());
-                    p.measuredPackets[j.count].Observe(j,bit);
+                    if(!j.offset)p.measuredPackets[j.count].Observe(j,bit);
                     if(tracePacking&&e.dispatchThreads>0&&e.local&&e.incremental&&e.angularCache&&e.QueueEnabled())
-                        p.rate.Observe(j,bit);
+                        (j.offset?p.secondHalf:p.rate).Observe(j,bit);
                 }
             }
             ++p.observations;
@@ -289,6 +292,90 @@ public:
     }
     size_t CoverageIndexBytes()const{return coverageBudget->bytes;}
     size_t CoverageIndexLimit()const{return coverageBudget->limit;}
+    // A worker consuming W rows in P seconds spent P-wait on the consumer
+    // side, including packet setup and transfer. Charge *all* that time per
+    // row when projecting a larger width. Leave 20% of the producer interval
+    // free. This model applies only to extra rows on an already paid trace.
+    // Keep a full window and a doubled window's second half distinct. A
+    // wider observation on the other window is usable only with matching
+    // scrambles and comparable wall time per orientation.
+    size_t SpareTraceWidth(int depth,int count,size_t occupied)const{
+        if(occupied>32||count<1024||count>e.orientationBlock)return 0;
+        auto capacity=[&](int role,int n)->size_t{
+            const auto found=profiles.find(Depth{depth,0,role});
+            if(found==profiles.end())return 0;
+            const auto& p=found->second;
+            size_t limit=64;
+            bool supported=false;
+            using Widths=std::map<size_t,PacketRate::Sample>;
+            const auto full=p.rate.samples.find(n),half=p.secondHalf.samples.find(n/2);
+            const Widths* windows[]={full==p.rate.samples.end()?nullptr:&full->second,
+                                    half==p.secondHalf.samples.end()?nullptr:&half->second};
+            for(const auto* window:windows){
+                if(!window)continue;
+                PacketRate::Sample small;
+                for(const auto& item:*window){
+                    const auto& s=item.second;
+                    if(item.first>=2&&item.first<=std::max(size_t(4),occupied)&&
+                       PacketRate::Replicated(s.seeds)&&s.seconds>=1.)
+                        small.Add(s.orientations,s.seconds,s.waiting,s.seeds);
+                }
+                if(!(small.seconds>0.))continue;
+                if(small.waiting<.50*small.seconds)return 0;
+                supported=true;
+                const double reference=small.seconds/small.orientations;
+                double best=0.;
+                for(const auto* source:windows)if(source)for(const auto& item:*source){
+                    const size_t width=item.first;
+                    const auto& s=item.second;
+                    if(width<2||width>64||!PacketRate::Replicated(s.seeds&small.seeds)||s.seconds<1.)continue;
+                    const double wall=s.seconds/s.orientations;
+                    if(source!=window&&(wall<.8*reference||wall>1.25*reference))continue;
+                    const double consumer=(s.seconds-s.waiting)/s.orientations;
+                    if(!(consumer>0.)||s.waiting<.2*s.seconds)continue;
+                    best=std::max(best,std::min(4.*width,.80*width*std::min(wall,reference)/consumer));
+                }
+                limit=std::min(limit,size_t(std::min(64.,best)));
+            }
+            return supported?limit:0;
+        };
+        size_t width=capacity(1,count);
+        const Engine::CutoffSampleCounts legs(count);
+        if(!legs.BalancedTermsCancel())
+            width=std::min(width,capacity(3,legs.correction));
+        return width;
+    }
+    // Production coverage, including projected and assembled sources. Never
+    // add work to a partially populated set of scrambles.
+    bool FreshTraceRow(int depth,int count,double theta){
+        for(unsigned seed:seeds)if(Covered(count,0,depth,0,seed,theta))return false;
+        return true;
+    }
+    // Only propose 2x rows backed by the complete previous production
+    // estimate. If the main trace can use a cached first half, don't add
+    // rows lacking that child. This is a conservative scheduling hint.
+    // CutoffWindowSource still verifies the command, coefficients and
+    // provenance before any actual reuse.
+    bool HasBasePrefix(int depth,int count,double theta,bool checkFast){
+        const auto recipe=checkFast?Hash(e.ExecutionHash()+" staged-fast-child-v1"):std::string();
+        for(unsigned seed:seeds){
+            if(!Covered(count,0,depth,0,seed,theta))return false;
+            if(!checkFast)continue;
+            bool found=false;
+            for(const auto& item:e.SamplingCandidates(count,seed,depth,0)){
+                const Job& j=*item.second;
+                if(j.executionHash==recipe&&!j.paired&&!j.pairedDepth&&j.phi==e.phi&&
+                   j.block==e.kernel.block&&j.warp==e.kernel.warp&&j.pipeline==e.kernel.pipeline&&
+                   j.mirrored==e.mirror&&j.hasControls==e.controls&&
+                   std::binary_search(j.inputAngles.begin(),j.inputAngles.end(),theta)&&
+                   (j.folder==e.root+"/jobs/c"+j.identity||j.folder==e.root+"/jobs/v"+j.identity)){
+                    found=true;break;
+                }
+            }
+            if(!found)return false;
+        }
+        return true;
+    }
     bool HasPacketRates()const{
         for(const auto& item:profiles)for(const auto& group:item.second.rate.samples)
             if(!group.second.empty()&&group.second.rbegin()->first>=12)return true;

@@ -66,7 +66,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         for(size_t id:ids){
             for(size_t l=0;l<current.size();++l)if(proposed[l][id]>current[l][id]){++growing;break;}
         }
-        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v14\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
+        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v15\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
             +",\"physical_gpus\":"+Number(RoundPhysicalGpus(e))+",\"selected_growing_rows\":"+Number(growing)
             +",\"selected_worker_seconds\":"+(original.profiled?Number(original.seconds):"null")+",\"advisory_worker_seconds\":"+Number(budget)
@@ -489,6 +489,15 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             selected,forecast,original,budget,estimate,&depths,boundedPrefixStep);
         active+=tracePack.cohorts;
     }
+    BaseTraceFill fill;
+    if(accepted&&requiredPrefixes&&!separatePhi&&cohorts.empty()&&
+       (knots.empty()||residualCounts)&&e.executionRound<e.roundLimit-2){
+        const bool rates=forecast.packetRates;
+        auto quote=[&](const Budgets& counts){return computePrice(counts,rates);};
+        fill=FillRequiredBaseTraces(e,work,current,wanted,*requiredPrefixes,residualCounts,
+                                    depths,ids,rank,coupled,selected,forecast,quote,budget);
+        active+=fill.rows;
+    }
     if(accepted)proposed=selected;
     size_t growing=0;for(size_t id:ids){bool grows=false;for(size_t l=0;l<current.size();++l)grows=grows||proposed[l][id]>current[l][id];growing+=grows;}
     if(!timedRows.empty()&&growing==timedRows.size()){
@@ -500,7 +509,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             e.unknownRound.workerSeconds=e.nativeWorkerSeconds;e.unknownRound.nativeBlocks=e.nativeCommitted;
         }
     }
-    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v14\",\"applied\":"+std::string(accepted?"true":"false")
+    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v15\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"original_forecast_profiled\":"+(original.profiled?"true":"false")
@@ -533,11 +542,13 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"trace_pack_recent_wait_fraction\":"+(tracePack.recent>=0?Number(tracePack.recent):"null")
         +",\"trace_pack_base_seconds\":"+Number(tracePack.base)+",\"trace_pack_apart_seconds\":"+Number(tracePack.separate)
         +",\"trace_pack_combined_seconds\":"+Number(tracePack.combined)
+        +",\"required_base_trace_rows\":"+Number(fill.rows)+",\"required_base_trace_windows\":"+fill.windows
+        +",\"required_base_before_seconds\":"+Number(fill.before)+",\"required_base_after_seconds\":"+Number(fill.after)
         +",\"matching_batch_forecasts\":"+Number(batchForecasts)+",\"matching_batch_cohorts\":"+Number(batchCohorts)
         +",\"sharing_backfill_admissions\":"+sharingDecisions.str()
         +",\"shared_trace_efficiency_preserved\":"+(boundedPrefixStep?"null":(preservedSharing?"true":"false"))
-        +",\"partition_overhead_scope\":"+Quoted(boundedPrefixStep?"before_prefix_step":"selected_partition")
-        +",\"final_partition_overhead_fraction\":"+(boundedPrefixStep?"null":Number(partitionOverhead))
+        +",\"partition_overhead_scope\":"+Quoted(boundedPrefixStep?"before_prefix_step":fill.rows?"before_base_trace_fill":"selected_partition")
+        +",\"final_partition_overhead_fraction\":"+((boundedPrefixStep||fill.rows)?"null":Number(partitionOverhead))
         +",\"partition_cost_model\":\"selected plus complementary cached-work forecast\",\"partition_overhead_fraction\":"+Number(partitionOverhead)
         +",\"allowed_partition_overhead_fraction\":"+Number(overheadLimit)
         +",\"within_forecast_budget\":"+((accepted?forecast.profiled:original.profiled)&&(accepted?forecast.seconds:original.seconds)<=budget?"true":"false")

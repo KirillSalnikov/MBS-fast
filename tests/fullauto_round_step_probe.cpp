@@ -185,6 +185,132 @@ void MeasuredPacketCost(const std::string& root){
     std::cout<<"PASS measured packet costs, two matching seeds, bounded width and offset fallback\n";
 }
 
+void RequiredBaseTraces(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
+    e.controls=e.sharedMeans=e.balancedCorrection=e.kernel.pipeline=e.extendCutoffChild=true;
+    e.cutoffPolicy="staged-trace";e.selectedCutoff="off";e.gpus={"0"};e.dispatchThreads=4;
+    e.phi=64;e.orientationBlock=65536;e.executionRound=40;e.roundLimit=512;
+    e.nativeProfiledBlocks=80;e.nativeProcessingSeconds=1000;e.nativePreparedWaitSeconds=900;
+    e.unknownRoundFeedback=e.pricedSubround=true;
+    const std::vector<int> depths={14,16};
+    std::vector<size_t> ids;Statistics stats;
+    stats.interval.resize(32);stats.ratioInterval.resize(32);
+    for(size_t i=0;i<32;++i){ids.push_back(i);stats.interval[i][0]=.1-.001*i;}
+    Budgets base(2,std::vector<int>(32,256));base[0].assign(32,1024);
+    base[0][0]=base[0][1]=512;
+    auto wanted=base,required=base;
+    wanted[0].assign(32,2048);
+    for(size_t i=3;i<31;++i)required[0][i]=2048;
+    // Future high-level work has no profile. The leading 4x stencil alone
+    // already exceeds the budget. Its selected jobs and the 2x extras have
+    // complete profiles, including all three distinct cutoff recipes.
+    wanted[1][31]=512;
+    size_t serial=0;
+    auto add=[&](Job j,bool child=false){
+        j.identity="fill"+Number(++serial);j.folder=e.root+"/jobs/"+(child?"c":"j")+j.identity;
+        e.CacheJob(j);
+    };
+    for(const auto& req:BudgetRequests(e,depths,base,ids))for(auto seed:e.seeds){
+        Job j;e.SetSampling(j,req.count,seed,req.depth,req.angles,false);j.assembled=true;add(j);
+    }
+    // Target row 3 already exists for one scramble. Do not disturb it.
+    Job partial;e.SetSampling(partial,2048,e.seeds.front(),14,{e.theta[3]},false);partial.assembled=true;add(partial);
+    const auto recipe=e.ExecutionHash();
+    auto measure=[&](size_t k,int offset,int threads){
+        for(const auto role:{std::string(" staged-fast-child-v1"),std::string(" staged-balanced-child-v1"),std::string(" off-child-v1")}){
+            const int count=(role[1]=='o'?64:role.find("fast")!=std::string::npos?2048:256);
+            Job j;e.SetSampling(j,offset?count/2:count,e.seeds[k],14,{e.theta[0],e.theta[1]},false);
+            j.executionHash=Hash(recipe+role);j.offset=offset?j.count:0;
+            j.seconds=j.traceSeconds=j.processingSeconds=.12*j.count;
+            j.preparedWaitSeconds=.9*j.seconds;j.diffractionSeconds=.1*j.seconds;
+            j.preparationThreads=threads;j.pipelineChunks=8;add(j,true);
+        }
+    };
+    for(size_t s=0;s<3;++s)measure(s,0,4);
+    measure(3,0,6);
+    Require(!AdditionalWork(e,e.seeds.data()).SpareTraceWidth(14,2048,2),
+        "mixed placements or fewer than four distinct seeds enabled a wider packet");
+    measure(3,0,4);
+    AdditionalWork work(e,e.seeds.data());
+    Require(work.SpareTraceWidth(14,2048,2)==8,"narrow fast and balanced capacities not intersected");
+    const auto first=std::vector<RoundOutputPriority>{{10.,{0,1}}};
+    auto selected=wanted;
+    BoundRoundWork(e,work,base,selected,depths,ids,stats,{}, {},nullptr,first,&required);
+    const auto receipt=Read(root+"/round_work_limit.json");
+    Require(receipt.find("\"original_forecast_profiled\":false")!=std::string::npos&&
+            receipt.find("\"required_base_trace_rows\":6")!=std::string::npos,
+            "unknown future level serialized a fully priced required trace");
+    Require(selected[0][0]==2048&&selected[0][1]==2048&&selected[0][2]==1024&&selected[0][3]==1024&&
+            selected[1]==base[1]&&std::count(selected[0].begin(),selected[0].end(),2048)==8,
+            "changed coupled stencil, optional row, partially cached seed or another depth");
+    auto initial=base;initial[0][0]=initial[0][1]=2048;
+    auto quote=[&](const Budgets& b){return work.Forecast(BudgetRequests(e,depths,b,ids));};
+    const auto start=quote(initial),end=quote(selected);
+    Require(start.profiled&&start.seconds>1800&&end.profiled&&start.jobs==end.jobs&&end.seconds<=1.2*start.seconds,
+            "extra trace launched or indivisible cost allowance exceeded");
+    std::vector<std::pair<double,std::vector<size_t>>> rank;
+    for(size_t i=2;i<32;++i)rank.push_back({1.,{i}});
+    auto verify=[&](int test){
+        auto proposal=initial;auto price=start;
+        e.productivePadding=test!=1;e.sharedMeans=test!=2;e.depthSharing=test==3;
+        e.automaticJoinedRosette=test!=4;e.dispatchThreads=test==5?0:4;
+        e.cutoffPolicy=test==6?"staged":"staged-trace";e.coherent=test!=7;
+        Budgets res(2,std::vector<int>(32,256));if(test==8)res[0][0]=res[0][1]=512;
+        auto guarded=[&](const Budgets& b){
+            WorkForecast q=quote(b);
+            if(b!=initial){
+                if(test==9)++q.jobs;
+                if(test==10)q.profiled=false;
+                if(test==11)q.seconds=1.21*start.seconds;
+                if(test==12)q.seconds=start.seconds+2.;
+            }
+            return q;
+        };
+        auto decision=FillRequiredBaseTraces(e,work,base,wanted,required,&res,depths,ids,
+            rank,{0,1,4},proposal,price,guarded,test==12?start.seconds+1.:1800.);
+        if(test)Require(!decision.rows&&proposal==initial,"unsafe base trace widening");
+        else Require(decision.rows==6&&proposal[0][4]==base[0][4],"split another output stencil");
+    };
+    for(int test=1;test<=12;++test)verify(test);
+    verify(0);
+    // Only a second-half profile is available on this placement.
+    for(size_t k=0;k<4;++k)measure(k,1,8);
+    e.dispatchThreads=8;
+    AdditionalWork suffix(e,e.seeds.data());
+    Require(suffix.SpareTraceWidth(14,2048,2)==8&&suffix.SpareTraceWidth(14,4096,2)==0,
+            "second-half timing ignored or used at the wrong count");
+    Require(!suffix.HasBasePrefix(14,1024,e.theta[5],true),"missing fast prefix promoted");
+    for(unsigned seed:e.seeds){
+        Job j;e.SetSampling(j,1024,seed,14,{e.theta[5],e.theta[6]},false);
+        j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
+    }
+    Require(suffix.HasBasePrefix(14,1024,e.theta[5],true),"complete fast prefix rejected");
+    // Narrow full runs can be the only narrow observations. A wider 2x
+    // suffix which ends at the identical count has to match on both legs.
+    auto wide=[&](size_t k,int threads,bool slow,bool balanced){
+        const int half=balanced?128:1024;
+        Job j;e.SetSampling(j,half,e.seeds[k],14,
+                           std::vector<double>(e.theta.begin(),e.theta.begin()+16),false);
+        j.executionHash=Hash(recipe+(balanced?" staged-balanced-child-v1":" staged-fast-child-v1"));
+        j.offset=half;j.seconds=j.traceSeconds=j.processingSeconds=(slow?.40:.12)*half;
+        j.preparedWaitSeconds=.85*j.seconds;j.diffractionSeconds=.15*j.seconds;
+        j.preparationThreads=threads;j.pipelineChunks=8;add(j,true);
+    };
+    auto capacity=[&](){return AdditionalWork(e,e.seeds.data()).SpareTraceWidth(14,2048,2);};
+    e.dispatchThreads=4;
+    for(size_t k=0;k<4;++k){wide(k,4,false,false);wide(k+4,4,false,true);}
+    Require(capacity()==8,"mixed disjoint scrambles across windows");
+    for(size_t k=0;k<3;++k)wide(k,4,false,true);
+    Require(capacity()==8,"three common scrambles accepted");
+    wide(3,4,false,true);
+    Require(capacity()==64,"matching full and half windows not recognized");
+    e.dispatchThreads=12;
+    for(size_t k=0;k<4;++k){measure(k,0,12);wide(k,12,true,false);wide(k,12,false,true);}
+    Require(capacity()==8,"unrelated producer rates pooled across windows");
+    std::cout<<"PASS required 2x rows on an indivisible 4x stencil, all seed, placement and timing guards\n";
+}
+
 void RequiredPacketRates(const std::string& root){
     ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
     e.nonconvexGeometry=e.coherent=e.productivePadding=e.kernel.pipeline=true;
@@ -556,6 +682,7 @@ int main(int argc,char** argv){try{
     WaitDrivenCohorts(root+"/wait_cohorts");
     MeasuredPacketCost(root+"/measured_packets");
     RequiredPacketRates(root+"/required_packets");
+    RequiredBaseTraces(root+"/required_base");
     if(argc==3)MeasuredCutoffPartition(root+"/measured_partition",argv[2]);
     CompatibleBackfill(root+"/compatible_backfill");
     TraceSharingBatch(root+"/trace_sharing_batch");

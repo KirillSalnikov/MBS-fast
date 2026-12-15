@@ -35,7 +35,8 @@ def main():
                '--fullauto-resources', 'off', '--cutoff-profile', 'off', '--phi-points', '4',
                '--scattering-grid', '0', '180', '4', '8', '--fullauto-initial', '256',
                '--fullauto-orientation-block', '128', '--fullauto-depth-sharing', 'off',
-               '--fullauto-work-queue', 'on', '--output', str(out/'failed_audit')]
+               '--fullauto-work-queue', 'on', '--fullauto-final-audit', 'on',
+               '--output', str(out/'failed_audit')]
     (out/'failed_audit.args').write_text('\n'.join(command)+'\n')
     started = time.monotonic()
     with (out/'failed_audit.log').open('w') as log:
