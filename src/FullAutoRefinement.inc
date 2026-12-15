@@ -87,6 +87,10 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
         std::ostringstream& log,const std::vector<double>& discrepancy={},const Budgets& observedCounts={},
         std::vector<size_t>* scheduledSupport=nullptr,size_t* scheduledLevel=nullptr){
     auto values=WeightedLevels(data,evaluated,weights);
+    const auto slope=data.slopeDelta.find(query);
+    const bool pairedSlope=slope!=data.slopeDelta.end()&&reason=="interpolated_output"&&observedCounts.empty();
+    if(pairedSlope)for(size_t s=0;s<8;++s)for(int j=0;j<16;++j)
+        values[0][s][0][j]+=slope->second[s][j];
     if(!observedCounts.empty()){
         Require(observedCounts.size()==depths.size(),"audit refinement budget level mismatch");
         for(auto& level:values)for(auto& seed:level)seed[0].fill(0);
@@ -143,7 +147,7 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
     SupportPlan plan;
     if(best==0&&best<choices.size()&&choices[0].profiled&&choices[0].seconds>0
        &&e.productivePadding&&e.incremental&&e.local&&e.QueueEnabled()&&(!e.controls||e.sharedMeans)
-       &&reason=="interpolated_output"&&discrepancy.empty()&&observedCounts.empty()){
+       &&reason=="interpolated_output"&&!pairedSlope&&discrepancy.empty()&&observedCounts.empty()){
         auto candidate=ShorterBaseSupport(e,current[0],evaluated,data,weights,metric.element,ratio,
                                          centered[0],total,choices[0].reduction);
         if(!candidate.growing.empty()&&price(0,candidate.growing,candidate.seconds)

@@ -426,13 +426,17 @@ double RotationEquivalenceBound(const Samples& candidate,const Samples& referenc
     if(!std::isfinite(relative)||!std::isfinite(largestRatio)||relative>=1)return 1e100;
     return ratios?std::max(relative,relative*(1+largestRatio)/(1-relative)):relative;
 }
+double LocalDerivativeWeight(const std::vector<double>& x,size_t first,size_t width,size_t i,size_t j){
+    double coefficient=0;
+    if(j==i){for(size_t k=first;k<first+width;++k)if(k!=i)coefficient+=1/(x[i]-x[k]);}
+    else{coefficient=1/(x[j]-x[i]);for(size_t k=first;k<first+width;++k)if(k!=i&&k!=j)coefficient*=(x[i]-x[k])/(x[j]-x[k]);}
+    return coefficient;
+}
 Matrix LocalCubicInterpolate(const std::vector<double>& x,const Matrix& y,const std::vector<double>& query){
     const size_t n=x.size();Require(n>=2&&y.size()==n,"invalid local spline dimensions");for(size_t i=1;i<n;++i)Require(x[i]>x[i-1],"nonincreasing local spline coordinates");
     Matrix derivative(n);const size_t width=std::min(size_t(4),n);
     for(size_t i=0;i<n;++i){const size_t first=std::min(i?i-1:0,n-width);
-        for(size_t j=first;j<first+width;++j){double coefficient;
-            if(j==i){coefficient=0;for(size_t k=first;k<first+width;++k)if(k!=i)coefficient+=1/(x[i]-x[k]);}
-            else{coefficient=1/(x[j]-x[i]);for(size_t k=first;k<first+width;++k)if(k!=i&&k!=j)coefficient*=(x[i]-x[k])/(x[j]-x[k]);}
+        for(size_t j=first;j<first+width;++j){const double coefficient=LocalDerivativeWeight(x,first,width,i,j);
             for(int c=0;c<16;++c)derivative[i][c]+=coefficient*y[j][c];}}
     Matrix output(query.size());for(size_t r=0;r<query.size();++r){const double q=query[r];Require(q>=x.front()-1e-12&&q<=x.back()+1e-12,"local spline extrapolation forbidden");
         size_t i=std::upper_bound(x.begin(),x.end(),q)-x.begin();i=i?i-1:0;i=std::min(i,n-2);const double h=x[i+1]-x[i],u=(q-x[i])/h;
@@ -446,9 +450,7 @@ std::vector<std::pair<size_t,double>> LocalCubicWeights(const std::vector<double
     std::map<size_t,double> weights;weights[i]=2*u*u*u-3*u*u+1;weights[i+1]=-2*u*u*u+3*u*u;
     const size_t width=std::min(size_t(4),n);
     for(size_t at:{i,i+1}){const size_t first=std::min(at?at-1:0,n-width);const double factor=h*(at==i?u*u*u-2*u*u+u:u*u*u-u*u);
-        for(size_t j=first;j<first+width;++j){double coefficient=0;
-            if(j==at){for(size_t k=first;k<first+width;++k)if(k!=at)coefficient+=1/(x[at]-x[k]);}
-            else{coefficient=1/(x[j]-x[at]);for(size_t k=first;k<first+width;++k)if(k!=at&&k!=j)coefficient*=(x[at]-x[k])/(x[j]-x[k]);}
+        for(size_t j=first;j<first+width;++j){const double coefficient=LocalDerivativeWeight(x,first,width,at,j);
             weights[j]+=factor*coefficient;}}
     std::vector<std::pair<size_t,double>> result;for(const auto& w:weights)if(w.second!=0)result.push_back(w);return result;
 }
@@ -1935,12 +1937,16 @@ struct Engine {
         Log("cache_restored","{\"restore_threads\":"+Number(restoreThreads)+",\"indexed_jobs\":"+Number(cache.size())+",\"payload_validation\":\"before use, including dependencies\",\"seconds\":"+Number(Seconds()-started)+"}");
         std::cout<<"fullauto restored cached index: "<<cache.size()<<" (matrices and sources verified before use)"<<std::endl;
     }
-    std::string WriteWeights(const std::vector<double>& x) {
+    std::string EncodedWeights(const std::vector<double>& x)const{
         if(!controls||weights.empty())return "";
         std::ostringstream f;f<<"theta_deg reflection_weight shadow_weight\n"<<std::setprecision(17);
         for(double q:x){size_t k=std::upper_bound(weightTheta.begin(),weightTheta.end(),q)-weightTheta.begin();k=k?k-1:0;k=std::min(k,weightTheta.size()-2);
             double t=(q-weightTheta[k])/(weightTheta[k+1]-weightTheta[k]);f<<q;for(int j=0;j<2;++j)f<<' '<<((1-t)*weights[k][j]+t*weights[k+1][j]);f<<'\n';}
-        std::string path=root+"/weights_"+Hash(f.str())+".tsv";Atomic(path,f.str());return path;
+        return f.str();
+    }
+    std::string WriteWeights(const std::vector<double>& x) {
+        const auto text=EncodedWeights(x);if(text.empty())return "";
+        std::string path=root+"/weights_"+Hash(text)+".tsv";Atomic(path,text);return path;
     }
     std::string MeanCache(const std::string& gridHash)const{return requestedMeanCache.empty()?(sharedMeans?root+"/means_shared.cache":root+"/mean_"+gridHash+".cache"):requestedMeanCache;}
     void SetSampling(Job& j,int n,unsigned seed,int depth,const std::vector<double>& x,bool paired){
@@ -2957,9 +2963,13 @@ struct Engine {
     }
     std::array<double,2> ScalarWeights(double angle)const{std::array<double,2> b{{1,1}};if(weights.empty())return b;
         size_t k=std::upper_bound(weightTheta.begin(),weightTheta.end(),angle)-weightTheta.begin();k=k?k-1:0;k=std::min(k,weightTheta.size()-2);double t=(angle-weightTheta[k])/(weightTheta[k+1]-weightTheta[k]);for(int c=0;c<2;++c)b[c]=(1-t)*weights[k][c]+t*weights[k+1][c];return b;}
+    void CorrectPolarRow(const Job& job,size_t r,Mueller& row)const{
+        const auto b=Polar(job.angles[r]);const auto& c=job.controls[r];
+        for(int j=1;j<16;++j)row[j]+=b[0][j]*(c[1]-c[3])+b[1][j]*(c[2]-c[4]);
+    }
     Samples Data(const std::vector<Job>& jobs,bool correctPolar=true){Samples s;for(const auto& job:jobs){Matrix m=job.matrix;
-        if(correctPolar&&controls&&!polarWeights.empty())for(size_t r=0;r<m.size();++r){const auto b=Polar(job.angles[r]);const auto& c=job.controls[r];
-            for(int j=1;j<16;++j)m[r][j]+=b[0][j]*(c[1]-c[3])+b[1][j]*(c[2]-c[4]);}s.push_back(m);}return s;}
+        if(correctPolar&&controls&&!polarWeights.empty())for(size_t r=0;r<m.size();++r)CorrectPolarRow(job,r,m[r]);
+        s.push_back(std::move(m));}return s;}
     double Cost(const std::vector<Job>& j,int n){double s=0;for(const auto& v:j)s+=v.seconds;return s/j.size()/n;}
     void SetMirror(bool value){if(mirror!=value)mirrorError=0;mirror=value;statistical=eps-interpolation-depthBudget-(mirror?eps/256:0)-(controls?eps/64:0)-((rotationBeta>1||rotationGamma>1)?eps/256:0)-(selectedCutoff!="requested"&&selectedCutoff!="off"?eps/8:0)-((resourcePolicy=="auto"||config.useGpu)?eps/1024:0);}
     void PrepareGOCutoffs(){

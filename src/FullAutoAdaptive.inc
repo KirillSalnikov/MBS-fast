@@ -5,7 +5,13 @@ std::string OutputDecisionPolicyIdentity(const Engine& e){
     return std::string(AngularSamplingPolicy())+"\n"+POOutputInterpolationPolicy(e.go,e.coherent);
 }
 using Budgets=std::vector<std::vector<int>>;
-struct AdaptiveData {std::vector<Samples> levels;std::vector<std::vector<double>> costs;std::vector<double> analytic;std::string sources;};
+using SlopeSamples=std::array<Mueller,8>;
+struct AdaptiveData {
+    std::vector<Samples> levels;std::vector<std::vector<double>> costs;std::vector<double> analytic;std::string sources;
+    std::map<double,SlopeSamples> slopeDelta;
+    std::string slopeReceipt;
+};
+#include "FullAutoMatchedSlopes.inc"
 std::vector<int> AdaptiveDepths(const Engine& e){
     std::vector<int> depths;for(int d:{std::max(1,e.target-4),std::max(1,e.target-2),e.target})if(depths.empty()||depths.back()!=d)depths.push_back(d);return depths;
 }
@@ -206,6 +212,9 @@ std::string ProductionOutputIdentity(const Engine& e,const AdaptiveState& state)
     for(size_t id:state.knots)support<<id<<' ';
     return OutputDecisionPolicyIdentity(e)+"\npo-support-v1 "+Hash(support.str());
 }
+std::string SlopeSourceIdentity(const AdaptiveData& data){
+    return data.slopeReceipt.empty()?std::string():"\npaired-base-slopes-v1 "+Hash(data.slopeReceipt);
+}
 void PromoteCoveredPOIntervals(Engine& e,AdaptiveState& state,const std::vector<size_t>& ids){
     // A gap of two grid indices has exactly one interior output. It is
     // already scheduled by AdaptiveGuards with its own eight scrambles.
@@ -223,9 +232,10 @@ void PromoteCoveredPOIntervals(Engine& e,AdaptiveState& state,const std::vector<
         +",\"production_counts_preserved\":true,\"accuracy_accepted\":false}");
 }
 std::string SaveRoundDiagnostics(Engine& e,const AdaptiveState& state,const AdaptiveData& stage,const Statistics& stats,const std::vector<size_t>& ids,const std::vector<double>& errors,const std::vector<double>& x){
-    const std::string folder=e.root+"/round_snapshots/round"+Number(state.round)+"_"+Hash(stage.sources+"\n"+ProductionOutputIdentity(e,state));
+    const std::string folder=e.root+"/round_snapshots/round"+Number(state.round)+"_"+Hash(stage.sources+"\n"+ProductionOutputIdentity(e,state)+SlopeSourceIdentity(stage));
     Directory(folder);ResidualBudgetFile(e,state,ids,folder);WriteMatrix(folder+"/mueller_evaluated.dat",x,stats.mean);WriteGrid(folder+"/theta_support.csv",Angles(e.theta,state.knots));
     Atomic(folder+"/stage_sources.tsv",stage.sources);
+    if(!stage.slopeReceipt.empty())Atomic(folder+"/matched_slope_sources.tsv",stage.slopeReceipt);
     std::ostringstream table;table<<"theta_deg,is_support,interpolation_residual95,previous_available,half_prefix_stable";
     for(size_t l=0;l<state.counts.size();++l)table<<",N_level"<<l;
     for(int j=0;j<16;++j)table<<",estimated95_M"<<j/4+1<<j%4+1<<"_scaled_M11";
@@ -244,13 +254,13 @@ std::string SaveRoundDiagnostics(Engine& e,const AdaptiveState& state,const Adap
 const char* BudgetPolicy();
 const char* PrefixStabilityPolicy(const Engine&);
 void UpdatePassStreak(Engine& e,AdaptiveState& state,bool passed,const AdaptiveData& data,const std::string& snapshot){
-    const std::string key=Hash(e.ExecutionHash()+data.sources+Number(e.statistical)+" "+Number(e.interpolation)+" "+BudgetPolicy()+" "+ProductionOutputIdentity(e,state)+" "+PrefixStabilityPolicy(e)+" "+Number(passed));
+    const std::string key=Hash(e.ExecutionHash()+data.sources+Number(e.statistical)+" "+Number(e.interpolation)+" "+BudgetPolicy()+" "+ProductionOutputIdentity(e,state)+SlopeSourceIdentity(data)+" "+PrefixStabilityPolicy(e)+" "+Number(passed));
     const std::string path=e.root+"/production_validation_receipt.tsv";bool reused=false;int result=std::min(state.streak,e.stablePasses);
     if(Exists(path)){const auto text=Read(path);const auto end=text.find('\n');Require(end!=std::string::npos&&Hash(text.substr(end+1))==text.substr(0,end),"production validation receipt changed");
         std::istringstream in(text.substr(end+1));std::string signature,savedKey,extra;int count;bool savedPass;
         Require(bool(in>>signature>>savedKey>>count>>savedPass)&&!(in>>extra)&&signature==e.signature&&count>=0,"invalid production validation receipt");
         if(savedKey==key&&savedPass==passed){result=std::min(count,e.stablePasses);reused=true;}
-    }else if(passed&&state.streak>0&&Exists(e.root+"/intermediate_current.json")){
+    }else if(passed&&data.slopeReceipt.empty()&&state.streak>0&&Exists(e.root+"/intermediate_current.json")){
         // Legacy checkpoints can already contain this decision's streak. A
         // matching saved estimator must not count again after an upgrade.
         const auto old=CompactJson(Read(e.root+"/intermediate_current.json"));
@@ -771,15 +781,18 @@ bool PhysicsAudit(Engine& e,const AdaptiveState& state,const std::vector<size_t>
 #include "FullAutoResumeRound.inc"
 #include "FullAutoPositiveSampling.inc"
 bool PublishedInterpolationCompatible(const Engine& e){
-    if(!UseLinearPOInterpolation(e.go,e.coherent))return true;
     const auto path=e.root+"/intermediate_current.json";
+    if(Exists(path)&&!SameSlopeSampling(e,CompactJson(Read(path))))return false;
+    if(!UseLinearPOInterpolation(e.go,e.coherent))return true;
     return Exists(path)&&CompactJson(Read(path)).find("\"interpolation_policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent)))!=std::string::npos;
 }
 bool PrepareOutputInterpolationPolicy(Engine& e,AdaptiveState& state,bool resumed){
     const auto path=e.root+"/interpolation_output_policy.json";
     const bool exists=Exists(path);
-    const bool changed=resumed&&(UseLinearPOInterpolation(e.go,e.coherent)||exists)
-        &&(!exists||CompactJson(Read(path)).find("\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent)))==std::string::npos);
+    const std::string prior=exists?CompactJson(Read(path)):"";
+    const bool changed=resumed&&(!SameSlopeSampling(e,prior)||
+        ((UseLinearPOInterpolation(e.go,e.coherent)||exists)
+        &&(!exists||prior.find("\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent)))==std::string::npos)));
     if(changed){
         // Commit the reset before publishing the new policy. On another
         // interruption an old snapshot still cannot restore its old pass:
@@ -788,7 +801,7 @@ bool PrepareOutputInterpolationPolicy(Engine& e,AdaptiveState& state,bool resume
         e.Log("interpolation_policy_changed","{\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent))
             +",\"pass_streak_reset\":true,\"native_blocks_retained\":true,\"output_gates_require_recheck\":true}");
     }
-    e.Record(path,"{\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent))
+    e.Record(path,"{\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent))+SlopeSamplingField(e)
         +",\"fixed_linear_operator\":true,\"same_weights_all_replicas_and_elements\":true,\"mean_commutes\":true"
         +",\"nonnegative_endpoint_weights\":"+(UseLinearPOInterpolation(e.go,e.coherent)?"true":"false")
         +",\"new_within_interval_extrema\":"+(UseLinearPOInterpolation(e.go,e.coherent)?"false":"null")
@@ -915,6 +928,11 @@ int RunAdaptive(Engine& e){
             e.Record(e.root+"/interpolation_production_mode.json",mode+",\"output_cache_policy\":\"complete-compatible-prefixes-v1\",\"geometry_counts_frozen_before_output_promotion\":true,\"geometry_sources_saved\":true,\"output_statistics_recomputed\":true}");
             common=!allDirect;
         }
+        // Interpolation bias is measured on matched sample counts. A zero
+        // expectation slope control can only affect the production estimate
+        // and its own eight-replica intervals, never the paired residual.
+        if(common&&!allDirect)
+            MatchProductionSlopes(e,state.knots,ids,state.counts.front(),depths.front(),stage,interp.output);
         bool positive=true;for(const auto& m:Mean(interp.output))positive=positive&&m[0]>0;
 
         Statistics output;if(positive)output=Estimate(interp.output);double outputCI=positive?StatisticalError(e,output):1e100;
@@ -955,6 +973,7 @@ int RunAdaptive(Engine& e){
         UpdatePassStreak(e,state,pass,stage,roundSnapshot);lastCI=std::max(stats.maxInterval,positive?output.maxInterval:1e100);lastInterpolation=interp.maximum;e.lastRatio=std::max(stats.maxRatioInterval,positive?output.maxRatioInterval:1e100);
         e.Record(e.root+"/intermediate_current.json","{\"converged\":false"+e.RefinementFields()+",\"interpolation_policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent))+",\"round\":"+Number(state.round)+",\"snapshot_folder\":"+Quoted(roundSnapshot)
             +",\"matrix\":"+Quoted(roundSnapshot+"/mueller_evaluated.dat")+",\"accuracy_and_parameters\":"+Quoted(roundSnapshot+"/parameters_accuracy.csv")
+            +SlopeSamplingField(e)+",\"matched_slope_rows\":"+Number(stage.slopeDelta.size())+",\"matched_slope_sources\":"+(stage.slopeReceipt.empty()?"null":Quoted(roundSnapshot+"/matched_slope_sources.tsv"))
             +",\"integrals\":"+(positive?Quoted(roundSnapshot+"/mueller_fullauto_integrals.tsv"):"null")+AngularSamplingFields(angularSampling)
             +",\"prefix_stability_policy\":"+Quoted(PrefixStabilityPolicy(e))+",\"all_level_prefix_pass\":"+(prefixCheck.passed?"true":"false")
             +",\"level_prefix_diagnostics\":"+Quoted(roundSnapshot+"/level_prefix_stability.csv")+",\"joint_prefix_diagnostics\":"+Quoted(roundSnapshot+"/joint_prefix_stability.csv")
@@ -962,6 +981,8 @@ int RunAdaptive(Engine& e){
             +",\"error_budget_policy\":"+Quoted(BudgetPolicy())+",\"combined_direct95\":"+Number(positive?budget.direct:1e100)+",\"combined_output95\":"+Number(positive?budget.output:1e100)+",\"numerical_round_passed\":"+(pass?"true":"false")+",\"pass_streak\":"+Number(state.streak)+",\"required_stable_passes\":"+Number(e.stablePasses)+"}");
         e.State("active",state.round,PeakBudgets(state.counts),ids.size(),lastCI,lastInterpolation,state.streak);
         BudgetFile(e,state,ids);Atomic(e.root+"/final_stage_sources.tsv",stage.sources);
+        if(!stage.slopeReceipt.empty()||Exists(e.root+"/matched_slope_sources.tsv"))
+            Atomic(e.root+"/matched_slope_sources.tsv",stage.slopeReceipt);
         std::ostringstream record;record<<state.round<<' '<<PeakBudgets(state.counts)[0]<<' '<<ids.size()<<' '<<state.knots.size()<<' '<<Number(stats.maxInterval)<<' '<<Number(outputCI)<<' '<<Number(interp.maximum)<<' '<<Number(change)<<' '<<state.streak;HistoryRecord(e,state.round,record.str());
         if(state.streak>=e.stablePasses){if(e.finalAudit)e.State("validating",state.round,PeakBudgets(state.counts),ids.size(),lastCI,lastInterpolation,state.streak);
             if(IndependentAudit(e,state,depths,stage,ids,&interp)){
