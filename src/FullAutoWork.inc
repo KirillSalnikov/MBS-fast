@@ -481,6 +481,11 @@ public:
         for(unsigned seed:seeds)if(Covered(count,0,depth,0,seed,theta))return false;
         return true;
     }
+    size_t MissingTraceSeeds(int depth,int count,double theta){
+        size_t missing=0;
+        for(unsigned seed:seeds)missing+=!Covered(count,0,depth,0,seed,theta);
+        return missing;
+    }
     // At restoration an individual child can already be durable while
     // the parent is not. Preserve that request's row set. The 64-sample
     // unpruned correction shared with the last completed count is not

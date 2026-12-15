@@ -290,6 +290,45 @@ void RequiredBaseTraces(const std::string& root){
     };
     for(int test=1;test<=15;++test)verify(test);
     verify(0);
+    {
+        const int oldTarget=e.target;e.target=18;
+        // Two new base rows, an incomplete row with three remaining
+        // scrambles and a fully cached row. All use the same second half.
+        for(size_t s=0;s<8;++s){
+            Job j;e.SetSampling(j,1024,e.seeds[s],14,{e.theta[17],e.theta[18]},false);
+            j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
+            Job p;e.SetSampling(p,2048,e.seeds[s],14,s<5?
+                std::vector<double>{e.theta[17],e.theta[18]}:std::vector<double>{e.theta[18]},false);
+            p.assembled=true;add(p);
+        }
+        AdditionalWork trial(e,e.seeds.data());
+        Require(trial.MissingTraceSeeds(14,2048,e.theta[17])==3&&
+                trial.MissingTraceSeeds(14,2048,e.theta[18])==0,"incorrect seed coverage");
+        const std::vector<std::pair<double,std::vector<size_t>>> order={{1.,{18}},{.5,{17}}};
+        for(int test=0;test<=5;++test){
+            auto prior=base;prior[0][0]=prior[0][1]=1024;
+            auto plan=prior;plan[0][0]=plan[0][1]=2048;
+            if(test==1)plan[0][1]=1024;
+            const auto first=plan;
+            auto cost=[&](const Budgets& b){
+                WorkForecast w;w.profiled=true;w.jobs=40;w.seconds=5000.;
+                if(b[0][17]==2048&&b[0][0]==2048){
+                    if(test==2)++w.jobs;
+                    w.seconds+=test==3?400.:100.;
+                }else if(b[0][17]==2048)w.seconds=1000.;
+                return w;
+            };
+            const std::set<size_t> locked=test==4?std::set<size_t>{17}:std::set<size_t>{};
+            auto price=cost(plan);
+            const auto d=FillRequiredBaseTraces(e,trial,prior,wanted,required,nullptr,depths,ids,order,
+                                                  locked,plan,price,cost,1800.,test==5);
+            if(test)Require(!d.rows&&plan==first,"unsafe seed subset enlargement");
+            else Require(d.rows==1&&plan[0][17]==2048&&plan[0][18]==1024&&
+                d.windows.find("\"partial_rows_added\":1,\"missing_row_seeds\":3")!=std::string::npos,
+                "failed to pack the three missing seeds only");
+        }
+        e.target=oldTarget;
+    }
     // Row 3 is already priced for one seed. Rows 0 and 1 still need all
     // seeds. Only add whole fresh rows, and never widen this on recovery.
     for(int test=0;test<4;++test){

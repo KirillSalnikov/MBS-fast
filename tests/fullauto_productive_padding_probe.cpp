@@ -22,6 +22,31 @@ int main(){
         e.nonconvexGeometry=false;e.ConfigurePlanning(true);Require(choose()==0,"convex schedule changed");
         unsetenv("MBS_FULLAUTO_PRODUCTIVE_PADDING");e.nonconvexGeometry=true;e.ConfigurePlanning(true);
         Require(choose()==0,"option unexpectedly active");
+        e.productivePadding=e.automaticJoinedRosette=e.kernel.pipeline=e.local=e.incremental=true;
+        e.angularCache=e.balancedCorrection=true;e.cutoffPolicy="staged-trace";e.target=18;
+        e.orientationBlock=65536;e.depthSharing=false;
+        const auto eligible=[&](){return e.CanUseSeedGrids(2048,0,14,0,e.seeds.data());};
+        Require(eligible()&&!e.CanUseSeedGrids(2048,1024,14,0,e.seeds.data())&&
+            !e.CanUseSeedGrids(2048,0,14,12,e.seeds.data())&&!e.CanUseSeedGrids(2048,0,16,0,e.seeds.data())&&
+            !e.CanUseSeedGrids(2048,0,14,0,training),"partial grids escaped the production base");
+        e.controls=true;e.sharedMeans=false;Require(!eligible(),"local analytic means on another grid");
+        e.controls=false;e.coherent=false;Require(!eligible(),"incoherent grid changed");
+        e.coherent=true;e.phiCutoffPilot=true;Require(!eligible(),"pilot grid changed");
+        e.phiCutoffPilot=false;e.automaticJoinedRosette=false;Require(!eligible(),"different geometry changed");
+        const std::vector<double> angles={100,101,102,103,104};
+        covered.assign(8,{});
+        for(size_t i=0;i<5;++i)covered[i]={100,102,104};
+        covered[5]={100,101,102,103};
+        covered[6]={100,101,102,103,104};
+        Engine::SeedGrids grids;grids.Select(covered,e.seeds.data(),angles);
+        Require(grids.subsets.size()==5&&!grids.Defer(e.seeds[5],"")&&!grids.Defer(e.seeds[6],"")&&
+                !grids.Defer(e.seeds[7],""),"repacked a singleton, finished seed or fresh seed");
+        Require(!grids.Defer(e.seeds[1],"."),"incomplete parent command was changed");
+        for(size_t i=0;i<5;++i)
+            Require(grids.Defer(e.seeds[i],"/dev/null/nonexistent-job"),"failed to use signed seed rows");
+        Require(grids.deferred.size()==1&&grids.deferred.begin()->first==std::vector<double>({101,103})&&
+                grids.deferred.begin()->second==std::vector<unsigned>(e.seeds.begin(),e.seeds.begin()+5),
+                "equal missing grids not batched in seed order");
         std::cout<<"PASS fullauto productive singleton padding\n";return 0;
     }catch(const std::exception& ex){std::cerr<<ex.what()<<'\n';return 1;}
 }

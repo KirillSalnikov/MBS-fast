@@ -41,7 +41,7 @@ BaseTraceFill FillRequiredBaseTraces(
         bool fresh=true,anchor=false,keepHalf=false,keepQuarter=false,checkResiduals=false;
         std::set<int> residuals;
         std::vector<size_t> initial,extra;
-        size_t nearby=0;
+        size_t nearby=0,partial=0,freshRows=0,missingSeeds=0;
     };
     std::map<int,Group> groups;
     size_t total=0;
@@ -56,6 +56,7 @@ BaseTraceFill FillRequiredBaseTraces(
         // requested row may have partial coverage without creating a hole
         // in that set. Never widen a started request during recovery.
         const bool fresh=work.FreshTraceRow(depth,end,e.theta[id]);
+        g.freshRows+=fresh;
         g.anchor=g.anchor||fresh;
         g.fresh=g.fresh&&fresh&&(!restoring||!work.HasStartedTrace(depth,end,e.theta[id]));
         g.keepHalf=g.keepHalf||(e.extendCutoffChild&&end>=1024&&2LL*current[0][id]==end);
@@ -80,7 +81,7 @@ BaseTraceFill FillRequiredBaseTraces(
         return n>0&&n<=current[0][id]&&work.HasBasePrefix(depth,n,e.theta[id],false);
     };
     std::set<size_t> reserved;
-    auto admit=[&](bool mixed,bool fresh){
+    auto admit=[&](bool mixed,bool fresh,bool partial){
         for(const auto& item:rank){
             if(total>=128)break;
             if(item.second.size()!=1)continue;
@@ -91,6 +92,9 @@ BaseTraceFill FillRequiredBaseTraces(
             if(at==groups.end()||end!=2LL*current[0][id]||wanted[0][id]<end)continue;
             auto& g=at->second;
             if(g.fresh!=fresh||g.width+g.pending>=g.limit)continue;
+            // Only fill existing launches. Two entirely fresh rows keep
+            // a valid grid for every seed, even after removing cached rows.
+            if(partial&&(g.freshRows<2||!g.keepHalf))continue;
             const bool different=residual&&!g.residuals.count(residual->front()[id]);
             if(different!=mixed){
                 if(different)g.checkResiduals=true;
@@ -104,8 +108,11 @@ BaseTraceFill FillRequiredBaseTraces(
             if(!untouched||g.attempts>=512)continue;
             ++g.attempts;
             if(mixed&&!storedResidual(id))continue;
-            if(!work.FreshTraceRow(depth,end,e.theta[id])||
-               (restoring&&work.HasStartedTrace(depth,end,e.theta[id]))||
+            if(partial){
+                const auto missing=work.MissingTraceSeeds(depth,end,e.theta[id]);
+                if(!missing||missing==8)continue;
+            }else if(!work.FreshTraceRow(depth,end,e.theta[id]))continue;
+            if((restoring&&work.HasStartedTrace(depth,end,e.theta[id]))||
                !work.HasBasePrefix(depth,end/2,e.theta[id],g.keepHalf))continue;
             if(!price.profiled&&g.keepQuarter&&!work.HasBasePrefix(depth,end/4,e.theta[id],true))continue;
             ++g.pending;rankedExtras.emplace_back(end,id);++total;
@@ -113,10 +120,10 @@ BaseTraceFill FillRequiredBaseTraces(
     };
     // Keep previously eligible rows ahead of partly covered groups, also
     // when several Sobol windows have to share the same latency allowance.
-    auto collect=[&](){
+    auto collect=[&](bool partial){
         for(bool fresh:{true,false}){
             if(!fresh&&(restoring||total>=128))break;
-            admit(false,fresh);
+            admit(false,fresh,partial);
             bool additional=false;
             for(auto& entry:groups){
                 auto& g=entry.second;
@@ -125,10 +132,10 @@ BaseTraceFill FillRequiredBaseTraces(
                 g.checkResiduals=std::all_of(g.initial.begin(),g.initial.end(),storedResidual);
                 additional=additional||g.checkResiduals;
             }
-            if(additional)admit(true,fresh);
+            if(additional)admit(true,fresh,partial);
         }
     };
-    collect();
+    collect(false);
     const size_t direct=rankedExtras.size();
     // Reserve all original rows, even those in a different window. A wider
     // early window must never crowd out a later group at the latency cap.
@@ -143,7 +150,24 @@ BaseTraceFill FillRequiredBaseTraces(
         }
         if(room){
             for(const auto& row:rankedExtras)reserved.insert(row.second);
-            collect();
+            collect(false);
+        }
+    }
+    // An earlier attempt may already have evaluated some scrambles for
+    // another requested row. Leave pending recovery jobs unmodified. On a
+    // new round append such rows last, never displacing a full-seed row.
+    const size_t regular=rankedExtras.size();
+    if(!restoring&&price.profiled&&total<128){
+        bool room=false;
+        for(auto& step:groups){
+            auto& g=step.second;
+            if(g.freshRows<2||!g.keepHalf||g.width+g.pending>=g.limit||g.attempts>=512||
+               !e.CanUseSeedGrids(step.first,0,depth,0,e.seeds.data()))continue;
+            g.checkResiduals=false;room=true;
+        }
+        if(room){
+            for(const auto& row:rankedExtras)reserved.insert(row.second);
+            collect(true);
         }
     }
     if(rankedExtras.empty())return result;
@@ -183,9 +207,9 @@ BaseTraceFill FillRequiredBaseTraces(
         }
     };
     fit(direct);
-    if(lo==direct&&direct<rankedExtras.size()){
+    if(lo==direct&&direct<regular){
         const auto primary=after;
-        fit(rankedExtras.size());
+        fit(regular);
         if(lo>direct){
             // Compare against the same union of rows performed separately.
             // Do not count savings from a trace already shared by prior rows.
@@ -203,6 +227,28 @@ BaseTraceFill FillRequiredBaseTraces(
             }
         }
     }
+    if(lo==regular&&regular<rankedExtras.size()){
+        const auto primary=after;
+        fit(rankedExtras.size());
+        if(lo>regular){
+            // Price the union at full width, but discount the separate
+            // alternative for seeds already computed. Never count the
+            // old rays themselves as savings from the new schedule.
+            auto extras=current;
+            size_t fewest=8;
+            for(size_t i=regular;i<lo;++i){
+                const auto& row=rankedExtras[i];
+                extras[0][row.second]=row.first;
+                fewest=std::min(fewest,work.MissingTraceSeeds(depth,row.first,e.theta[row.second]));
+            }
+            const auto alone=quote(extras);
+            const double standalone=alone.seconds*(double(fewest)/8.);
+            if(!alone.profiled||!alone.jobs||!std::isfinite(standalone)||!(standalone>0.)||
+               !(after.seconds-primary.seconds<.8*standalone)){
+                lo=regular;after=primary;
+            }
+        }
+    }
     if(!lo)return {};
     candidate=selected;
     for(size_t i=0;i<lo;++i){
@@ -210,7 +256,10 @@ BaseTraceFill FillRequiredBaseTraces(
         candidate[0][row.second]=row.first;
         auto& g=groups.at(row.first);
         g.extra.push_back(row.second);
-        if(i>=direct)++g.nearby;
+        if(i>=regular){
+            ++g.partial;
+            g.missingSeeds+=work.MissingTraceSeeds(depth,row.first,e.theta[row.second]);
+        }else if(i>=direct)++g.nearby;
     }
     result.rows=lo;
     result.unchangedUnpricedJobs=before.unknownJobs;
@@ -224,6 +273,7 @@ BaseTraceFill FillRequiredBaseTraces(
         log<<"{\"depth\":"<<depth<<",\"phi\":"<<e.phi<<",\"count\":"<<entry.first
            <<",\"selected_before\":"<<g.width<<",\"capacity\":"<<g.limit
            <<",\"nearby_count_rows\":"<<g.nearby
+           <<",\"partial_rows_added\":"<<g.partial<<",\"missing_row_seeds\":"<<g.missingSeeds
            <<",\"partial_coverage\":"<<(g.fresh?"false":"true")
            <<",\"different_cached_residual_rows\":"<<mixed
            <<",\"added_theta_ids\":[";

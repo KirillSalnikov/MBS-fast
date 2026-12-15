@@ -356,8 +356,57 @@ static void CheckPhiSubrule(const std::string& path,const std::string& binary,bo
     }
     std::cout<<"cached phi 32/64 controls="<<cv<<" packed="<<pack<<" verified\n";
 }
+// A production prefix is already durable on only part of the scramble
+// set. Explicitly enable the native work queue for the real CPU optics
+// worker to check the source graph, frozen weights and warm restore.
+static void CheckSeedGrids(const std::string& path,const std::string& binary,bool cv){
+    ArgPP args;RunConfig config;config.useGpu=false;
+    const auto init=[&](Engine& e,const std::string& folder){
+        ConfigureUnion(e,folder,binary,cv);
+        e.nonconvexGeometry=e.local=e.incremental=e.angularCache=true;e.kernel.pipeline=false;
+        e.depthSharing=false;e.orientationBlock=2048;e.target=12;e.workQueuePolicy="on";
+        WriteGrid(e.root+"/requested_theta.csv",e.theta);
+    };
+    const auto root=path+"/seeds";
+    Engine begin(args,config);init(begin,root);
+    const std::vector<double> saved={0,90,175},missing={12.5,170,180};
+    Require(begin.CanUseSeedGrids(1024,0,8,0,begin.seeds.data()),"seed grids disabled");
+    const auto first=begin.DirectStage(1024,begin.seeds.data(),5,8,saved);
+    // Retain a parent folder from a dispatch interrupted before the
+    // native worker's completion marker. Recovery must keep its grid.
+    begin.collecting=true;
+    begin.DirectStage(1024,begin.seeds.data(),1,8,begin.theta);
+    Require(begin.pendingJobs.size()==1,"missing interrupted parent");
+    const auto parent=begin.pendingJobs[0].folder;
+    Engine e(args,config);init(e,root);e.WarmCache();
+    e.Prefetch({{1024,0,8,0,e.theta}},e.seeds.data());
+    Require(Exists(parent+"/complete.txt"),"interrupted original request displaced");
+    for(size_t i=0;i<8;++i){
+        size_t active=0;
+        for(const auto& item:e.SamplingCandidates(1024,e.seeds[i],8,0)){
+            const auto& job=*item.second;
+            if(!e.SameSampling(job,1024,e.seeds[i],8,0)||job.inputAngles==saved)continue;
+            Require(job.inputAngles==(i>0&&i<5?missing:e.theta),"repeated rows or changed an original request");
+            ++active;
+        }
+        Require(active==1,"unexpected number of native root requests");
+    }
+    Engine resume(args,config),ref(args,config);init(resume,root);resume.WarmCache();
+    resume.forbidNativeWork=true;
+    resume.Prefetch({{1024,0,8,0,resume.theta}},resume.seeds.data());
+    const auto merged=resume.Stage(1024,resume.seeds.data(),8,8,resume.theta);
+    init(ref,path+"/reference");
+    const auto direct=ref.DirectStage(1024,ref.seeds.data(),8,8,ref.theta);
+    for(size_t i=0;i<8;++i)CompareWindow(merged[i],direct[i]);
+    Require(Exists(first.front().folder+"/complete.txt"),"saved source removed");
+    std::cout<<"cached seed subsets controls="<<cv<<" verified\n";
+}
 int main(int argc,char** argv){
     try{
+        if(argc==4&&std::string(argv[1])=="--seed-grids"){
+            for(bool cv:{false,true})CheckSeedGrids(std::string(argv[2])+"/"+Number(cv),argv[3],cv);
+            return 0;
+        }
         if(argc==4&&std::string(argv[1])=="--phi-pair"){
             for(bool cv:{false,true})for(bool pack:{false,true})
                 CheckPhiSubrule(std::string(argv[2])+"/"+Number(cv)+Number(pack),argv[3],cv,pack);
@@ -366,6 +415,8 @@ int main(int argc,char** argv){
         Require(argc==3,"OUTPUT BINARY");
         CheckWindowReceipt(std::string(argv[1])+"/receipts");
         CheckSliceGuards(std::string(argv[1])+"/guards",argv[2]);
+        for(bool cv:{false,true})
+            CheckSeedGrids(std::string(argv[1])+"/seeds"+Number(cv),argv[2],cv);
         for(bool cv:{false,true})for(bool stop:{false,true})
             CheckSharedSuffix(std::string(argv[1])+"/common"+Number(cv)+Number(stop),argv[2],cv,stop);
         for(bool cv:{false,true})for(bool stop:{false,true})

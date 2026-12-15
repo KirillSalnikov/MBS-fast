@@ -2010,7 +2010,42 @@ struct Engine {
         }
         return selected;
     }
-    std::vector<Job> DirectStage(int n,unsigned const* seedSet,size_t ns,int depth,const std::vector<double>& x,bool weighted=true,bool pairedMirror=false,int offset=0,int pairedDepth=0) {
+    // Prefetch may combine a fresh row with a row available on only some
+    // scrambles. Assemble the latter from its signed sources, not a second
+    // run of those scrambles. Group equal grids so weights are written once.
+    struct SeedGrids {
+        std::map<unsigned,std::vector<double>> subsets;
+        std::map<std::vector<double>,std::vector<unsigned>> deferred;
+        void Select(const std::vector<std::set<double>>& covered,const unsigned* seedSet,
+                    const std::vector<double>& angles){
+            for(size_t i=0;i<covered.size();++i){
+                if(covered[i].empty())continue;
+                std::vector<double> needed;
+                for(double angle:angles)if(!covered[i].count(angle))needed.push_back(angle);
+                // Preserve both endpoints of a singleton's native request.
+                if(needed.size()>=2&&needed.size()<angles.size())
+                    subsets.emplace(seedSet[i],std::move(needed));
+            }
+        }
+        bool Defer(unsigned seed,const std::string& folder){
+            const auto part=subsets.find(seed);
+            // A cutoff child may be durable while its parent is unfinished.
+            // Keep the exact command and its original recipe in that case.
+            if(part==subsets.end()||Exists(folder))return false;
+            deferred[part->second].push_back(seed);
+            return true;
+        }
+    };
+    bool CanUseSeedGrids(int count,int offset,int depth,int pairedDepth,const unsigned* seedSet)const{
+        return productivePadding&&automaticJoinedRosette&&coherent&&!go&&nonconvexGeometry&&
+            ((config.useGpu&&kernel.pipeline)||(!config.useGpu&&workQueuePolicy=="on"))&&
+            local&&incremental&&angularCache&&
+            balancedCorrection&&cutoffPolicy=="staged-trace"&&!depthSharing&&thetaPhi.empty()&&
+            (!controls||(sharedMeans&&AnalyticFacetAverage::IndependentRefinementRows()))&&
+            !offset&&!pairedDepth&&depth>=6&&depth==target-4&&count>=1024&&count<=orientationBlock&&
+            !phiCutoffPilot&&seeds.size()==8&&std::equal(seeds.begin(),seeds.end(),seedSet);
+    }
+    std::vector<Job> DirectStage(int n,unsigned const* seedSet,size_t ns,int depth,const std::vector<double>& x,bool weighted=true,bool pairedMirror=false,int offset=0,int pairedDepth=0,SeedGrids* grids=nullptr) {
         Require(!capNonconvexDepth||(depth<=12&&pairedDepth<=12),"nonconvex trace exceeds 12 reflections");
         Require(x.size()<=size_t(maxTheta)+(go?2:0),"explicit theta evaluation limit exceeded");Require(FileHash(exe)==binaryHash,"binary changed during run");std::ostringstream angles;for(double q:x)angles<<Number(q)<<'\n';std::string gridHash=Hash(angles.str());
         std::string grid=root+"/theta_"+gridHash+".csv";Atomic(grid,angles.str());std::string wf=weighted?WriteWeights(x):"";
@@ -2030,7 +2065,9 @@ struct Engine {
             if(!wf.empty()){command.push_back("--analytic-control-weights");command.push_back(wf);}
             std::ostringstream identity;identity<<signature<<ExecutionHash()<<'\n'<<kernel.block<<'\n'<<kernel.warp<<'\n';for(const auto& v:command)identity<<v<<'\n';if(!wf.empty())identity<<Read(wf);
             if(!kernelTrialNonce.empty())identity<<"\nfresh kernel timing request "<<kernelTrialNonce<<'\n';
-            Job j;SetSampling(j,n,seedSet[s],depth,x,pairedMirror);j.offset=offset;j.pairedDepth=pairedDepth;j.weightHash=Hash(wf.empty()?"":Read(wf));j.identity=Hash(identity.str());j.folder=root+(kernelTrialNonce.empty()?"/jobs/j":"/kernel_trials/t")+j.identity;j.data=j.folder+"/result/result.dat";j.summary=j.folder+"/result/result_analytic_facets.tsv";Directory(j.folder);
+            Job j;SetSampling(j,n,seedSet[s],depth,x,pairedMirror);j.offset=offset;j.pairedDepth=pairedDepth;j.weightHash=Hash(wf.empty()?"":Read(wf));j.identity=Hash(identity.str());j.folder=root+(kernelTrialNonce.empty()?"/jobs/j":"/kernel_trials/t")+j.identity;j.data=j.folder+"/result/result.dat";j.summary=j.folder+"/result/result_analytic_facets.tsv";
+            if(collecting&&grids&&!cache.count(j.identity)&&grids->Defer(j.seed,j.folder))continue;
+            Directory(j.folder);
             auto correctAngles=[&](const Job& job){Require(job.angles.size()==x.size(),"wrong theta count");for(size_t r=0;r<x.size();++r)Require(std::fabs(job.angles[r]-x[r])<1e-10,"worker theta grid differs");};
             if(cache.count(j.identity)){result[s]=Materialize(cache.at(j.identity));correctAngles(result[s]);continue;}
             const std::string meta=j.folder+"/complete.txt";
@@ -2346,9 +2383,22 @@ struct Engine {
             const auto& angles=angleBatches[nextAngleBatch++];
             const auto needed=MissingSeeds(covered,seedSet,angles);
             if(needed.empty())return;
+            SeedGrids grids;
+            if(angles.size()>2&&angles.size()<=128&&
+               CanUseSeedGrids(boundedRequest.count,boundedRequest.offset,boundedRequest.depth,
+                               boundedRequest.pairedDepth,seedSet))
+                grids.Select(covered,seedSet,angles);
             const bool wasCollecting=collecting;collecting=true;
             try{DirectStage(boundedRequest.count,needed.data(),needed.size(),boundedRequest.depth,angles,
-                    true,false,boundedRequest.offset,boundedRequest.pairedDepth);}
+                    true,false,boundedRequest.offset,boundedRequest.pairedDepth,&grids);
+                for(const auto& part:grids.deferred){
+                    DirectStage(boundedRequest.count,part.second.data(),part.second.size(),boundedRequest.depth,
+                                part.first,true,false,boundedRequest.offset,boundedRequest.pairedDepth);
+                    Log("angular_seed_subset","{\"count\":"+Number(boundedRequest.count)
+                        +",\"depth\":"+Number(boundedRequest.depth)+",\"seeds\":"+Number(part.second.size())
+                        +",\"packet_rows\":"+Number(angles.size())+",\"missing_rows\":"+Number(part.first.size())
+                        +",\"saved_row_seeds\":"+Number(part.second.size()*(angles.size()-part.first.size()))+"}");
+                }}
             catch(...){collecting=wasCollecting;throw;}collecting=wasCollecting;
         };
         // Stream at most one lookahead batch (128 descriptors). Its filesystem
