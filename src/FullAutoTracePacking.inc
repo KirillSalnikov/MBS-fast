@@ -65,7 +65,7 @@ BaseTraceFill FillRequiredBaseTraces(
         g.limit=work.SpareTraceWidth(depth,group.first,g.width);
         // Even a worst-case cover of one prior source per angle fits
         // the bounded rosette union used in CutoffWindowSource.
-        if(g.keepHalf)g.limit=std::min(g.limit,size_t(64));
+        if(g.keepHalf)g.limit=std::min(g.limit,size_t(128));
     }
     for(const auto& item:rank){
         if(total>=128)break;

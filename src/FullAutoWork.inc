@@ -300,12 +300,12 @@ public:
     // wider observation on the other window is usable only with matching
     // scrambles and comparable wall time per orientation.
     size_t SpareTraceWidth(int depth,int count,size_t occupied)const{
-        if(occupied>32||count<512||count>e.orientationBlock)return 0;
+        if(occupied>64||count<512||count>e.orientationBlock)return 0;
         auto capacity=[&](int role,int n)->size_t{
             const auto found=profiles.find(Depth{depth,0,role});
             if(found==profiles.end())return 0;
             const auto& p=found->second;
-            size_t limit=64;
+            size_t limit=128;
             bool supported=false;
             using Widths=std::map<size_t,PacketRate::Sample>;
             const auto full=p.rate.samples.find(n),half=p.secondHalf.samples.find(n/2);
@@ -324,18 +324,41 @@ public:
                 if(small.waiting<.50*small.seconds)return 0;
                 supported=true;
                 const double reference=small.seconds/small.orientations;
-                double best=0.;
+                double best=0.,ceiling=128.;
                 for(const auto* source:windows)if(source)for(const auto& item:*source){
                     const size_t width=item.first;
                     const auto& s=item.second;
-                    if(width<2||width>64||!PacketRate::Replicated(s.seeds&small.seeds)||s.seconds<1.)continue;
+                    if(width<2||width>128||!PacketRate::Replicated(s.seeds&small.seeds)||s.seconds<1.)continue;
                     const double wall=s.seconds/s.orientations;
                     if(source!=window&&(wall<.8*reference||wall>1.25*reference))continue;
                     const double consumer=(s.seconds-s.waiting)/s.orientations;
+                    // A measured wider packet on the same window overrides
+                    // an optimistic extrapolation from producer-bound runs.
+                    if(source==window&&width>=32&&consumer>0.)
+                        ceiling=std::min(ceiling,.80*width*std::min(wall,reference)/consumer);
                     if(!(consumer>0.)||s.waiting<.2*s.seconds)continue;
-                    best=std::max(best,std::min(4.*width,.80*width*std::min(wall,reference)/consumer));
+                    // A fixed 4x cap stalls at 20 rows when all prior
+                    // packets held at most five rows. Only lift that cap
+                    // after doubling the width on this very Sobol window
+                    // left >=85% wait on four common scrambles. The same
+                    // 20% headroom, all-leg cap and cost check still apply.
+                    double cap=std::min(64.,4.*width);
+                    if(width>=4&&s.waiting>=.85*s.seconds&&small.waiting>=.85*small.seconds){
+                        for(const auto& other:*source){
+                            if(2*other.first>width)break;
+                            const auto& a=other.second;
+                            if(other.first<2||a.seconds<1.||a.waiting<.85*a.seconds||
+                               !PacketRate::Replicated(s.seeds&small.seeds&a.seeds))continue;
+                            const double relative=wall*a.orientations/a.seconds;
+                            if(relative>=.80&&relative<=1.25){
+                                cap=std::min(width>=16?128.:64.,12.*width);
+                                break;
+                            }
+                        }
+                    }
+                    best=std::max(best,std::min(cap,.80*width*std::min(wall,reference)/consumer));
                 }
-                limit=std::min(limit,size_t(std::min(64.,best)));
+                limit=std::min(limit,size_t(std::min(ceiling,best)));
             }
             if(supported)return limit;
             // A new CPU placement may have seen only wider packets. A
@@ -400,14 +423,22 @@ public:
         const Engine::CutoffSampleCounts legs(count),prior(count/2);
         auto started=[&](int size,const std::string& tag){
             const auto recipe=Hash(parent+tag);
-            for(unsigned seed:seeds)for(int offset:{0,size/2}){
-                for(const auto& item:e.SamplingCandidates(size-offset,seed,depth,offset)){
+            auto contains=[&](unsigned seed,int n,int offset){
+                for(const auto& item:e.SamplingCandidates(n,seed,depth,offset)){
                     const Job& j=*item.second;
                     if(j.executionHash==recipe&&!j.paired&&!j.pairedDepth&&j.phi==e.phi&&
                        j.block==e.kernel.block&&j.warp==e.kernel.warp&&j.pipeline==e.kernel.pipeline&&
                        j.mirrored==e.mirror&&j.hasControls==e.controls&&
                        std::binary_search(j.inputAngles.begin(),j.inputAngles.end(),theta))return true;
                 }
+                return false;
+            };
+            for(unsigned seed:seeds){
+                if(contains(seed,size,0)||contains(seed,size/2,size/2))return true;
+                // A saved [N/4,N/2) is also the tail of the previous
+                // doubling. Protect an unfinished 4x growth without
+                // treating that already assembled N/2 as new work.
+                if(size>=256&&contains(seed,size/4,size/4)&&!contains(seed,size/2,0))return true;
             }
             return false;
         };

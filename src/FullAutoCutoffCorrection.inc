@@ -370,9 +370,16 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
             const auto cmd=CutoffChildCommand(commands[i],requested,j.depth,fast.pairedDepth,true,j.folder+"/result");
             return CutoffWindowSource(fast,saved,cmd);
         };
-        if(prefixEligible&&canReuse&&!Exists(prefixRecipe)&&j.count>=128&&prunedWindow(j.count,j.count/2)){
-            prefixEligible=false;
-            Log("cutoff_reuse_prior_half","{\"count\":"+Number(j.count)+",\"paired_depth\":"+Number(pairedBalanced?j.pairedDepth:0)+"}");
+        if(prefixEligible&&canReuse&&!Exists(prefixRecipe)&&j.count>=128){
+            // An embedded F_m would force a full F_N. Tracing a separate
+            // F_m costs at most N/8 while a verified quarter saves N/4.
+            if(prunedWindow(j.count,j.count/2)){
+                prefixEligible=false;
+                Log("cutoff_reuse_prior_half","{\"count\":"+Number(j.count)+",\"paired_depth\":"+Number(pairedBalanced?j.pairedDepth:0)+"}");
+            }else if(CanGrowCutoffQuarter(j,commands[i])&&prunedWindow(j.count,j.count/4)){
+                prefixEligible=false;
+                Log("cutoff_reuse_prior_quarter","{\"count\":"+Number(j.count)+",\"correction\":"+Number(m)+"}");
+            }
         }
         if(Exists(prefixRecipe))recipe.embeddedPrefix=RestoreCutoffPrefixRecipe(j,m);
         else if(prefixEligible&&(!j.pairedDepth||pairedBalanced)){
@@ -484,13 +491,32 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         for(size_t child:recipe.children)if(!ready[child])return;
         assemble(recipes[parent]);assembled[parent]=true;
     };
-    for(const auto& step:growth)if(ready[step.first])native[step.first]=CommitCutoffGrowth(step.second,&native[step.first]);
+    // A native slot can be the last half of a 4x growth. Both windows
+    // may arrive in either order, including as durable results on restart.
+    auto nativeReady=ready;
+    std::vector<size_t> owner(native.size());
+    std::iota(owner.begin(),owner.end(),size_t(0));
+    for(const auto& step:growth){
+        ready[step.first]=false;
+        if(step.second.secondQuarter)owner[step.second.secondQuarter]=step.first;
+    }
+    auto commit=[&](size_t child){
+        if(!nativeReady[child])return false;
+        const auto step=growth.find(child);
+        if(step!=growth.end()){
+            const auto quarter=step->second.secondQuarter;
+            if(quarter&&!nativeReady[quarter])return false;
+            native[child]=CommitCutoffGrowth(step->second,&native[child],quarter?&native[quarter]:nullptr);
+        }
+        ready[child]=true;return true;
+    };
+    for(const auto& step:growth)commit(step.first);
     for(size_t i=0;i<recipes.size();++i)finish(i); // interrupted assembly: children already durable
     const bool wasCollecting=collecting;collecting=false;correctionExecuting=true;
     try{ExecutePrepared(native,nativeCommands,launch,[&](size_t index){
-        const auto step=growth.find(index);
-        if(step!=growth.end())native[index]=CommitCutoffGrowth(step->second,&native[index]);
-        ready[index]=true;for(size_t parent:dependents[index])finish(parent);
+        nativeReady[index]=true;
+        const auto child=owner[index];
+        if(commit(child))for(size_t parent:dependents[child])finish(parent);
         // This is a progress pump, not a parent-completion notification. It may
         // prepare the next bounded batch while current native work runs.
         if(onComplete)onComplete(index);

@@ -347,6 +347,12 @@ void RequiredBaseTraces(const std::string& root){
         j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
     }
     Require(suffix.HasBasePrefix(14,1024,e.theta[5],true),"complete fast prefix rejected");
+    {
+        Job q;e.SetSampling(q,512,e.seeds[5],14,{e.theta[5],e.theta[8]},false);
+        q.executionHash=Hash(recipe+" staged-fast-child-v1");q.offset=512;add(q,true);
+        Require(suffix.HasStartedTrace(14,2048,e.theta[8])&&!suffix.HasStartedTrace(14,2048,e.theta[5]),
+                "second quarter was lost or a completed half prevented packing");
+    }
     // Narrow full runs can be the only narrow observations. A wider 2x
     // suffix which ends at the identical count has to match on both legs.
     auto wide=[&](size_t k,int threads,bool slow,bool balanced){
@@ -389,6 +395,33 @@ void RequiredBaseTraces(const std::string& root){
     Require(!capacity(),"three nearby observations are insufficient");
     nearby(3,4096,18);
     Require(capacity()==10,"ignored four shared seeds at two nearby counts");
+    // At 95% wait two local widths support extending beyond the 4x
+    // startup cap. Both the main and correction windows need evidence.
+    e.dispatchThreads=21;
+    for(size_t k=0;k<4;++k)measure(k,0,21);
+    auto packet=[&](size_t k,bool fast,double scale,size_t width,double wait){
+        Job j;e.SetSampling(j,fast?2048:256,e.seeds[k],14,
+                           std::vector<double>(e.theta.begin(),e.theta.begin()+width),false);
+        j.executionHash=Hash(recipe+(fast?" staged-fast-child-v1":" staged-balanced-child-v1"));
+        j.seconds=j.traceSeconds=j.processingSeconds=scale*j.count;
+        j.preparedWaitSeconds=wait*j.seconds;j.diffractionSeconds=(1.-wait)*j.seconds;
+        j.preparationThreads=e.dispatchThreads;j.pipelineChunks=8;add(j,true);
+    };
+    auto five=[&](size_t k,bool fast,double scale){packet(k,fast,scale,5,.95);};
+    for(size_t k=0;k<4;++k){five(k,true,.12);five(k+4,false,.12);}
+    Require(capacity()==8,"widened a packet across disjoint correction scrambles");
+    for(size_t k=0;k<4;++k)five(k,false,.12);
+    Require(capacity()==60,"failed to fill the replicated, producer-limited window");
+    e.dispatchThreads=22;
+    for(size_t k=0;k<4;++k){measure(k,0,22);five(k,true,.12);five(k,false,.40);}
+    Require(capacity()<=20,"lifted the width cap despite a slow correction");
+    e.dispatchThreads=23;
+    for(size_t k=0;k<4;++k){measure(k,0,23);packet(k,true,.12,20,.95);packet(k,false,.12,5,.95);}
+    Require(capacity()==60,"failed to intersect correction capacity");
+    for(size_t k=0;k<4;++k)packet(k,false,.12,20,.95);
+    Require(capacity()==128,"failed to use spare capacity after a measured 20-row packet");
+    for(size_t k=0;k<4;++k)packet(k,true,.12,32,.05);
+    Require(capacity()<=27,"extrapolation ignored a measured GPU-limited packet");
     std::cout<<"PASS required 2x rows on an indivisible 4x stencil, all seed, placement and timing guards\n";
 }
 

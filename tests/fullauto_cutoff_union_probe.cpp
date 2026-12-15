@@ -41,6 +41,7 @@ static void ConfigureUnion(Engine& e,const std::string& root,const std::string& 
     e.cutoffPolicy="staged-trace";
     e.ConfigurePlanning(true);
     e.productivePadding=true;
+    e.automaticJoinedRosette=true;
     e.sharedMeans=cv;
     e.dispatchThreads=1;
     e.theta={0,12.5,90,170,175,180};
@@ -129,20 +130,48 @@ static void CheckGuards(Engine& source,Engine& assembled,const Job& joined){
     source.certifiedCutoffOrigin=false;
     Require(!source.CutoffWindowSource(request,512,cmd),"uncertified bridge accepted");
 }
+static std::string StopAfterSecondQuarter(Engine& e,const std::vector<double>& x){
+    struct Interrupt {};
+    e.collecting=true;
+    e.DirectStage(2048,e.seeds.data(),1,8,x);
+    e.collecting=false;
+    Require(e.pendingJobs.size()==1,"missing fourfold pending parent");
+    const auto parent=e.pendingJobs.front().folder;
+    try{
+        e.ExecutePrepared(e.pendingJobs,e.pendingCommands,{0},[](size_t){throw Interrupt{};});
+    }catch(const Interrupt&){
+        Require(!Exists(parent+"/complete.txt"),"published a partial fourfold parent");
+        for(const auto& record:e.cache){
+            const auto& job=record.second;
+            if(job.count==512&&job.offset==512&&job.inputAngles==x&&
+               job.folder==e.root+"/jobs/h"+job.identity&&Exists(job.folder+"/complete.txt"))
+                return job.folder;
+        }
+    }
+    throw std::runtime_error("missing durable second quarter");
+}
 int main(int argc,char** argv){
     try{
         Require(argc==3,"OUTPUT BINARY");
         CheckWindowReceipt(std::string(argv[1])+"/receipts");
         ArgPP args;RunConfig config;
-        for(bool cv:{false,true})for(bool grow:{true,false}){
-            const auto path=std::string(argv[1])+"/"+Number(cv)+"-"+Number(grow);
+        for(bool cv:{false,true})for(int count:{512,1024,2048}){
+            const bool grow=count>512;
+            const auto path=std::string(argv[1])+"/"+Number(cv)+"-"+Number(count);
             Engine e(args,config),direct(args,config);
             ConfigureUnion(e,path+"/cached",argv[2],cv);
             ConfigureUnion(direct,path+"/fresh",argv[2],cv);
             const std::vector<double> x={12.5,90,170};
-            const int count=grow?1024:512;
             for(const auto& set:{std::vector<double>{0,12.5,90},std::vector<double>{90,170,175}})
                 e.DirectStage(512,e.seeds.data(),1,8,set);
+            std::string durable,durableMarker;
+            if(count==2048){
+                Engine partial(args,config);
+                ConfigureUnion(partial,e.root,argv[2],cv);
+                partial.WarmCache();
+                durable=StopAfterSecondQuarter(partial,x);
+                durableMarker=Read(durable+"/complete.txt");
+            }
             Engine restored(args,config);ConfigureUnion(restored,e.root,argv[2],cv);
             restored.WarmCache();
             restored.dispatchThreads=direct.dispatchThreads=2;
@@ -150,11 +179,16 @@ int main(int argc,char** argv){
             const auto joined=restored.DirectStage(count,restored.seeds.data(),1,8,x).at(0);
             const auto reference=direct.DirectStage(count,direct.seeds.data(),1,8,x).at(0);
             const auto sources=Parts(joined);
+            if(!durable.empty()){
+                Require(sources.at(2)==durable,"restart did not use the committed quarter");
+                Require(Read(durable+"/complete.txt")==durableMarker,"the quarter was recomputed");
+            }
             CheckGuards(e,restored,joined);
-            Require(sources.size()==(grow?3:2),"missing multiple native windows");
+            Require(sources.size()==(count==2048?4:grow?3:2),"missing multiple native windows");
             for(size_t k=0;k<sources.size();++k){
                 const auto& w=*restored.folderIndex.at(sources[k]);
-                Require(w.count==512&&w.offset==(k<2?0:512)&&w.seed==e.seeds[0],"wrong Sobol half");
+                Require(w.count==(k<3?512:1024)&&w.offset==(k<2?0:k==2?512:1024)&&w.seed==e.seeds[0],
+                        "wrong Sobol window");
             }
             CompareWindow(joined,reference);
             Engine again(args,config);ConfigureUnion(again,e.root,argv[2],cv);
@@ -168,8 +202,8 @@ int main(int argc,char** argv){
             try{std::set<std::string> visited;ValidateStoredJob(joined.folder,visited);}
             catch(const std::exception&){rejected=true;}
             Require(rejected,"changed second prefix accepted");
-            std::cout<<"union controls="<<cv<<" grow="<<grow<<" verified\n";
+            std::cout<<"union controls="<<cv<<" count="<<count<<" verified\n";
         }
-        std::cout<<"PASS full and half native cutoff unions, overlaps, integrity, bounds and integrals\n";
+        std::cout<<"PASS full, half and quarter native cutoff unions, overlaps, integrity, bounds and integrals\n";
     }catch(const std::exception& ex){std::cerr<<ex.what()<<'\n';return 1;}
 }

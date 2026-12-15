@@ -10,6 +10,9 @@ struct CutoffGrowth {
     Job target;
     CutoffWindow prefix;
     std::vector<std::string> command;
+    // Index in the native array. New entries are appended after all
+    // original children, so zero always means a two-window growth.
+    size_t secondQuarter;
 };
 std::vector<std::string> CutoffWindowPhysics(const std::vector<std::string>& args)const{
     std::vector<std::string> physics;
@@ -142,7 +145,7 @@ CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<st
     if(!productivePadding||target.pairedDepth||target.paired||target.inputAngles.size()<2||
         target.inputAngles.size()>256||candidates.size()<2)return {};
     CutoffWindow covered;
-    const size_t maxParts=automaticJoinedRosette&&StagedCutoff()&&target.inputAngles.size()<=64?64:32;
+    const size_t maxParts=automaticJoinedRosette&&StagedCutoff()&&target.inputAngles.size()<=128?128:32;
     auto remaining=target.inputAngles;
     std::vector<double> common,next;
     for(const auto& item:candidates){
@@ -205,10 +208,38 @@ Job JoinCutoffRows(const CutoffWindow& window,const Job& target){
     if(!out.rowRefinement.empty())out.controlRefinement=*std::max_element(out.rowRefinement.begin(),out.rowRefinement.end());
     return out;
 }
+// During a 4x growth some rows may already have the half window, others
+// only the quarter. Preserve dyadic native counts and absolute Sobol
+// offsets. The missing second quarter and last half are independently
+// checkpointable. Neither may publish a partial parent on its own.
+bool CanGrowCutoffQuarter(const Job& j,const std::vector<std::string>& cmd)const{
+    return productivePadding&&automaticJoinedRosette&&StagedCutoff()&&!j.paired&&!j.pairedDepth&&
+           j.count>=256&&j.count%4==0&&j.offset>=0&&j.offset<=INT_MAX-j.count&&
+           j.inputAngles.size()<=128&&std::find(cmd.begin(),cmd.end(),"--haar-alpha")!=cmd.end();
+}
 void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string>>& commands,
                       std::vector<size_t>& launch,std::map<size_t,CutoffGrowth>& growth){
     if(!extendCutoffChild||!coherent||(controls&&!sharedMeans)||go)return;
-    std::vector<size_t> pending;size_t aliases=0,savedSamples=0;
+    std::vector<size_t> pending;size_t aliases=0,savedSamples=0,quarters=0;
+    auto suffix=[&](size_t i,int count,const std::string& tag){
+        auto& j=jobs[i];auto& cmd=commands[i];
+        j.count=count;j.offset+=count;j.identity=Hash(j.identity+tag);
+        j.folder=root+"/jobs/h"+j.identity;j.data=j.folder+"/result/result.dat";j.summary=j.folder+"/result/result_analytic_facets.tsv";
+        for(size_t k=0;k<cmd.size();++k){
+            if(cmd[k]=="--sobol-seed")cmd[k+1]=Number(j.count);
+            if(cmd[k]=="--output")cmd[k+1]=j.folder+"/result";
+            if(cmd[k]=="--sobol-offset"){cmd.erase(cmd.begin()+k,cmd.begin()+k+2);--k;}
+        }
+        cmd.push_back("--sobol-offset");cmd.push_back(Number(j.offset));
+        if(cache.count(j.identity)){j=Materialize(cache.at(j.identity));return;}
+        if(Exists(j.folder+"/complete.txt")){std::set<std::string> seen;ValidateStoredJob(j.folder,seen);
+            std::istringstream marker(Read(j.folder+"/complete.txt"));std::string key;marker>>key>>j.seconds;
+            Require(key==j.identity,"cutoff suffix identity changed");j=Load(j);CacheJob(j);return;}
+        Directory(j.folder);
+        if(Exists(j.folder+"/worker.pid"))Require(!WorkerAlive(j.folder+"/worker.pid"),"cutoff suffix still running");
+        if(Exists(j.folder+"/result"))Require(RenamePath(j.folder+"/result",j.folder+"/result_incomplete_"+Number(getpid())+"_"+Number(i))==0,"cannot preserve incomplete cutoff suffix");
+        pending.push_back(i);
+    };
     for(size_t i:launch){auto& j=jobs[i];auto& cmd=commands[i];
         // Only raw correction legs. A standalone direct, paired output, or
         // embedded prefix has a different output contract.
@@ -220,49 +251,52 @@ void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string
         if(equal){
             if(equal.parts.size()==1&&equal.parts.front()->inputAngles==j.inputAngles)
                 j=CutoffWindowRows(*equal.parts.front(),j.inputAngles);
-            else j=CommitCutoffGrowth(CutoffGrowth{j,equal,cmd},nullptr);
+            else j=CommitCutoffGrowth(CutoffGrowth{j,equal,cmd,0},nullptr);
             ++aliases;savedSamples+=j.count;continue;
         }
         const int half=j.count/2;
-        const auto source=half>=64&&half*2==j.count?CutoffWindowSource(j,half,cmd):CutoffWindow{};
+        auto source=half>=64&&half*2==j.count?CutoffWindowSource(j,half,cmd):CutoffWindow{};
+        if(!source&&CanGrowCutoffQuarter(j,cmd))source=CutoffWindowSource(j,j.count/4,cmd);
         if(!source){pending.push_back(i);continue;}
-        growth.emplace(i,CutoffGrowth{j,source,cmd});
-        j.count=half;j.offset+=half;j.identity=Hash(growth.at(i).target.identity+" exact native second half v1");
-        j.folder=root+"/jobs/h"+j.identity;j.data=j.folder+"/result/result.dat";j.summary=j.folder+"/result/result_analytic_facets.tsv";
-        for(size_t k=0;k<cmd.size();++k){
-            if(cmd[k]=="--sobol-seed")cmd[k+1]=Number(half);
-            if(cmd[k]=="--output")cmd[k+1]=j.folder+"/result";
-            if(cmd[k]=="--sobol-offset"){cmd.erase(cmd.begin()+k,cmd.begin()+k+2);--k;}
+        const int saved=source.parts.front()->count;
+        const size_t extra=saved==half?0:jobs.size();
+        const auto& step=growth.emplace(i,CutoffGrowth{j,std::move(source),cmd,extra}).first->second;
+        if(extra){
+            ++quarters;
+            // jobs and commands may reallocate. Only use the stable map
+            // entry and integer indices after appending the second quarter.
+            jobs.push_back(step.target);commands.push_back(step.command);
+            suffix(extra,saved," exact native second quarter v1");
         }
-        cmd.push_back("--sobol-offset");cmd.push_back(Number(j.offset));savedSamples+=half;
-        if(cache.count(j.identity)){j=Materialize(cache.at(j.identity));continue;}
-        if(Exists(j.folder+"/complete.txt")){std::set<std::string> seen;ValidateStoredJob(j.folder,seen);
-            std::istringstream marker(Read(j.folder+"/complete.txt"));std::string key;marker>>key>>j.seconds;
-            Require(key==j.identity,"cutoff suffix identity changed");j=Load(j);CacheJob(j);continue;}
-        Directory(j.folder);
-        if(Exists(j.folder+"/worker.pid"))Require(!WorkerAlive(j.folder+"/worker.pid"),"cutoff suffix still running");
-        if(Exists(j.folder+"/result"))Require(RenamePath(j.folder+"/result",j.folder+"/result_incomplete_"+Number(getpid())+"_"+Number(i))==0,"cannot preserve incomplete cutoff suffix");
-        pending.push_back(i);
+        suffix(i,half," exact native second half v1");
+        savedSamples+=saved;
     }
     launch.swap(pending);
-    if(savedSamples)Log("cutoff_child_growth","{\"exact_windows_reused\":"+Number(aliases)+",\"half_windows_reused\":"+Number(growth.size())+",\"saved_native_orientations\":"+Number(savedSamples)+"}");
+    if(savedSamples)Log("cutoff_child_growth","{\"exact_windows_reused\":"+Number(aliases)+",\"half_windows_reused\":"+Number(growth.size()-quarters)+",\"quarter_windows_reused\":"+Number(quarters)+",\"saved_native_orientations\":"+Number(savedSamples)+"}");
 }
-Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix){
+Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarter=nullptr){
     Job j=g.target;
     // A null suffix is a projection of a whole source onto fewer directions.
     // Both depths and the integral provenance then refer to that same source.
     const bool extend=suffix!=nullptr;
     const auto& parts=g.prefix.parts;
     Require(!parts.empty()&&(parts.size()==1||!j.pairedDepth),"incomplete or paired cutoff union");
+    const auto& prefix=*parts.front();
     for(const Job* p:parts)
         Require(p->hasControls==j.hasControls&&p->pairedDepth==j.pairedDepth&&p->offset==j.offset&&
                 p->seed==j.seed&&p->depth==j.depth&&p->executionHash==j.executionHash&&
-                p->count==(extend?j.count/2:j.count),"incompatible native cutoff prefix");
-    const auto& prefix=*parts.front();
-    if(extend)Require(prefix.count*2==j.count&&suffix->count==prefix.count&&
-            suffix->pairedDepth==j.pairedDepth&&suffix->offset==j.offset+prefix.count&&
-            suffix->seed==j.seed&&suffix->executionHash==j.executionHash&&
-            suffix->inputAngles==j.inputAngles,"incompatible native cutoff suffix");
+                p->count==(extend?prefix.count:j.count),"incompatible native cutoff prefix");
+    auto checkWindow=[&](const Job& part,int n){
+        Require(n>0&&part.count==n&&part.offset==j.offset+n&&part.depth==j.depth&&
+                part.pairedDepth==j.pairedDepth&&part.seed==j.seed&&part.executionHash==j.executionHash&&
+                part.hasControls==j.hasControls&&part.inputAngles==j.inputAngles,"incompatible native cutoff suffix");
+    };
+    Require(bool(g.secondQuarter)==bool(quarter),"missing native second quarter");
+    if(quarter){
+        Require(extend&&prefix.count*4LL==j.count&&CanGrowCutoffQuarter(j,g.command),"invalid fourfold cutoff growth");
+        checkWindow(*quarter,prefix.count);
+    }else if(extend)Require(prefix.count*2LL==j.count,"invalid twofold cutoff growth");
+    if(extend)checkWindow(*suffix,j.count/2);
     auto meanAt=[&](int depth){
         const auto view=[&](const Job& src){return CutoffWindowRows(depth==j.depth?src:LowerView(src,depth),j.inputAngles);};
         Job left=parts.size()==1?view(prefix):JoinCutoffRows(g.prefix,j);
@@ -271,7 +305,12 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix){
             return left;
         }
         const auto right=view(*suffix);
+        const auto middle=quarter?view(*quarter):Job{};
         for(size_t r=0;r<left.matrix.size();++r){
+            if(quarter){
+                for(int k=0;k<16;++k)left.matrix[r][k]=.5*left.matrix[r][k]+.5*middle.matrix[r][k];
+                if(j.hasControls)for(int k=0;k<5;++k)left.controls[r][k]=.5*left.controls[r][k]+.5*middle.controls[r][k];
+            }
             for(int k=0;k<16;++k)left.matrix[r][k]=.5*left.matrix[r][k]+.5*right.matrix[r][k];
             if(j.hasControls)for(int k=0;k<5;++k)left.controls[r][k]=.5*left.controls[r][k]+.5*right.controls[r][k];
         }
@@ -280,11 +319,11 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix){
         // of the orientation window. A larger source grid can have a larger maximum.
         left.controlRefinement=right.controlRefinement;
         left.rowRefinement=right.rowRefinement;
-        left.controlSetup+=right.controlSetup;
+        left.controlSetup+=right.controlSetup+middle.controlSetup;
         return left;
     };
     const auto upper=meanAt(j.depth);Job lower;if(j.pairedDepth)lower=meanAt(j.pairedDepth);
-    j.angles=j.inputAngles;j.assembled=true;j.seconds=upper.seconds+(extend?suffix->seconds:0.);
+    j.angles=j.inputAngles;j.assembled=true;j.seconds=upper.seconds+(extend?suffix->seconds:0.)+(quarter?quarter->seconds:0.);
     const auto weights=CutoffWindowWeights(g.command,j.inputAngles,j.weightHash);
     auto publish=[&](const Job& view,const std::string& stem){
         WriteMatrix(stem+".dat",j.angles,view.matrix);
@@ -305,10 +344,11 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix){
     {DerivedFileBatch files(j.folder,PrepareDerivedPublication(),false);
         publish(upper,j.folder+"/result/result");
         std::ostringstream command;command<<exe<<'\n';for(const auto& arg:g.command)command<<arg<<'\n';Atomic(j.folder+"/command.args",command.str());
-        Atomic(j.folder+"/stdout.log",std::string(extend?"Exact mean of two disjoint native cutoff windows.":"Exact direction subset of a native cutoff window.")+"\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
+        Atomic(j.folder+"/stdout.log",std::string(quarter?"Exact mean of three disjoint native cutoff windows with weights 1/4, 1/4 and 1/2.":extend?"Exact mean of two disjoint native cutoff windows.":"Exact direction subset of a native cutoff window.")+"\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
         const auto origin=[](const Job& part){return part.folder+"\t"+FileHash(part.folder+"/complete.txt")+"\n";};
         std::string sources;
         for(const auto* part:parts)sources+=origin(*part);
+        if(quarter)sources+=origin(*quarter);
         if(extend)sources+=origin(*suffix);
         Atomic(j.folder+"/angular_sources.tsv",sources);
         std::string lowerIntegrity;
@@ -326,6 +366,6 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix){
     std::set<std::string> seen;ValidateStoredJob(j.folder,seen);j.matrix.clear();j.angles.clear();j.controls.clear();j=Load(j);CacheJob(j);
     if(parts.size()>1)Log("cutoff_window_union","{\"parts\":"+Number(parts.size())+",\"angles\":"+Number(j.inputAngles.size())
         +",\"seed\":"+Number(j.seed)+",\"offset\":"+Number(j.offset)+",\"depth\":"+Number(j.depth)
-        +",\"saved_native_orientations\":"+Number(prefix.count)+",\"suffix\":"+Number(extend?suffix->count:0)+"}");
+        +",\"saved_native_orientations\":"+Number(prefix.count)+",\"suffix\":"+Number(j.count-prefix.count)+"}");
     return j;
 }
