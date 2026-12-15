@@ -12,7 +12,7 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         Require(std::find(e.seeds.begin(),e.seeds.end(),seeds[s])==e.seeds.end(),"depth pilot/production seed overlap");}
     DepthCandidateReview result;result.depth=depth;result.counts.assign(x.size(),0);
     Samples candidate(8,Matrix(x.size())),reference=candidate,anchor=candidate;
-    std::vector<size_t> active;for(size_t i=0;i<x.size();++i)active.push_back(i);
+    std::vector<size_t> active;for(size_t i=0;i<x.size();++i)if(e.GOChecked(i))active.push_back(i);
     std::vector<DepthResidual> bounds(x.size()),guardBounds(x.size());
     double workerSeconds=0,workerUnits=0;
     for(int count=e.depthPilot,attempt=0;;count=DS::DoubleCount(count,limit),++attempt){
@@ -50,11 +50,15 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         }
         result.count=*std::max_element(result.counts.begin(),result.counts.end());
         const auto completeScale=Mean(anchor);
-        result.residual=DepthDifference(candidate,anchor,e.go,e.theta.size(),e.ratios,&completeScale);
-        result.referenceResidual=DepthDifference(reference,anchor,e.go,e.theta.size(),e.ratios,&completeScale);
+        result.residual=DepthDifference(candidate,anchor,e.go,e.theta.size(),e.ratios,&completeScale,nullptr,&e.goCheckRows);
+        result.referenceResidual=DepthDifference(reference,anchor,e.go,e.theta.size(),e.ratios,&completeScale,nullptr,&e.goCheckRows);
         active.clear();result.rejected=false;result.referenceFailed=false;
         std::ostringstream rows;rows<<"theta_deg,count_per_seed,residual_upper95,residual_lower95,reference_upper95,reference_lower95,decision\n"<<std::setprecision(17);
         for(size_t r=0;r<x.size();++r){const auto decision=DS::Classify(bounds[r].upper,bounds[r].lower,guardBounds[r].upper,guardBounds[r].lower,e.depthBudget);
+            if(!e.GOChecked(r)){
+                rows<<x[r]<<','<<result.counts[r]<<','<<bounds[r].upper<<','<<bounds[r].lower<<','<<guardBounds[r].upper<<','<<guardBounds[r].lower<<",excluded\n";
+                continue;
+            }
             if(decision==DS::Unresolved)active.push_back(r);
             result.rejected=result.rejected||decision==DS::Fail;result.referenceFailed=result.referenceFailed||decision==DS::ReferenceFail;
             rows<<x[r]<<','<<result.counts[r]<<','<<bounds[r].upper<<','<<bounds[r].lower<<','<<guardBounds[r].upper<<','<<guardBounds[r].lower<<','
@@ -64,7 +68,7 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         result.passed=!atCeiling&&active.empty()&&!result.rejected&&!result.referenceFailed;
         const std::string tag="n"+Number(depth)+"_reference"+Number(anchorDepth)+"_N"+Number(count);
         const std::string snapshot=e.root+"/depth_pilot_snapshots/"+tag;Directory(snapshot);
-        if(e.go){GoOutputs(e,snapshot,EstimateGO(candidate,e.theta.size(),e.ratios),count);}
+        if(e.go){GoOutputs(e,snapshot,EstimateGO(candidate,e.theta.size(),e.ratios,e.goCheckRows),count);}
         else{
             WriteMatrix(snapshot+"/mueller_evaluated.dat",x,Mean(candidate));
             WriteMatrix(snapshot+"/mueller_reference.dat",x,Mean(reference));WriteMatrix(snapshot+"/mueller_anchor.dat",x,Mean(anchor));
@@ -84,7 +88,7 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         const bool budgetStop=!done && !search.AllowStep(Seconds(),depth,DS::DoubleCount(count,limit));
         const bool stop=done||budgetStop;
         const std::string action=atCeiling?"no_deeper_reference_at_ceiling":result.passed?"accept_candidate":result.referenceFailed?"reference_unresolved":result.rejected?"depth_insufficient":defer?"try_next_depth":budgetStop?"keep_passing_depth_on_time_budget":stop?"defer_unresolved_candidate":"double_unresolved_angles";
-        std::ostringstream report;report<<"{\"policy\":"<<Quoted(DS::Policy())<<",\"automatic\":true,\"candidate\":"<<depth<<",\"comparison_depth\":"<<anchorDepth
+        std::ostringstream report;report<<"{\"policy\":"<<Quoted(DS::Policy())<<e.GOCheckFields()<<",\"automatic\":true,\"candidate\":"<<depth<<",\"comparison_depth\":"<<anchorDepth
             <<",\"reference_depth\":"<<referenceDepth<<",\"count_per_seed\":"<<count<<",\"count_scope\":\"maximum; paired per-angle counts in CSV\",\"theta_rows\":"<<x.size()
             <<",\"sampled_theta_rows\":"<<query.size()<<",\"unresolved_theta_rows\":"<<active.size()<<",\"phi\":"<<e.phi
             <<",\"mean_residual_scaled_M11\":"<<Number(result.residual.mean)<<",\"interval95_scaled_M11\":"<<Number(result.residual.interval)

@@ -905,6 +905,11 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
             if(policy!="on"&&policy!="off")Fail("fullauto-depth-search expects on or off.","use on or off.");
             if(args.IsCatched("n")&&policy=="on")Fail("explicit max-reflections fixes depth and conflicts with depth-search on.","remove the explicit target or disable depth search.");
         }
+        if(args.IsCatched("fullauto_go_check_range")){
+            const double lo=DoubleValue(args,"fullauto_go_check_range",0),hi=DoubleValue(args,"fullauto_go_check_range",1);
+            if(config.method!=RunMethod::GeometricalOptics||!std::isfinite(lo)||!std::isfinite(hi)||lo<0||hi>180||lo>=hi)
+                Fail("GO check range requires GO fullauto and 0 <= MIN < MAX <= 180.","use --method go --fullauto EPS --fullauto-go-check-range MIN MAX.");
+        }
         const int depthStart=args.IsCatched("fullauto_depth_start")?IntValue(args,"fullauto_depth_start"):6;
         const int depthMax=args.IsCatched("fullauto_depth_max")?IntValue(args,"fullauto_depth_max"):18;
         if(depthStart<1||depthMax<depthStart||depthMax>28)Fail("invalid fullauto depth search range.","use 1 <= start <= max <=28; max+2 is checked independently.");

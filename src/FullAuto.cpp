@@ -1228,6 +1228,14 @@ struct Engine {
     bool autoDepth=false,depthFallback=false;int depthStart=6,depthMaximum=18;double depthBudget=0,maximumEdge=0,maximumDiameter=0,particleVolume=0;
     double estimatedOrientations=0,estimatedBeta=0,estimatedGamma=0,empiricalFinal=0;
     int depthPilot=512;std::string initialModel="empirical",depthOrder="auto";bool startupKernel=false;std::string initialSource="explicit";
+    std::vector<bool> goCheckRows;double goCheckLo=0,goCheckHi=180;
+    bool GOChecked(size_t row)const{return goCheckRows.empty()||goCheckRows.at(row);}
+    std::string GOCheckFields()const{
+        if(!go)return "";
+        return ",\"go_check_range_deg\":"+(goCheckRows.empty()?std::string("null"):("["+Number(goCheckLo)+","+Number(goCheckHi)+"]"))
+            +",\"go_check_scope\":"+Quoted(goCheckRows.empty()?"all finite bins and observed positive poles":"selected finite-bin centers inclusive; poles excluded")
+            +",\"go_excluded_rows_retained\":true";
+    }
     bool collecting=false;bool go=false;std::string workQueuePolicy="auto";
     std::vector<Job> pendingJobs;
     std::vector<std::vector<std::string>> pendingCommands;
@@ -1283,7 +1291,7 @@ struct Engine {
         std::ostringstream out;out<<"{\"configuration_fnv1a64\":"<<Quoted(signature)<<",\"binary_fnv1a64\":"<<Quoted(binaryHash)
             <<DepthAccuracyFields()<<",\"working_storage\":"<<MemoryStorageReport()
             <<",\"compatible_origin_binary_fnv1a64\":"<<Quoted(compatibleHash)
-            <<RefinementFields()<<",\"requested_options\":"<<requestedOptions<<",\"effective_worker_base\":[";
+            <<RefinementFields()<<GOCheckFields()<<",\"requested_options\":"<<requestedOptions<<",\"effective_worker_base\":[";
         for(size_t i=0;i<base.size();++i)out<<(i?",":"")<<Quoted(base[i]);
         out<<"],\"epsilon\":"<<Number(eps)<<",\"interpolation_budget\":"<<Number(interpolation)<<",\"statistical_budget\":"<<Number(statistical)<<",\"error_budget_policy\":"<<Quoted(go?"fixed-go":BudgetPolicy())<<",\"statistical_budget_role\":\"conservative floor; PO uses component pointwise sums\""
             <<",\"pilot_count\":"<<pilot<<",\"kernel_pilot_count\":"<<kernelCount<<",\"dense_theta_pilot_count\":"<<thetaAuditCount
@@ -1467,6 +1475,12 @@ struct Engine {
         if(go){const int intervals=args.IsCatched("grid")?args.GetIntValue("grid",3):36;
             Require(intervals>0&&intervals<1000000,"invalid GO bin count");Require(intervals+1<=maxTheta,"GO angular bins exceed explicit theta limit");
             for(int i=0;i<=intervals;++i)theta.push_back(180.*i/intervals);
+            if(args.IsCatched("fullauto_go_check_range")){
+                goCheckLo=args.GetDoubleValue("fullauto_go_check_range",0);goCheckHi=args.GetDoubleValue("fullauto_go_check_range",1);
+                goCheckRows.assign(theta.size()+2,false);
+                for(size_t i=0;i<theta.size();++i)goCheckRows[i]=theta[i]>=goCheckLo&&theta[i]<=goCheckHi;
+                Require(std::find(goCheckRows.begin(),goCheckRows.end(),true)!=goCheckRows.end(),"GO check range contains no finite-bin center");
+            }
         }else if(args.IsCatched("tgrid"))theta=ReadGrid(args.GetStringValue("tgrid"));
         else {double lo=0,hi=180;int intervals=720;
             if(args.IsCatched("fullauto_theta_range")){lo=args.GetDoubleValue("fullauto_theta_range",0);hi=args.GetDoubleValue("fullauto_theta_range",1);}
@@ -1743,7 +1757,7 @@ struct Engine {
     void State(const std::string& status,int round,const std::vector<int>& counts,size_t nodes,double ci,double ie,int streak) {
         SetExecutionPhase(status,round);
         std::ostringstream s;s<<std::setprecision(17)<<"{\n\"status\":"<<Quoted(status)<<",\"configuration_fnv1a64\":"<<Quoted(signature)
-            <<DepthAccuracyFields()<<RefinementFields()<<",\"resident_matrix_cache_bytes\":"<<payloads.Bytes()<<",\"resident_matrix_cache_limit_bytes\":"<<payloads.Limit()
+            <<DepthAccuracyFields()<<RefinementFields()<<GOCheckFields()<<",\"resident_matrix_cache_bytes\":"<<payloads.Bytes()<<",\"resident_matrix_cache_limit_bytes\":"<<payloads.Limit()
             <<",\"resident_matrix_cache_evictions\":"<<payloads.evictions<<",\"cached_job_metadata_count\":"<<cache.size()
             <<",\"method\":"<<Quoted(go?"go":"po")<<",\"cpu_workers\":"<<(config.useGpu?0:gpus.size())<<",\"controller_pid\":"<<getpid()<<",\"round\":"<<round<<",\"counts_per_seed\":[";
         for(size_t i=0;i<counts.size();++i)s<<(i?",":"")<<counts[i];
@@ -3336,7 +3350,7 @@ Samples Support(const Samples& s,const std::vector<size_t>& evaluated,const std:
 }
 }
 
-namespace { double PhysicalDepthBound(const Samples&,const Samples&,const Matrix&,bool,size_t,bool); }
+namespace { double PhysicalDepthBound(const Samples&,const Samples&,const Matrix&,bool,size_t,bool,const std::vector<bool>* = nullptr); }
 #include "FullAutoIntegrals.inc"
 #include "FullAutoAdaptive.inc"
 #include "FullAutoGO.inc"
