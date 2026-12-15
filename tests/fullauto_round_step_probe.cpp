@@ -185,6 +185,68 @@ void MeasuredPacketCost(const std::string& root){
     std::cout<<"PASS measured packet costs, two matching seeds, bounded width and offset fallback\n";
 }
 
+void PricedStencil(const std::string& root){
+    // Future level 16 has no timings. Only the leading stencil on level
+    // 14 is priced. Rows 2..29 need 2048, not the full 4096 of that stencil.
+    for(int test=0;test<7;++test){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(test));
+        e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
+        e.controls=e.sharedMeans=e.balancedCorrection=e.kernel.pipeline=true;
+        e.extendCutoffChild=test!=2;e.pricedSubround=test!=1;e.unknownRoundFeedback=true;
+        e.cutoffPolicy="staged-trace";e.selectedCutoff="off";e.gpus={"0"};e.dispatchThreads=4;
+        e.phi=64;e.orientationBlock=65536;e.executionRound=test==3?510:40;e.roundLimit=512;
+        const std::vector<int> depths={14,16};
+        std::vector<size_t> ids;Statistics stats;
+        stats.interval.resize(32);stats.ratioInterval.resize(32);
+        for(size_t i=0;i<32;++i){ids.push_back(i);stats.interval[i][0]=.1-.001*i;}
+        Budgets base(2,std::vector<int>(32,256));base[0].assign(32,1024);
+        auto wanted=base,required=base;
+        wanted[0][0]=wanted[0][1]=4096;wanted[1][31]=512;
+        for(size_t i=2;i<30;++i){
+            wanted[0][i]=2048;
+            if(test!=4)required[0][i]=2048;
+        }
+        size_t serial=0;
+        auto add=[&](Job j,bool child=false){
+            j.identity="stencil"+Number(++serial);j.folder=e.root+"/jobs/"+(child?"c":"j")+j.identity;
+            e.CacheJob(j);
+        };
+        for(const auto& req:BudgetRequests(e,depths,base,ids))for(auto seed:e.seeds){
+            Job j;e.SetSampling(j,req.count,seed,req.depth,req.angles,false);j.assembled=true;add(j);
+        }
+        const auto recipe=e.ExecutionHash();
+        for(unsigned seed:e.seeds){
+            Job prefix;e.SetSampling(prefix,1024,seed,14,e.theta,false);
+            prefix.executionHash=Hash(recipe+" staged-fast-child-v1");prefix.assembled=true;add(prefix,true);
+            for(const auto role:{std::string(" staged-fast-child-v1"),std::string(" staged-balanced-child-v1"),std::string(" off-child-v1")}){
+                if(test==5&&role[1]=='o')continue;
+                Job j;const int n=role[1]=='o'?64:role.find("fast")!=std::string::npos?2048:256;
+                e.SetSampling(j,n,seed,14,{e.theta[0],e.theta[1]},false);
+                j.executionHash=Hash(recipe+role);j.seconds=j.traceSeconds=j.processingSeconds=.12*n;
+                j.preparedWaitSeconds=.9*j.seconds;j.diffractionSeconds=.1*j.seconds;
+                j.preparationThreads=4;j.pipelineChunks=8;add(j,true);
+            }
+        }
+        const auto seeds=e.seeds;
+        auto selected=wanted;AdditionalWork timing(e,e.seeds.data());
+        BoundRoundWork(e,timing,base,selected,depths,ids,stats,{}, {},nullptr,
+                       {{10.,{0,1}}},test==6?nullptr:&required);
+        const auto receipt=Read(e.root+"/round_work_limit.json");
+        const bool changed=receipt.find("\"priced_stencil_shortened\":true")!=std::string::npos;
+        Require(changed==(test==0),"priced stencil guard "+Number(test));
+        CheckBounds(base,wanted,selected);
+        Require(e.seeds==seeds&&selected[1]==base[1]&&selected[0][0]==selected[0][1]&&
+                selected[0][0]==(changed?2048:4096),"stencil, seeds or unpriced level changed");
+        if(changed){
+            auto left=base;left[0][0]=left[0][1]=4096;
+            const auto prior=timing.Forecast(BudgetRequests(e,depths,left,ids));
+            const auto next=timing.Forecast(BudgetRequests(e,depths,selected,ids));
+            Require(prior.profiled&&next.profiled&&next.seconds<=.80*prior.seconds&&next.jobs<=prior.jobs&&
+                    std::count(selected[0].begin(),selected[0].end(),2048)>2,
+                    "unprofitable or empty shortened trace packet");
+        }
+    }
+}
 void RequiredBaseTraces(const std::string& root){
     ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
     e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
@@ -1030,6 +1092,7 @@ int main(int argc,char** argv){try{
     WaitDrivenCohorts(root+"/wait_cohorts");
     MeasuredPacketCost(root+"/measured_packets");
     RequiredPacketRates(root+"/required_packets");
+    PricedStencil(root+"/priced_stencil");
     RequiredBaseTraces(root+"/required_base");
     ResumeDemand(root+"/restored_demand");
     if(argc==3)MeasuredCutoffPartition(root+"/measured_partition",argv[2]);

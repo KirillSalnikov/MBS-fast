@@ -489,13 +489,44 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             selected,forecast,original,budget,estimate,&depths,boundedPrefixStep);
         active+=tracePack.cohorts;
     }
-    BaseTraceFill fill;
+    BaseTraceFill fill;bool pricedStencilShortened=false;
     if(accepted&&requiredPrefixes&&!separatePhi&&cohorts.empty()&&
        (knots.empty()||residualCounts)&&e.executionRound<e.roundLimit-2){
         const bool rates=forecast.packetRates;
         auto quote=[&](const Budgets& counts){return computePrice(counts,rates);};
         fill=FillRequiredBaseTraces(e,work,current,wanted,*requiredPrefixes,residualCounts,
                                     depths,ids,rank,coupled,selected,forecast,quote,budget);
+        // A missing price on a later level can leave one fully priced
+        // fourfold stencil on its own. Only if the original packet could
+        // not be filled, try one dyadic step for that entire stencil.
+        // This is a new round only. Recovery has no requiredPrefixes.
+        if(!original.profiled&&observe&&e.pricedSubround&&e.productivePadding&&
+           e.automaticJoinedRosette&&e.coherent&&e.config.useGpu&&e.extendCutoffChild&&
+           e.cutoffPolicy=="staged-trace"&&active==1&&!rank.empty()&&rank.front().second.size()>1&&
+           !tracePack.added&&!fill.rows&&forecast.profiled&&forecast.jobs&&
+           forecast.seconds>budget&&std::isfinite(forecast.seconds)){
+            auto shorter=selected;
+            for(size_t id:rank.front().second)for(size_t l=0;l<current.size();++l)
+                shorter[l][id]=std::min(selected[l][id],Doubled(e,current[l][id]));
+            if(shorter!=selected){
+                auto next=quote(shorter);++prefixStepForecasts;
+                const auto better=[&](){
+                    return next.profiled&&next.jobs&&next.jobs<=forecast.jobs&&
+                           next.seconds>0.&&next.seconds<=.80*forecast.seconds;
+                };
+                if(better()){
+                    auto packed=FillRequiredBaseTraces(e,work,current,wanted,*requiredPrefixes,residualCounts,
+                                                       depths,ids,rank,coupled,shorter,next,quote,budget);
+                    // An earlier evaluation alone is insufficient. Require
+                    // more requested rows, fewer seconds including all
+                    // additional rows, and no increase in launch count.
+                    if(packed.rows&&better()){
+                        selected.swap(shorter);forecast=next;fill=std::move(packed);
+                        pricedStencilShortened=boundedPrefixStep=true;
+                    }
+                }
+            }
+        }
         active+=fill.rows;
     }
     if(accepted)proposed=selected;
@@ -512,6 +543,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
     e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v16\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
+        +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
         +",\"original_forecast_profiled\":"+(original.profiled?"true":"false")
         +",\"native_jobs_priced_from_measured_widths\":"+Number(accepted?forecast.measuredWidthJobs:original.measuredWidthJobs)
         +",\"native_jobs_priced_from_packet_rates\":"+Number(accepted?forecast.packetRateJobs:0)
