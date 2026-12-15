@@ -6564,12 +6564,26 @@ void TracerPOTotal::TraceWeightedOrientations(
         const auto cpuPreparationStarted=profileOrientation?CpuTraceSchedule::Clock::now():CpuTraceSchedule::Clock::time_point();
         const long long rssBefore=profileOrientation?ReadProcessRssKb():0;
         size_t traceLanes = 1;
+        bool shareRootTeam=false;
         if (useRootSplit && fineSchedule) {
             int threadBudget = prepareThreads;
 #ifdef _OPENMP
             threadBudget = std::min(threadBudget, omp_get_thread_limit());
 #endif
             traceLanes=CpuTraceSchedule::RootLanes(threadBudget,cpuPrepareThreads,scratchBudget,scratchEstimate);
+#if defined(_OPENMP) && _OPENMP >= 201307
+            const char *mode=std::getenv("MBS_ROSETTE_TEAM_LANES");
+            if((!mode||std::strcmp(mode,"0")!=0)&&!m_scattering->m_gpuTracePrefilter&&
+               !EnvEnabled("MBS_GPU_TRACE_HYBRID")){
+                const auto team=CpuTraceSchedule::PlanRootTeam(threadBudget,cpuPrepareThreads,
+                                                               thisChunk,scratchBudget,scratchEstimate);
+                if(team.threads){
+                    cpuPrepareThreads=team.threads;
+                    traceLanes=team.lanes;
+                    shareRootTeam=true;
+                }
+            }
+#endif
         }
         size_t traceGroups=0;
         double helperCpuSeconds=0,rayPrepareCpu=0;
@@ -6607,6 +6621,7 @@ void TracerPOTotal::TraceWeightedOrientations(
             ReturnedBeams packed;
             packed.profileRoots=profileOrientation;
             packed.traceLanes = traceLanes;
+            packed.shareTeam = shareRootTeam;
             ScatteringNonConvex *nonconvex = compactRosette
                 ? dynamic_cast<ScatteringNonConvex *>(localScatter) : nullptr;
             double localRotationSeconds = 0.0;
@@ -6820,8 +6835,8 @@ void TracerPOTotal::TraceWeightedOrientations(
 
             if(cpuProfile)cpuProfile->loop=CpuTraceSchedule::Seconds(loopStarted,CpuTraceSchedule::Clock::now());
             const auto barrierStarted=profileOrientation?CpuTraceSchedule::Clock::now():CpuTraceSchedule::Clock::time_point();
-            // Equivalent to the previous omp-for implicit barrier; record its
-            // tail separately from useful orientation work and thread teardown.
+            // While waiting, threads can still execute tasks from other
+            // orientations. Barrier wall time then includes useful work.
             #pragma omp barrier
             if(cpuProfile){barrierFinished=CpuTraceSchedule::Clock::now();cpuProfile->barrier=CpuTraceSchedule::Seconds(barrierStarted,barrierFinished);}
             if (profileOrientation)
@@ -6853,8 +6868,12 @@ void TracerPOTotal::TraceWeightedOrientations(
                 <<" loop_sum_wall_s="<<s.loop<<" loop_max_wall_s="<<s.maxLoop
                 <<" barrier_sum_wall_s="<<s.barrier<<" barrier_max_wall_s="<<s.maxBarrier
                 <<" teardown_sum_wall_s="<<s.teardown<<" thread_cpu_available="<<(s.cpuAvailable?1:0)
+                <<" shared_root_team="<<shareRootTeam<<" root_lanes="<<traceLanes
+                <<" barrier_includes_team_work="<<shareRootTeam
                 <<" root_trace_groups="<<traceGroups<<" root_helper_cpu_s="<<helperCpuSeconds
-                <<" ray_helper_cpu_s="<<rayPrepareCpu<<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu+helperCpuSeconds+rayPrepareCpu:-1)
+                // OpenMP team clocks include helpers, even inside a barrier.
+                <<" ray_helper_cpu_s="<<rayPrepareCpu
+                <<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu+(shareRootTeam?0:helperCpuSeconds+rayPrepareCpu):-1)
                 <<" rss_before_MiB="<<rssBefore/1024.<<" rss_after_MiB="<<ReadProcessRssKb()/1024.
                 <<" hwm_MiB="<<ReadProcessStatusKb("VmHWM:")/1024.
                 <<" compact_returned_beams="<<(compactRosette?1:0)

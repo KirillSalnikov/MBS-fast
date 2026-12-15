@@ -1853,11 +1853,7 @@ void HandlerPO::PrepareBeams(ReturnedBeams &beams, double sinZenith, PreparedOri
         }else PrepareBeamRange(portion,sinZenith,out,&slice);
         if(start>=0)slice.cpu=std::max(0.,CpuTraceSchedule::ThreadCpuSeconds()-start);
     };
-    std::vector<std::future<void>> tasks;
-    for(size_t lane=1;lane<lanes;++lane)
-        tasks.push_back(std::async(std::launch::async|std::launch::deferred,run,lane));
-    run(0);
-    for(auto& task:tasks)task.get();
+    CpuTraceSchedule::RunLanes(unsigned(lanes),beams.shareTeam,run);
     m_isBadBeam=slices.back().lastBad;
     size_t kept=0;
     double sum=0.;

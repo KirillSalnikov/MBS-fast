@@ -38,6 +38,7 @@ class ReturnedBeams
     size_t gathered=0;
 public:
     unsigned traceLanes=1;
+    bool shareTeam=false;
     bool profileRoots=false;
     double helperCpuSeconds=0,prepareHelperCpuSeconds=0;
     size_t TraceGroupCount() const { return spans.size(); }

@@ -641,29 +641,28 @@ bool ScatteringNonConvex::TraceRootGroups()
         return true;
     };
     std::vector<double> helperCpu(lanes,0);
-    std::vector<std::future<bool>> workers;
-    for(unsigned lane=1;lane<lanes;++lane){
-        workers.emplace_back(std::async(std::launch::async,[&,lane](){
-            const double start=output.profileRoots?CpuTraceSchedule::ThreadCpuSeconds():-1;
-            std::unique_ptr<Particle> copy(new Particle(*m_particle));
-            std::unique_ptr<ScatteringNonConvex> worker(new ScatteringNonConvex(copy.get(),m_incidentLight,true,m_nActs));
-            worker->CopyRuntimeOptionsFrom(*this);
-            worker->BufferTraceStatistics();
-            worker->m_visibilityCacheOwner=m_visibilityCacheOwner?m_visibilityCacheOwner:this;
-            worker->m_visibilityCacheBuilt=true;
-            worker->BuildFacetNormalCache();
-            if(m_traceCpuProjectedPrefilter)worker->BuildFacetProjectionCache();
-            worker->m_clippingEdges=m_clippingEdges;
-            worker->m_traceRefJNorm=m_traceRefJNorm;
-            worker->m_traceRefArea=m_traceRefArea;
-            worker->m_traceRefImportance=m_traceRefImportance;
-            const bool ok=trace(*worker,lane);
-            if(start>=0) helperCpu[lane]=std::max(0.,CpuTraceSchedule::ThreadCpuSeconds()-start);
-            return ok;
-        }));
-    }
-    bool ok=trace(*this,0);
-    for(auto &worker:workers){const bool success=worker.get();ok=ok && success;}
+    std::vector<unsigned char> status(lanes,1);
+    const auto work=[&](unsigned lane){
+        if(!lane){status[0]=trace(*this,0);return;}
+        if(next.load(std::memory_order_relaxed)>=groups)return;
+        const double start=output.profileRoots?CpuTraceSchedule::ThreadCpuSeconds():-1;
+        std::unique_ptr<Particle> copy(new Particle(*m_particle));
+        std::unique_ptr<ScatteringNonConvex> worker(new ScatteringNonConvex(copy.get(),m_incidentLight,true,m_nActs));
+        worker->CopyRuntimeOptionsFrom(*this);
+        worker->BufferTraceStatistics();
+        worker->m_visibilityCacheOwner=m_visibilityCacheOwner?m_visibilityCacheOwner:this;
+        worker->m_visibilityCacheBuilt=true;
+        worker->BuildFacetNormalCache();
+        if(m_traceCpuProjectedPrefilter)worker->BuildFacetProjectionCache();
+        worker->m_clippingEdges=m_clippingEdges;
+        worker->m_traceRefJNorm=m_traceRefJNorm;
+        worker->m_traceRefArea=m_traceRefArea;
+        worker->m_traceRefImportance=m_traceRefImportance;
+        status[lane]=trace(*worker,lane);
+        if(start>=0)helperCpu[lane]=std::max(0.,CpuTraceSchedule::ThreadCpuSeconds()-start);
+    };
+    CpuTraceSchedule::RunLanes(lanes,output.shareTeam,work);
+    const bool ok=std::find(status.begin(),status.end(),0)==status.end();
     output.FinishLanes();
     for(double seconds:helperCpu) output.helperCpuSeconds+=seconds;
     return ok;

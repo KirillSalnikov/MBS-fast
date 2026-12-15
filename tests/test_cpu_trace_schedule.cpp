@@ -94,6 +94,41 @@ int main(){
     assert(RootLanes(5,5,16*scratch,scratch)==1);
     assert(RootLanes(5,0,16*scratch,scratch)==1);
     assert(RootLanes(5,1,16*scratch,0)==1);
+    assert(!PlanRootTeam(8,1,1,7*scratch,scratch).threads);
+    assert(!PlanRootTeam(8,8,2,15*scratch,scratch).threads);
+    assert(!PlanRootTeam(8,8,17,32*scratch,scratch).threads);
+    assert(!PlanRootTeam(8,1,1,32*scratch,0).threads);
+    assert(PlanRootTeam(8,1,1,16*scratch,scratch).lanes==8);
+    assert(PlanRootTeam(22,17,17,64*scratch,scratch).threads==22);
+    for(int t=1;t<=32;++t)for(int count=1;count<=80;++count)for(int m=0;m<=64;++m){
+        const int owners=Threads(true,t,count,m*scratch,scratch);
+        const auto plan=PlanRootTeam(t,owners,count,m*scratch,scratch);
+        if(!plan.threads)continue;
+        assert(plan.threads>=owners && plan.threads<=t && plan.threads*2<=m);
+        assert(plan.lanes>=4 && plan.lanes<=8 && plan.lanes<=unsigned(plan.threads));
+        assert(count<=plan.threads*2);
+    }
+    // All owners remain free to help one another. A throw must join
+    // outstanding helpers before the original orientation goes out of scope.
+    for(bool team:{false,true}){
+        std::atomic<int> done(0),caught(0);
+        #pragma omp parallel num_threads(4)
+        {
+            #pragma omp for schedule(dynamic,1)
+            for(int i=0;i<12;++i){
+                std::atomic<int> calls(0);
+                try{
+                    RunLanes(4,team,[&](unsigned lane){
+                        assert(!team||omp_get_thread_num()<4);
+                        ++calls;
+                        if(lane==2&&i%2)throw std::runtime_error("helper failed");
+                    });
+                }catch(const std::runtime_error&){++caught;}
+                assert(calls==4);++done;
+            }
+        }
+        assert(done==12&&caught==6);
+    }
     for (int t=1;t<=32;++t) for (int n=1;n<=t;++n) {
         for (int m=n;m<=48;++m) {
             const size_t lanes=RootLanes(t,n,m*scratch,scratch);
