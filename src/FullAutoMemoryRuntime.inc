@@ -58,7 +58,7 @@ std::string MemoryStorageReport()const{
         +",\"spill_bytes\":"+Number(s.spillBytes)+",\"spill_read_bytes\":"+Number(s.spillReadBytes)
         +",\"snapshot_spill_read_bytes\":"+Number(s.snapshotReadBytes)
         +",\"working_spill_read_bytes\":"+Number(s.spillReadBytes-s.snapshotReadBytes)
-        +",\"spill_write_bytes\":"+Number(s.spillWriteBytes)+",\"virtual_files\":"+Number(s.files)
+        +",\"spill_write_bytes\":"+Number(s.spillWriteBytes)+",\"restore_reflink_payload_bytes\":"+Number(s.restoreClonedBytes)+",\"virtual_files\":"+Number(s.files)
         +",\"temporary_catalog_active\":"+(s.catalogActive?"true":"false")+",\"temporary_catalog_bytes\":"+Number(s.catalogBytes)
         +",\"temporary_catalog_cache_bytes\":"+Number(s.catalogCacheBytes)
         +",\"checkpoint_count_this_invocation\":"+Number(memoryCheckpoints)
@@ -262,7 +262,7 @@ void MaybeMemoryCheckpoint(bool force=false){
     memoryCheckpointAt=Seconds();
     if(cost.written==0)return;
     ++memoryCheckpoints;
-    Log("memory_checkpoint_timing","{\"seconds\":"+Number(memoryCheckpointAt-checkpointStarted)+",\"written_bytes\":"+Number(cost.written)+",\"reused_payload_bytes\":"+Number(cost.reused)+",\"compaction_deferred_reason\":"+(cost.deferredReason?Quoted(cost.deferredReason):"null")+",\"compacted\":"+std::string(cost.compacted?"true":"false")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
+    Log("memory_checkpoint_timing","{\"seconds\":"+Number(memoryCheckpointAt-checkpointStarted)+",\"written_bytes\":"+Number(cost.written)+",\"reused_payload_bytes\":"+Number(cost.reused)+",\"reflink_bytes\":"+Number(cost.cloned)+",\"compaction_deferred_reason\":"+(cost.deferredReason?Quoted(cost.deferredReason):"null")+",\"compacted\":"+std::string(cost.compacted?"true":"false")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
     Log("memory_checkpoint","{\"file\":"+Quoted(root+"/fullauto_checkpoint.bin")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
     ExportMemoryPublic(true);
     if(yield)throw CheckpointYield{};

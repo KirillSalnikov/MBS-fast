@@ -1,5 +1,5 @@
-// Included in Store. Only the current on-disk manifest is scanned. The
-// previous payload offsets are merged in key order without a RAM path index.
+// Included in Store. Reuse prior payload offsets by merging the current
+// manifest in key order. Fresh files may share verified working extents.
 private:
     using CheckpointHead=FullAutoCheckpointIndex::Head;
     dev_t checkpointDevice=0;
@@ -13,8 +13,9 @@ private:
         if(catalog)catalog->All(visit);
         else for(const auto& item:entries)visit(item.first,Row(item.second));
     }
+#include "FullAutoCheckpointClone.inc"
 public:
-    struct CheckpointBytes {uint64_t written=0,reused=0;bool compacted=false;const char* deferredReason=nullptr;};
+    struct CheckpointBytes {uint64_t written=0,reused=0,cloned=0;bool compacted=false;const char* deferredReason=nullptr;};
     CheckpointBytes SnapshotIncremental(const std::string& path,const std::string& metadata){
         using namespace FullAutoCheckpointIndex;
         std::lock_guard<std::recursive_mutex> guard(mutex);RequireHealthy();
@@ -98,7 +99,12 @@ public:
         int fd=append?old.fd:fresh.fd;
         if(!append)::fcntl(fd,F_SETFD,FD_CLOEXEC);
         try{
-            const uint64_t begin=append?previous.end:start;
+            // Only reuse extents on a rewrite. A first save usually reads a
+            // hot, dirty working set. Cloning it can serialize writeback and
+            // cold destination reads before the first generation is durable.
+            const auto clones=append||!previous.serial?ClonePlan():CloneLiveRanges(fd,temp.data());
+            const uint64_t begin=append?previous.end:clones.end;
+            cost.cloned=clones.shared;
             // Overwrite any abandoned tail from the last committed boundary; trim it once the
             // replacement generation is durable. Both old heads precede begin.
             Require(lseek(fd,begin,SEEK_SET)==off_t(begin),"checkpoint seek failed");
@@ -109,6 +115,7 @@ public:
                 if(r.directory)return;
                 live+=r.size;
                 if(reuse(r)){cost.reused+=r.size;return;}
+                if(const auto where=clones.Locate(r)){VerifyClone(fd,where,r);return;}
                 auto reads=spillReads;
                 ReadStream(key,[&](const char* bytes,size_t size){data.Raw(bytes,size);});
                 snapshotReads+=spillReads-reads;
@@ -138,7 +145,7 @@ public:
                         Require(havePrior&&priorKey==relative&&kind==0&&gen==r.generation&&size==r.size&&digest==r.digest
                             &&offset>=start&&offset<=previous.index&&size<=previous.index-offset,"previous checkpoint member changed");
                         where=offset;
-                    }else{where=next;next+=r.size;}
+                    }else if(!(where=clones.Locate(r))){where=next;next+=r.size;}
                 }
                 manifest.Text(relative);manifest.Number(r.directory?1:0);manifest.Number(r.generation);
                 manifest.Number(r.size);manifest.Number(r.digest);manifest.Number(where);
@@ -158,6 +165,6 @@ public:
                 Require(ftruncate(fd,end)==0,"cannot trim interrupted checkpoint tail");
             }
             Require(fstat(fd,&st)==0,"cannot identify new checkpoint");RememberCheckpoint(st,h);
-            ++snapshots;cost.written=h.end-begin+48;return cost;
+            ++snapshots;cost.written=h.end-(append?previous.end:start)-cost.cloned+48;return cost;
         }catch(...){if(!append)::unlink(temp.data());throw;}
     }

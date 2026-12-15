@@ -107,7 +107,7 @@ inline bool BtrfsMetadataTight(int fd){
 struct Statistics {
     size_t residentBytes=0,metadataBytes=0,limitBytes=0,metadataLimitBytes=0,files=0,directories=0;
     uint64_t spillBytes=0,liveSpillBytes=0,spillReadBytes=0,snapshotReadBytes=0,spillWriteBytes=0,evictions=0,snapshots=0,epoch=0;
-    bool catalogActive=false,healthy=true;uint64_t catalogBytes=0;size_t catalogCacheBytes=0;
+    bool catalogActive=false,healthy=true;uint64_t catalogBytes=0,restoreClonedBytes=0;size_t catalogCacheBytes=0;
 };
 class Store {
     struct Entry {
@@ -125,6 +125,7 @@ class Store {
     size_t fileCount=0,directoryCount=0;
     bool poisoned=false,streamCallbackActive=false;
     int spill=-1;
+    uint64_t restoreClonedBytes=0;
     uint64_t spillEnd=0,liveSpill=0,spillReads=0,snapshotReads=0,spillWrites=0,evictions=0,snapshots=0,epoch=0;
     mutable std::recursive_mutex mutex;
     struct Mutation {
@@ -496,6 +497,7 @@ public:
         std::lock_guard<std::recursive_mutex> guard(mutex);Statistics result;result.residentBytes=residentBytes;result.metadataBytes=metadataBytes;result.limitBytes=limit;result.metadataLimitBytes=metadataLimit;
         result.spillBytes=spillEnd;result.liveSpillBytes=liveSpill;result.spillReadBytes=spillReads;result.snapshotReadBytes=snapshotReads;result.spillWriteBytes=spillWrites;result.evictions=evictions;result.snapshots=snapshots;result.epoch=epoch;
         result.files=fileCount;result.directories=directoryCount;result.catalogActive=bool(catalog);result.healthy=Healthy();result.catalogBytes=catalog?catalog->DiskBytes():0;result.catalogCacheBytes=catalog?CatalogCache():0;
+        result.restoreClonedBytes=restoreClonedBytes;
         return result;
     }
     void Snapshot(const std::string& path,const std::string& metadata){
@@ -528,6 +530,7 @@ public:
         Require(reader.Text(64)==(head.serial?"MBS_FULLAUTO_INDEX_V2":"MBS_FULLAUTO_MEMORY_STORE_V1"),"unsupported checkpoint schema");Require(reader.Text(4096)==root,"checkpoint root differs");const auto metadata=reader.Text(16*1024*1024);const auto savedEpoch=reader.Number(),count=reader.Number();
         Require(count>=1&&count<=uint64_t(st.st_size)/40,"invalid checkpoint record count");
         Store staged(root,limit,spillDirectory,metadataLimit);staged.entries.clear();staged.metadataBytes=0;staged.epoch=0;staged.directoryCount=staged.fileCount=0;std::string previous;char buffer[65536];
+        const bool cloned=staged.CloneForRestore(fd.fd,head,path);
         for(uint64_t i=0;i<count;++i){const auto relative=reader.Text(4096);Require(relative.empty()||relative[0]=='/',"invalid checkpoint relative path");const auto absolute=staged.Absolute(relative);const auto key=staged.Key(absolute);Require(key==absolute&&(i==0?key==root:key>previous),"checkpoint path order or spelling changed");previous=key;
             const auto directory=reader.Number();Entry e;e.generation=reader.Number();e.size=reader.Number();e.digest=reader.Number();e.directory=directory==1;e.metadata=Charge(key);
             Require(directory<=1&&e.generation>0&&e.generation<=savedEpoch,"invalid checkpoint generation");uint64_t payload=0;
@@ -536,27 +539,54 @@ public:
                 Require(e.directory?payload==0:(payload>=FullAutoCheckpointIndex::start&&payload<=head.index&&e.size<=head.index-payload),"invalid indexed payload");
             }else Require(e.size<=reader.length-reader.offset,"invalid checkpoint payload length");
             auto readPayload=[&](char* bytes,size_t n){
+                // Verify the published source from its own page cache. The
+                // private reflink shares its extents but has a cold cache.
+                // As with conventional restore, every later working read
+                // checks the row digest again.
                 if(head.serial){ReadAt(fd.fd,payload,bytes,n);payload+=n;}else reader.Bytes(bytes,n);
             };
             if(i==0)Require(e.directory,"checkpoint root is not a directory");else{FullAutoMemoryCatalog::Row parent;Require(staged.Lookup(Parent(key),parent)&&parent.directory,"checkpoint parent missing");}
             staged.Preflight(key,{});if(!staged.catalog)staged.metadataBytes+=e.metadata;
             if(e.directory){Require(e.size==0&&e.digest==Hash(""),"invalid checkpoint directory data");++staged.directoryCount;}
-            else if(!staged.catalog&&e.size+1<=staged.limit-staged.metadataBytes){e.bytes.resize(size_t(e.size));if(e.size)readPayload(&e.bytes[0],e.bytes.size());Require(Hash(e.bytes)==e.digest,"checkpoint member checksum mismatch");e.resident=true;
+            else if(!cloned&&!staged.catalog&&e.size+1<=staged.limit-staged.metadataBytes){e.bytes.resize(size_t(e.size));if(e.size)readPayload(&e.bytes[0],e.bytes.size());Require(Hash(e.bytes)==e.digest,"checkpoint member checksum mismatch");e.resident=true;
                 staged.Room(ResidentCharge(e.bytes));staged.recent.push_front(key);e.recent=staged.recent.begin();staged.residentBytes+=ResidentCharge(e.bytes);}
-            else{staged.OpenSpill();Require(::lseek(staged.spill,off_t(staged.spillEnd),SEEK_SET)==off_t(staged.spillEnd),"cannot seek restored spill");e.offset=staged.spillEnd;e.spilled=true;uint64_t done=0,digest=UINT64_C(14695981039346656037);
-                while(done<e.size){const auto n=size_t(std::min<uint64_t>(sizeof(buffer),e.size-done));readPayload(buffer,n);digest=HashBytes(buffer,n,digest);WriteAll(staged.spill,buffer,n);done+=n;}
-                Require(digest==e.digest,"checkpoint member checksum mismatch");staged.spillEnd+=e.size;staged.liveSpill+=e.size;staged.spillWrites+=e.size;
+            else{
+                if(!cloned){
+                    staged.OpenSpill();
+                    Require(::lseek(staged.spill,off_t(staged.spillEnd),SEEK_SET)==off_t(staged.spillEnd),"cannot seek restored spill");
+                }
+                e.offset=cloned?payload:staged.spillEnd;e.spilled=true;
+                uint64_t done=0,digest=UINT64_C(14695981039346656037);
+                while(done<e.size){
+                    const auto n=size_t(std::min<uint64_t>(sizeof(buffer),e.size-done));
+                    readPayload(buffer,n);digest=HashBytes(buffer,n,digest);
+                    if(!cloned)WriteAll(staged.spill,buffer,n);
+                    done+=n;
+                }
+                Require(digest==e.digest,"checkpoint member checksum mismatch");
+                if(!cloned){staged.spillEnd+=e.size;staged.spillWrites+=e.size;}
+                staged.liveSpill+=e.size;
             }
             if(!e.directory)++staged.fileCount;
             if(staged.catalog)staged.catalog->Put(key,Row(e));else staged.entries.emplace(key,std::move(e));
         }
         reader.Finish();staged.epoch=savedEpoch;
+        if(cloned){
+            Require(staged.liveSpill==head.live,"cloned checkpoint payload length changed");
+#ifdef __linux__
+            struct stat now{};
+            Require(::fstat(fd.fd,&now)==0&&st.st_size==now.st_size&&
+                    st.st_mtim.tv_sec==now.st_mtim.tv_sec&&st.st_mtim.tv_nsec==now.st_mtim.tv_nsec,
+                    "checkpoint changed during clone restore");
+#endif
+        }
         // Swapping both containers preserves Entry's list iterators. A failed
         // restore never changes the existing live computation.
         entries.swap(staged.entries);recent.swap(staged.recent);catalog.swap(staged.catalog);std::swap(spill,staged.spill);std::swap(spillEnd,staged.spillEnd);std::swap(liveSpill,staged.liveSpill);
         std::swap(residentBytes,staged.residentBytes);std::swap(metadataBytes,staged.metadataBytes);std::swap(epoch,staged.epoch);spillReads=0;snapshotReads=0;spillWrites=staged.spillWrites;evictions=0;
         std::swap(fileCount,staged.fileCount);std::swap(directoryCount,staged.directoryCount);
         std::swap(poisoned,staged.poisoned);
+        restoreClonedBytes=cloned?head.live:0;
         RememberCheckpoint(st,head);return metadata;
     }
 };
