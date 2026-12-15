@@ -1,5 +1,7 @@
 #include "../scattering/ReturnedBeams.h"
 #include "HandlerPO.h"
+#include "../CpuTraceSchedule.h"
+#include <future>
 #include "HandlerPO_fast.h"
 #include "HandlerPO_avx.h"
 #include "PoleMueller.h"
@@ -1806,13 +1808,78 @@ void HandlerPO::PrepareBeams(std::vector<Beam> &beams, double sinZenith,
     PrepareBeamRange(beams, sinZenith, out);
 }
 
+namespace {
+struct ReturnedSlice {
+    const ReturnedBeams &source;
+    size_t first,last;
+    size_t size()const{return last-first;}
+    ReturnedBeams::Iterator begin() const {return {source,first};}
+    ReturnedBeams::Iterator end() const {return {source,last};}
+};
+}
+
 void HandlerPO::PrepareBeams(ReturnedBeams &beams, double sinZenith, PreparedOrientation &out)
 {
-    PrepareBeamRange(beams, sinZenith, out);
+    // Use the scratch/CPU lanes released by root tracing. Only split an
+    // unpruned single-depth pass. Each worker fills a disjoint contiguous
+    // slice in DFS order. Fold energy and extinction in the original order.
+    static const bool enabled=[](){
+        const char* mode=std::getenv("MBS_ROSETTE_PREPARE_LANES");
+        return !mode||std::strcmp(mode,"0")!=0;
+    }();
+    const double j=m_beamCutoffJRel>=0?m_beamCutoffJRel:m_targetEps;
+    const double area=m_beamCutoffAreaRel>=0?m_beamCutoffAreaRel:m_targetEps;
+    const size_t lanes=std::min<size_t>(beams.traceLanes,beams.size()/8192);
+    if(!enabled||lanes<2||!m_scattering||j>0||area>0||m_beamCutoffImportanceRel>0||
+       m_keepIntegralRayBudget||m_pairedLowerDepth||isBackScatteringConusEnabled){
+        PrepareBeamRange(beams,sinZenith,out);
+        return;
+    }
+    out.beams.clear();out.beams.resize(beams.size());
+    out.integralRays.clear();out.sinZenith=sinZenith;out.extinctionOt=0;
+    std::vector<double> energy(beams.size(),0.);
+    std::vector<PreparationSlice> slices(lanes);
+    auto run=[&](size_t lane){
+        const auto start=beams.profileRoots?CpuTraceSchedule::ThreadCpuSeconds():-1.;
+        auto& slice=slices[lane];
+        slice.first=beams.size()*lane/lanes;slice.energy=energy.data();
+        ReturnedSlice portion{beams,slice.first,beams.size()*(lane+1)/lanes};
+        if(lane){
+            auto paths=m_scattering->OpticalPathWorker();
+            HandlerPO worker(m_particle,m_incidentLight,nTheta,m_wavelength);
+            worker.ConfigureForThreadLocalPrepare(*this,paths.get());
+            worker.PrepareBeamRange(portion,sinZenith,out,&slice);
+            slice.bad=worker.m_nBadBeams;slice.lastBad=worker.m_isBadBeam;
+        }else PrepareBeamRange(portion,sinZenith,out,&slice);
+        if(start>=0)slice.cpu=std::max(0.,CpuTraceSchedule::ThreadCpuSeconds()-start);
+    };
+    std::vector<std::future<void>> tasks;
+    for(size_t lane=1;lane<lanes;++lane)
+        tasks.push_back(std::async(std::launch::async|std::launch::deferred,run,lane));
+    run(0);
+    for(auto& task:tasks)task.get();
+    m_isBadBeam=slices.back().lastBad;
+    size_t kept=0;
+    double sum=0.;
+    for(auto& part:slices){
+        m_nBadBeams+=part.bad;
+        if(part.first)beams.prepareHelperCpuSeconds+=part.cpu;
+        for(size_t i=part.first;i<part.first+part.kept;++i){
+            if(!out.beams[i].isExternal)sum+=energy[i]*sinZenith;
+            if(kept!=i)out.beams[kept]=std::move(out.beams[i]);
+            ++kept;
+        }
+    }
+    out.beams.resize(kept);
+    out.extinctionOt=ComputeForwardExtinctionOt(out);
+    m_extinctionCrossSectionOt+=out.extinctionOt;
+    m_hasExtinctionOt=true;m_outputEnergy+=sum;
+    m_beamCutoffStatistics->prepareCalls.fetch_add(1,std::memory_order_relaxed);
 }
 
 template<class Range>
-void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrientation &out)
+void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrientation &out,
+                                 PreparationSlice* slice)
 {
     // Particle size is invariant during this call but can change between
     // calls in multi-size workflows.  Cache the O(V^2) diameter once rather
@@ -1823,11 +1890,11 @@ void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrienta
         const char *value = std::getenv("MBS_BATCH_ABSORPTION_CENTROID");
         return value == nullptr || std::string(value) != "0";
     }();
-    out.beams.clear();
-    out.integralRays.clear();
-    out.beams.reserve(beams.size());
-    out.sinZenith = sinZenith;
-    out.extinctionOt = 0.0;
+    if(!slice){
+        out.beams.clear();out.integralRays.clear();
+        out.beams.reserve(beams.size());
+        out.sinZenith=sinZenith;out.extinctionOt=0.;
+    }
 
     double jRel = (m_beamCutoffJRel >= 0) ? m_beamCutoffJRel : m_targetEps;
     double areaRel = (m_beamCutoffAreaRel >= 0) ? m_beamCutoffAreaRel : m_targetEps;
@@ -1951,7 +2018,8 @@ void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrienta
             }
             ++candidateBeams;
             const double mueller00 = PreparedMueller00(beam.J);
-            localEnergy += unabsorbedCrossSection*mueller00*sinZenith;
+            if(slice)slice->energy[slice->first+slice->kept]=unabsorbedCrossSection*mueller00;
+            else localEnergy += unabsorbedCrossSection*mueller00*sinZenith;
 
             // Match the unabsorbed reference in pass 1. Comparing an absorbed
             // Jones matrix with that reference makes selection depend on k*L:
@@ -1976,8 +2044,8 @@ void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrienta
                 }
             }
         }
-        out.beams.emplace_back();
-        PreparedBeam &pb = out.beams.back();
+        if(!slice)out.beams.emplace_back();
+        PreparedBeam &pb = slice?out.beams[slice->first+slice->kept++]:out.beams.back();
         pb.absorptionPaths = std::move(absorptionPaths);
         if (beam.lastFacetId != __INT_MAX__)
         {
@@ -2029,6 +2097,11 @@ void HandlerPO::PrepareBeamRange(Range &beams, double sinZenith, PreparedOrienta
         }
     }
 
+    if(slice){
+        m_beamCutoffStatistics->candidates.fetch_add(candidateBeams,std::memory_order_relaxed);
+        m_beamCutoffStatistics->kept.fetch_add(candidateBeams,std::memory_order_relaxed);
+        return;
+    }
     if (m_pairedLowerDepth > 0)
         out.extinctionOt = ForwardExtinctionOt<true>(
             out, m_pairedLowerDepth, &m_pairedLowerExtinctionOt);

@@ -73,6 +73,14 @@ public:
         copy->CopyRuntimeOptionsFrom(*this);
         return copy;
     }
+    // Independent scratch for reconstructing absorption paths. The
+    // orientation and already established facet-normal policy stay fixed.
+    std::unique_ptr<Scattering> OpticalPathWorker() const {
+        std::unique_ptr<Scattering> copy(new Scattering(m_particle,m_incidentLight,true,m_nActs));
+        copy->m_unitFacetNormals=m_unitFacetNormals;
+        copy->m_wave=m_wave;
+        return copy;
+    }
     virtual void PrepareForParallelTrace() {}
     void SetMaxReflections(int n) { m_nActs = n; }
     int GetMaxReflections() const { return m_nActs; }

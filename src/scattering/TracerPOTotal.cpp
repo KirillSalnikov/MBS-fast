@@ -6572,7 +6572,7 @@ void TracerPOTotal::TraceWeightedOrientations(
             traceLanes=CpuTraceSchedule::RootLanes(threadBudget,cpuPrepareThreads,scratchBudget,scratchEstimate);
         }
         size_t traceGroups=0;
-        double helperCpuSeconds=0;
+        double helperCpuSeconds=0,rayPrepareCpu=0;
         std::vector<CpuTraceSchedule::ThreadProfile> cpuProfiles(profileOrientation?size_t(cpuPrepareThreads):0);
         // std::async workers do not inherit the calling thread's OpenMP ICV.
         // Keep four concurrent GPU jobs within the requested CPU budget.
@@ -6767,7 +6767,13 @@ void TracerPOTotal::TraceWeightedOrientations(
                             localHandler.PrepareBeams(lowerRaw,weight,block.lower[i]);}}
                     double beforeOutput = localHandler.m_outputEnergy;
                     if (packedOutput)
+                    {
                         localHandler.PrepareBeams(packed, weight, chunkPrepared[i]);
+                        if(profileOrientation && packed.prepareHelperCpuSeconds>0){
+                            #pragma omp atomic update
+                            rayPrepareCpu+=packed.prepareHelperCpuSeconds;
+                        }
+                    }
                     else
                         localHandler.PrepareBeams(localBeams, weight, chunkPrepared[i]);
                     if(m_pairedDepth&&reusePrepared){auto& lower=block.lower[i];lower.sinZenith=weight;
@@ -6848,7 +6854,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 <<" barrier_sum_wall_s="<<s.barrier<<" barrier_max_wall_s="<<s.maxBarrier
                 <<" teardown_sum_wall_s="<<s.teardown<<" thread_cpu_available="<<(s.cpuAvailable?1:0)
                 <<" root_trace_groups="<<traceGroups<<" root_helper_cpu_s="<<helperCpuSeconds
-                <<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu+helperCpuSeconds:-1)
+                <<" ray_helper_cpu_s="<<rayPrepareCpu<<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu+helperCpuSeconds+rayPrepareCpu:-1)
                 <<" rss_before_MiB="<<rssBefore/1024.<<" rss_after_MiB="<<ReadProcessRssKb()/1024.
                 <<" hwm_MiB="<<ReadProcessStatusKb("VmHWM:")/1024.
                 <<" compact_returned_beams="<<(compactRosette?1:0)
