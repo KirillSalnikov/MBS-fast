@@ -24,7 +24,8 @@ BaseTraceFill FillRequiredBaseTraces(
         Engine& e,AdditionalWork& work,const Budgets& current,const Budgets& wanted,
         const Budgets& required,const Budgets* residual,const std::vector<int>& depths,
         const std::vector<size_t>& ids,const std::vector<std::pair<double,std::vector<size_t>>>& rank,
-        const std::set<size_t>& coupled,Budgets& selected,WorkForecast& price,const Quote& quote,double budget){
+        const std::set<size_t>& coupled,Budgets& selected,WorkForecast& price,const Quote& quote,double budget,
+        bool restoring=false){
     BaseTraceFill result;
     if(!e.productivePadding||!e.automaticJoinedRosette||!e.coherent||!e.nonconvexGeometry||
        !e.config.useGpu||e.go||!e.local||!e.incremental||!e.angularCache||!e.QueueEnabled()||
@@ -36,23 +37,25 @@ BaseTraceFill FillRequiredBaseTraces(
     // including the paired lower leg, is left to the original scheduler.
     const int depth=depths.front();
     struct Group {
-        size_t width=0,limit=0,attempts=0;
+        size_t width=0,limit=0,attempts=0,pending=0;
         bool fresh=true,keepHalf=false;
         std::set<int> residuals;
         std::vector<size_t> extra;
     };
     std::map<int,Group> groups;
     size_t total=0;
+    std::vector<std::pair<int,size_t>> rankedExtras;
     for(size_t id:ids){
         const int end=selected[0][id];
         if(end<=current[0][id])continue;
         if(++total>=128)return result;
-        if(end<1024||end>e.orientationBlock)continue;
+        if(end<512||end>e.orientationBlock)continue;
         auto& g=groups[end];++g.width;
         // Require an uncovered angle in all scrambles, so the batch does not
         // launch an extra worker to complete a partially cached seed set.
-        g.fresh=g.fresh&&work.FreshTraceRow(depth,end,e.theta[id]);
-        g.keepHalf=g.keepHalf||(e.extendCutoffChild&&2LL*current[0][id]==end);
+        g.fresh=g.fresh&&work.FreshTraceRow(depth,end,e.theta[id])&&
+            (!restoring||!work.HasStartedTrace(depth,end,e.theta[id]));
+        g.keepHalf=g.keepHalf||(e.extendCutoffChild&&end>=1024&&2LL*current[0][id]==end);
         g.residuals.insert(residual?residual->front()[id]:0);
     }
     if(groups.empty())return result;
@@ -60,9 +63,9 @@ BaseTraceFill FillRequiredBaseTraces(
         auto& g=group.second;
         if(!g.fresh)continue;
         g.limit=work.SpareTraceWidth(depth,group.first,g.width);
-        // Even a worst-case cover of one prior source per angle must fit
-        // the bounded union used in CutoffWindowSource.
-        if(g.keepHalf)g.limit=std::min(g.limit,size_t(32));
+        // Even a worst-case cover of one prior source per angle fits
+        // the bounded rosette union used in CutoffWindowSource.
+        if(g.keepHalf)g.limit=std::min(g.limit,size_t(64));
     }
     for(const auto& item:rank){
         if(total>=128)break;
@@ -73,7 +76,7 @@ BaseTraceFill FillRequiredBaseTraces(
         auto at=groups.find(end);
         if(at==groups.end()||end!=2LL*current[0][id]||wanted[0][id]<end)continue;
         auto& g=at->second;
-        if(g.width+g.extra.size()>=g.limit||!g.residuals.count(residual?residual->front()[id]:0))continue;
+        if(g.width+g.pending>=g.limit||!g.residuals.count(residual?residual->front()[id]:0))continue;
         bool untouched=true;
         for(size_t l=0;l<current.size();++l)untouched=untouched&&selected[l][id]==current[l][id];
         // Avoid an exhaustive child-window search on a very fragmented
@@ -81,32 +84,42 @@ BaseTraceFill FillRequiredBaseTraces(
         if(!untouched||g.attempts>=512)continue;
         ++g.attempts;
         if(!work.FreshTraceRow(depth,end,e.theta[id])||
+           (restoring&&work.HasStartedTrace(depth,end,e.theta[id]))||
            !work.HasBasePrefix(depth,end/2,e.theta[id],g.keepHalf))continue;
-        g.extra.push_back(id);++total;++result.rows;
+        ++g.pending;rankedExtras.emplace_back(end,id);++total;
     }
-    if(!result.rows)return result;
+    if(rankedExtras.empty())return result;
     // The full proposal can lack a price because of another depth. Both
     // versions of the actual selected work must have a complete quote.
     // Keep an affordable round within budget. For an indivisible round
-    // allow at most 20% additional forecast time. Try smaller groups when
-    // a conservative quote (including all signed corrections) is too high.
+    // allow at most 20% additional forecast time. Find a priced prefix of
+    // the error ranking. Blindly halving all windows can throw away nearly
+    // half of the admissible work when a proposal just exceeds the limit.
     const auto before=quote(selected);
     if(!before.profiled||!before.jobs||!(before.seconds>0.)||!std::isfinite(before.seconds))return {};
     const double limit=before.seconds<=budget?budget:1.20*before.seconds;
-    Budgets candidate;
+    Budgets candidate=selected;
     WorkForecast after;
-    for(;;){
-        candidate=selected;
-        for(const auto& entry:groups)for(size_t id:entry.second.extra)candidate[0][id]=entry.first;
-        after=quote(candidate);
-        if(after.profiled&&before.jobs==after.jobs&&after.seconds>0.&&after.seconds<=limit)break;
-        result.rows=0;
-        for(auto& entry:groups){
-            auto& extras=entry.second.extra;
-            extras.resize(extras.size()/2);result.rows+=extras.size();
+    size_t lo=0,hi=rankedExtras.size()+1,trial=rankedExtras.size();
+    while(lo+1<hi){
+        for(size_t i=0;i<rankedExtras.size();++i){
+            const auto& row=rankedExtras[i];
+            candidate[0][row.second]=i<trial?row.first:selected[0][row.second];
         }
-        if(!result.rows)return {};
+        const auto cost=quote(candidate);
+        if(cost.profiled&&before.jobs==cost.jobs&&cost.seconds>0.&&cost.seconds<=limit){
+            after=cost;lo=trial;
+        }else hi=trial;
+        trial=lo+(hi-lo)/2;
     }
+    if(!lo)return {};
+    candidate=selected;
+    for(size_t i=0;i<lo;++i){
+        const auto& row=rankedExtras[i];
+        candidate[0][row.second]=row.first;
+        groups.at(row.first).extra.push_back(row.second);
+    }
+    result.rows=lo;
     result.before=before.seconds;result.after=after.seconds;
     std::ostringstream log;log<<'[';
     for(const auto& entry:groups){

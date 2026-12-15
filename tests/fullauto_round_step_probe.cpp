@@ -274,10 +274,71 @@ void RequiredBaseTraces(const std::string& root){
     };
     for(int test=1;test<=12;++test)verify(test);
     verify(0);
+    {
+        auto proposal=initial;auto price=start;
+        auto cost=[&](const Budgets& b){
+            auto q=quote(b);
+            const auto grown=std::count(b[0].begin(),b[0].end(),2048)-2;
+            q.seconds=start.seconds*(1.+.039*grown);return q;
+        };
+        const auto d=FillRequiredBaseTraces(e,work,base,wanted,required,nullptr,depths,ids,
+            rank,{0,1,4},proposal,price,cost,1800.);
+        Require(d.rows==5&&price.seconds<=1.2*start.seconds&&proposal[0][9]==2048&&proposal[0][10]==1024,
+                "did not preserve the largest affordable ranked prefix");
+    }
+    // Replay the saved stability table against the retained allocation.
+    // A worker which finished a leg before the interruption must keep its
+    // exact request. Unrelated pilot timings do not block an untouched one.
+    {
+        const auto folder=root+"/snapshot";Directory(folder);
+        WriteGrid(folder+"/theta_support.csv",e.theta);
+        Atomic(root+"/intermediate_current.json","{\"interpolation_policy\":"+
+               Quoted(POOutputInterpolationPolicy(e.go,e.coherent))+",\"angular_sampling_policy\":"+
+               Quoted(AngularSamplingPolicy())+"}");
+        auto prior=base;prior[0][22]=prior[0][23]=512;
+        for(unsigned seed:e.seeds){
+            Job j;e.SetSampling(j,512,seed,14,e.theta,false);
+            j.assembled=true;add(j);
+        }
+        std::ostringstream csv;
+        csv<<"theta_deg,level,depth,count_per_seed,reference_count_per_seed,minimum_stable_count,paired_change95,budget,passed,required_count,phi_points,comparison_source\n";
+        for(size_t id:ids){
+            const int n=prior[0][id];
+            csv<<Number(e.theta[id])<<",0,14,"<<n<<","<<n/2<<",1024,8,"<<Number(NumericalBudget(e))
+               <<",0,"<<2*n<<",64,cached_half\n";
+        }
+        Atomic(folder+"/level_prefix_stability.csv",csv.str());
+        AdaptiveState state;state.knots=ids;state.round=41;
+        state.interpolationCounts=prior;state.interpolationCounts[0].assign(ids.size(),512);
+        state.counts=prior;
+        state.counts[0][22]=state.counts[0][23]=2048;
+        const std::vector<RoundOutputPriority> forced={{1.,{22,23}}};
+        auto proposal=state.counts;
+        AdditionalWork untouched(e,e.seeds.data());
+        FillResumedBaseTraces(e,untouched,state,depths,ids,folder,prior,forced,stats,proposal);
+        Require(std::count(proposal[0].begin(),proposal[0].end(),2048)==8&&
+                proposal[0][3]==1024&&proposal[1]==prior[1],"resume lost eligible prefix work");
+        Job child;e.SetSampling(child,128,e.seeds[3],14,{e.theta[22],e.theta[23]},false);
+        child.offset=128;child.executionHash=Hash(recipe+" staged-balanced-child-v1");add(child,true);
+        AdditionalWork interrupted(e,e.seeds.data());proposal=state.counts;
+        FillResumedBaseTraces(e,interrupted,state,depths,ids,folder,prior,forced,stats,proposal);
+        Require(proposal==state.counts,"resized an interrupted correction window");
+    }
     // Only a second-half profile is available on this placement.
     for(size_t k=0;k<4;++k)measure(k,1,8);
     e.dispatchThreads=8;
     AdditionalWork suffix(e,e.seeds.data());
+    Require(suffix.HasStartedTrace(14,2048,e.theta[0])&&
+            !suffix.HasStartedTrace(14,2048,e.theta[8])&&
+            !suffix.HasStartedTrace(16,2048,e.theta[0]),"partial trace protection ignored grid or depth");
+    for(bool balanced:{true,false}){
+        Job j;e.SetSampling(j,balanced?256:64,e.seeds[5],14,{e.theta[balanced?10:11]},false);
+        j.executionHash=Hash(recipe+(balanced?" staged-balanced-child-v1":" off-child-v1"));
+        if(!balanced)j.offset=64;
+        add(j,true);
+    }
+    Require(suffix.HasStartedTrace(14,2048,e.theta[10])&&suffix.HasStartedTrace(14,8192,e.theta[11])&&
+            !suffix.HasStartedTrace(14,2048,e.theta[11]),"failed to distinguish staged child intervals");
     Require(suffix.SpareTraceWidth(14,2048,2)==8&&suffix.SpareTraceWidth(14,4096,2)==0,
             "second-half timing ignored or used at the wrong count");
     Require(!suffix.HasBasePrefix(14,1024,e.theta[5],true),"missing fast prefix promoted");
@@ -308,7 +369,47 @@ void RequiredBaseTraces(const std::string& root){
     e.dispatchThreads=12;
     for(size_t k=0;k<4;++k){measure(k,0,12);wide(k,12,true,false);wide(k,12,false,true);}
     Require(capacity()==8,"unrelated producer rates pooled across windows");
+    e.dispatchThreads=17;
+    for(size_t k=0;k<4;++k){wide(k,17,false,false);wide(k,17,false,true);}
+    Require(capacity()==16,"did not use a demonstrated wider packet on a fresh placement");
+    e.dispatchThreads=18;
+    auto nearby=[&](size_t k,int n,int threads){
+        for(bool fast:{true,false}){
+            Job j;e.SetSampling(j,fast?n:n/8,e.seeds[k],14,
+                std::vector<double>(e.theta.begin(),e.theta.begin()+10),false);
+            j.executionHash=Hash(recipe+(fast?" staged-fast-child-v1":" staged-balanced-child-v1"));
+            j.seconds=j.traceSeconds=j.processingSeconds=.12*j.count;
+            j.preparedWaitSeconds=.65*j.seconds;j.diffractionSeconds=.35*j.seconds;
+            j.preparationThreads=threads;j.pipelineChunks=8;add(j,true);
+        }
+    };
+    for(size_t k=0;k<4;++k){nearby(k,1024,18);nearby(k,4096,19);}
+    Require(!capacity(),"combined measurements from different CPU placements");
+    for(size_t k=0;k<3;++k)nearby(k,4096,18);
+    Require(!capacity(),"three nearby observations are insufficient");
+    nearby(3,4096,18);
+    Require(capacity()==10,"ignored four shared seeds at two nearby counts");
     std::cout<<"PASS required 2x rows on an indivisible 4x stencil, all seed, placement and timing guards\n";
+}
+
+void ResumeDemand(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.phi=64;e.orientationBlock=65536;e.statistical=.03125;e.interpolation=.015625;
+    const std::string table="theta_deg,level,depth,count_per_seed,reference_count_per_seed,minimum_stable_count,paired_change95,budget,passed,required_count,phi_points,comparison_source\n"
+        "150,0,14,1024,512,1024,0.12,0.046875,0,2048,64,cached_half\n"
+        "150.1,0,14,1024,0,1024,1e100,0.046875,0,1024,64,half_deferred\n"
+        "150.2,0,14,1024,512,1024,0.02,0.046875,1,1024,64,cached_half\n"
+        "150.3,0,14,1024,512,1024,0.08,0.046875,0,2048,64,requested_half_before_growth\n";
+    const std::vector<int> original={1024,1024,1024,2048};std::vector<int> proposal;
+    auto tryRead=[&](const std::string& text){return PublishedBaseDemand(e,{0,1,2,3},14,text,original,proposal);};
+    Require(tryRead(table)&&proposal==std::vector<int>({2048,1024,1024,2048}),
+        "restored a deferred, completed or passing prefix as new demand");
+    proposal.clear();
+    Require(!tryRead(table.substr(0,table.rfind("150.3")))&&proposal.empty(),"used a truncated table");
+    e.phi=32;Require(!tryRead(table)&&proposal.empty(),"used a different phi grid");
+    e.phi=64;e.interpolation=.01;Require(!tryRead(table)&&proposal.empty(),"used a different numerical tolerance");
+    e.interpolation=.015625;e.theta[3]=151;
+    Require(!tryRead(table)&&proposal.empty(),"used a different theta grid");
 }
 
 void RequiredPacketRates(const std::string& root){
@@ -683,6 +784,7 @@ int main(int argc,char** argv){try{
     MeasuredPacketCost(root+"/measured_packets");
     RequiredPacketRates(root+"/required_packets");
     RequiredBaseTraces(root+"/required_base");
+    ResumeDemand(root+"/restored_demand");
     if(argc==3)MeasuredCutoffPartition(root+"/measured_partition",argv[2]);
     CompatibleBackfill(root+"/compatible_backfill");
     TraceSharingBatch(root+"/trace_sharing_batch");

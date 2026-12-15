@@ -142,6 +142,7 @@ CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<st
     if(!productivePadding||target.pairedDepth||target.paired||target.inputAngles.size()<2||
         target.inputAngles.size()>256||candidates.size()<2)return {};
     CutoffWindow covered;
+    const size_t maxParts=automaticJoinedRosette&&StagedCutoff()&&target.inputAngles.size()<=64?64:32;
     auto remaining=target.inputAngles;
     std::vector<double> common,next;
     for(const auto& item:candidates){
@@ -153,7 +154,7 @@ CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<st
         if(common.empty()||!match(s,false,common))continue;
         covered.parts.push_back(&s);
         if(common.size()==remaining.size())return covered;
-        if(covered.parts.size()==32)break;
+        if(covered.parts.size()==maxParts)break;
         next.clear();
         std::set_difference(remaining.begin(),remaining.end(),common.begin(),common.end(),std::back_inserter(next));
         remaining.swap(next);

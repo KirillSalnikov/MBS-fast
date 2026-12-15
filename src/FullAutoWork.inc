@@ -300,7 +300,7 @@ public:
     // wider observation on the other window is usable only with matching
     // scrambles and comparable wall time per orientation.
     size_t SpareTraceWidth(int depth,int count,size_t occupied)const{
-        if(occupied>32||count<1024||count>e.orientationBlock)return 0;
+        if(occupied>32||count<512||count>e.orientationBlock)return 0;
         auto capacity=[&](int role,int n)->size_t{
             const auto found=profiles.find(Depth{depth,0,role});
             if(found==profiles.end())return 0;
@@ -337,7 +337,47 @@ public:
                 }
                 limit=std::min(limit,size_t(std::min(64.,best)));
             }
-            return supported?limit:0;
+            if(supported)return limit;
+            // A new CPU placement may have seen only wider packets. A
+            // replicated wider packet that still waited on the producer is
+            // direct evidence for that width, even without a two-row pilot.
+            // Don't infer anything if a narrow sample is already in flight.
+            size_t measured=0;
+            for(const auto* window:windows)if(window){
+                for(const auto& item:*window){
+                    const size_t width=item.first;
+                    const auto& s=item.second;
+                    if(width<2||width>64)continue;
+                    if(width<=std::max(size_t(4),occupied))return 0;
+                    if(!PacketRate::Replicated(s.seeds)||s.seconds<1.)continue;
+                    if(s.waiting<.50*s.seconds)break;
+                    measured=std::max(measured,width);
+                }
+            }
+            if(measured)return measured;
+            // Cold counts: require two different nearby counts from the
+            // same placement, cutoff and kind of Sobol window. Four common
+            // scrambles and comparable work/orientation are mandatory.
+            // Only reuse a demonstrated width; no extrapolation in theta.
+            for(const auto* rate:{&p.rate,&p.secondHalf}){
+                const int target=rate==&p.rate?n:n/2;
+                if(target<128||rate->samples.count(target))continue;
+                const auto& table=rate->samples;
+                for(auto lo=table.lower_bound(target/4);lo!=table.end()&&lo->first<=4LL*target;++lo){
+                    for(auto hi=std::next(lo);hi!=table.end()&&hi->first<=4LL*target;++hi){
+                        for(const auto& a:lo->second)for(const auto& b:hi->second){
+                            const auto& x=a.second;const auto& y=b.second;
+                            const size_t width=std::min(size_t(32),std::min(a.first,b.first));
+                            if(width<=std::max(occupied,measured)||a.first>64||b.first>64||
+                               !PacketRate::Replicated(x.seeds&y.seeds)||std::min(x.seconds,y.seconds)<1.||
+                               x.waiting<.5*x.seconds||y.waiting<.5*y.seconds)continue;
+                            const double relative=x.seconds*y.orientations/(y.seconds*x.orientations);
+                            if(relative>=.80&&relative<=1.25)measured=width;
+                        }
+                    }
+                }
+            }
+            return measured;
         };
         size_t width=capacity(1,count);
         const Engine::CutoffSampleCounts legs(count);
@@ -350,6 +390,30 @@ public:
     bool FreshTraceRow(int depth,int count,double theta){
         for(unsigned seed:seeds)if(Covered(count,0,depth,0,seed,theta))return false;
         return true;
+    }
+    // At restoration an individual child can already be durable while
+    // the parent is not. Preserve that request's row set. The 64-sample
+    // unpruned correction shared with the last completed count is not
+    // evidence of progress on the next count.
+    bool HasStartedTrace(int depth,int count,double theta)const{
+        const auto parent=e.ExecutionHash();
+        const Engine::CutoffSampleCounts legs(count),prior(count/2);
+        auto started=[&](int size,const std::string& tag){
+            const auto recipe=Hash(parent+tag);
+            for(unsigned seed:seeds)for(int offset:{0,size/2}){
+                for(const auto& item:e.SamplingCandidates(size-offset,seed,depth,offset)){
+                    const Job& j=*item.second;
+                    if(j.executionHash==recipe&&!j.paired&&!j.pairedDepth&&j.phi==e.phi&&
+                       j.block==e.kernel.block&&j.warp==e.kernel.warp&&j.pipeline==e.kernel.pipeline&&
+                       j.mirrored==e.mirror&&j.hasControls==e.controls&&
+                       std::binary_search(j.inputAngles.begin(),j.inputAngles.end(),theta))return true;
+                }
+            }
+            return false;
+        };
+        return started(count," staged-fast-child-v1")||
+            (!legs.BalancedTermsCancel()&&started(legs.correction," staged-balanced-child-v1"))||
+            ((count==512||legs.off>prior.off)&&started(legs.off," off-child-v1"));
     }
     // Only propose 2x rows backed by the complete previous production
     // estimate. If the main trace can use a cached first half, don't add

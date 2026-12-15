@@ -116,6 +116,76 @@ bool PublishedSchedulingBudget(Engine& e,const AdaptiveState& state,Budgets& cou
     e.Log("resume_scheduling_snapshot","{\"new_or_changed_phi_rows\":"+Number(newRows)+",\"acceptance_from_diagnostics\":false,\"changed_support_allowed_for_scheduling_only\":true}");
     return true;
 }
+// Recover demand, never a convergence decision, from the last published
+// comparison of N with N/2. All rows must describe this exact base grid.
+// In particular a deferred half and a failed measured half are different.
+bool PublishedBaseDemand(const Engine& e,const std::vector<size_t>& ids,int depth,
+                         const std::string& table,const std::vector<int>& current,
+                         std::vector<int>& required){
+    std::istringstream input(table);std::string line;
+    if(!std::getline(input,line)||line!="theta_deg,level,depth,count_per_seed,reference_count_per_seed,minimum_stable_count,paired_change95,budget,passed,required_count,phi_points,comparison_source")return false;
+    auto proposal=current;
+    bool found=false;
+    for(size_t id:ids){
+        if(!std::getline(input,line)||std::count(line.begin(),line.end(),',')!=11)return false;
+        std::replace(line.begin(),line.end(),',',' ');
+        std::istringstream row(line);
+        double theta,error,budget;int level,n,count,half,floor,passed,wanted,phi;
+        std::string source,extra;
+        if(!(row>>theta>>level>>n>>count>>half>>floor>>error>>budget>>passed>>wanted>>phi>>source)||
+           row>>extra||level||theta!=e.theta[id]||n!=depth||phi!=e.phi||count<=0||
+           count>e.maxCount||(count&(count-1))||!std::isfinite(error)||error<0||
+           budget!=NumericalBudget(e)||(passed!=0&&passed!=1))return false;
+        if(count!=current[id]||passed||error<=budget||count!=2LL*half||
+           wanted!=2LL*count||wanted>e.maxCount||wanted>e.orientationBlock)continue;
+        if(source!="cached_half"&&source!="cached_half_below_floor"&&source!="requested_half_before_growth")continue;
+        proposal[id]=wanted;found=true;
+    }
+    if(found)required.swap(proposal);
+    return found;
+}
+
+void FillResumedBaseTraces(Engine& e,AdditionalWork& work,const AdaptiveState& state,
+        const std::vector<int>& depths,const std::vector<size_t>& ids,const std::string& folder,
+        const Budgets& baseline,const std::vector<RoundOutputPriority>& outputs,
+        const Statistics& priorities,Budgets& selected){
+    if(!e.productivePadding||!e.automaticJoinedRosette||!e.config.useGpu||
+       !e.local||!e.thetaPhi.empty()||e.depthSharing||depths.empty()||
+       state.round>=e.roundLimit-2||selected.empty()||selected[0]==baseline[0]||
+       state.interpolationCounts.empty()||MixedResidualPhi(e)||e.dispatchThreads<=0)return;
+    const auto path=folder+"/level_prefix_stability.csv";
+    if(!Exists(path)||!Exists(folder+"/theta_support.csv")||
+       !PublishedAccuracyPoliciesCurrent(e,CompactJson(Read(e.root+"/intermediate_current.json")))||
+       ReadGrid(folder+"/theta_support.csv")!=Angles(e.theta,state.knots))return;
+    Budgets required=baseline;
+    if(!PublishedBaseDemand(e,ids,depths[0],Read(path),baseline[0],required[0]))return;
+    std::set<size_t> coupled;
+    for(const auto& group:outputs)coupled.insert(group.nodes.begin(),group.nodes.end());
+    std::vector<std::pair<double,std::vector<size_t>>> rank;
+    for(size_t row=0;row<ids.size();++row){
+        const size_t id=ids[row];
+        if(required[0][id]<=baseline[0][id]||coupled.count(id))continue;
+        bool unchanged=true;
+        for(size_t l=0;l<baseline.size();++l)
+            unchanged=unchanged&&state.counts[l][id]==baseline[l][id];
+        if(unchanged)rank.push_back({WorstMetric(priorities,row,e.ratios).error,{id}});
+    }
+    if(rank.empty())return;
+    std::sort(rank.rbegin(),rank.rend());
+    const auto residual=AuditRequests(e,depths,state.interpolationCounts,ids,state.knots);
+    auto quote=[&](const Budgets& counts){
+        auto requests=BudgetRequests(e,depths,counts,ids);
+        requests.insert(requests.end(),residual.begin(),residual.end());
+        return work.Forecast(requests);
+    };
+    auto price=quote(selected);
+    const auto fill=FillRequiredBaseTraces(e,work,baseline,required,required,&state.interpolationCounts,
+        depths,ids,rank,coupled,selected,price,quote,1800.,true);
+    e.Record(e.root+"/resume_trace_pack.json","{\"round\":"+Number(state.round)+",\"snapshot\":"+Quoted(folder)
+        +",\"required_base_trace_rows\":"+Number(fill.rows)+",\"required_base_trace_windows\":"+fill.windows
+        +",\"required_base_before_seconds\":"+Number(fill.before)+",\"required_base_after_seconds\":"+Number(fill.after)
+        +",\"started_child_traces_protected\":true,\"accuracy_accepted_from_diagnostics\":false}");
+}
 void BoundResumedRound(Engine& e,AdaptiveState& state,const std::vector<int>& depths){
     const auto correction=ReadCorrectionProbe(e,state);
     if(correction.attempt&&!correction.complete){
@@ -134,7 +204,11 @@ void BoundResumedRound(Engine& e,AdaptiveState& state,const std::vector<int>& de
     auto selected=state.counts;
     const bool residualFirst=residualPending&&!state.interpolationCounts.empty();
     if(residualFirst)selected=baseline; // Pending residual growth remains in its own saved allocation.
-    else BoundRoundWork(e,work,baseline,selected,depths,ids,priorities,state.knots,{},state.interpolationCounts.empty()?nullptr:&state.interpolationCounts,SavedAngularPriorities(e,state,folder));
+    else{
+        const auto outputs=SavedAngularPriorities(e,state,folder);
+        BoundRoundWork(e,work,baseline,selected,depths,ids,priorities,state.knots,{},state.interpolationCounts.empty()?nullptr:&state.interpolationCounts,outputs);
+        FillResumedBaseTraces(e,work,state,depths,ids,folder,baseline,outputs,priorities,selected);
+    }
     if(selected==state.counts)return;
     state.counts=selected;
     e.Record(e.root+"/resume_round_work.json","{\"policy\":\"bound unfinished round using last published allocation and complete cached prefixes\",\"snapshot\":"+Quoted(folder)
