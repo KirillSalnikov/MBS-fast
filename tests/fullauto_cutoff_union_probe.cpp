@@ -401,8 +401,71 @@ static void CheckSeedGrids(const std::string& path,const std::string& binary,boo
     Require(Exists(first.front().folder+"/complete.txt"),"saved source removed");
     std::cout<<"cached seed subsets controls="<<cv<<" verified\n";
 }
+// Save the first half of a wide, unpruned initial run. Recovery and the
+// final prefix comparison must use it without changing early decisions.
+static void CheckLevelHalf(const std::string& path,const std::string& binary,bool cv,bool pack){
+    ArgPP args;RunConfig config;config.useGpu=false;
+    const auto init=[&](Engine& e,const std::string& folder){
+        ConfigureUnion(e,folder,binary,cv);
+        e.nonconvexGeometry=e.local=e.incremental=e.angularCache=true;e.kernel.pipeline=false;
+        e.depthSharing=false;e.orientationBlock=2048;e.target=12;e.workQueuePolicy="on";
+        e.executionPhase="evaluating";e.hostBudgetMb=2048;e.packJobs=pack;
+        e.theta.clear();for(int k=0;k<=64;++k)e.theta.push_back(180.*k/64);
+        WriteGrid(e.root+"/requested_theta.csv",e.theta);
+        if(cv)WriteGrid(e.MeanReferenceGrid(),e.theta);
+    };
+    const auto root=path+"/shared";
+    Engine begin(args,config),direct(args,config);init(begin,root);init(direct,path+"/reference");
+    direct.productivePadding=false;
+    Require(begin.LevelHalfEnabled()&&!direct.LevelHalfEnabled(),"wrong level half selection");
+    Job candidate;begin.SetSampling(candidate,256,begin.seeds[0],8,begin.theta,false);
+    candidate.identity="sample";candidate.folder=root+"/jobs/jsample";
+    Require(begin.SaveLevelHalf(candidate,begin.base),"eligible parent rejected");
+    auto other=begin.base;other.back()="fast";
+    Require(!begin.SaveLevelHalf(candidate,other),"pruned parent accepted");
+    candidate.offset=256;Require(!begin.SaveLevelHalf(candidate,begin.base),"shifted parent accepted");
+    candidate.offset=0;candidate.inputAngles.resize(63);
+    Require(!begin.SaveLevelHalf(candidate,begin.base),"small parent accepted");
+    candidate.inputAngles.resize(65536);candidate.phi=64;
+    Require(!begin.SaveLevelHalf(candidate,begin.base),"oversized side matrix accepted");
+    const auto full=begin.DirectStage(256,begin.seeds.data(),8,8,begin.theta);
+    const auto ref=direct.DirectStage(256,direct.seeds.data(),8,8,direct.theta);
+    const auto half=direct.DirectStage(128,direct.seeds.data(),8,8,direct.theta);
+    for(size_t i=0;i<8;++i){
+        CompareWindow(full[i],ref[i]);
+        Require(Exists(full[i].folder+"/result/result_prefix128.dat")&&
+                !Exists(ref[i].folder+"/result/result_prefix128.dat"),"wrong side output");
+    }
+    Engine resume(args,config);init(resume,root);resume.WarmCache();resume.forbidNativeWork=true;
+    std::vector<size_t> ids;for(size_t k=0;k<resume.theta.size();++k)ids.push_back(k);
+    AdaptiveState state;state.coarse.assign(ids.size(),false);
+    state.counts={std::vector<int>(ids.size(),256)};
+    const auto stage=EvaluateBudget(resume,{8},state.counts,ids,resume.seeds.data(),false);
+    CheckLevelPrefixes(resume,{8},state,stage,ids,false);
+    Require(resume.cache.size()==8,"premature use of a saved level half");
+    const auto checked=CheckLevelPrefixes(resume,{8},state,stage,ids,true);
+    Require(resume.cache.size()==16&&!checked.sources.empty(),"missing level half");
+    const auto merged=resume.Stage(128,resume.seeds.data(),8,8,resume.theta);
+    for(size_t i=0;i<8;++i)CompareWindow(merged[i],half[i]);
+    Engine warm(args,config);init(warm,root);warm.WarmCache();warm.forbidNativeWork=true;
+    const auto again=warm.Stage(128,warm.seeds.data(),8,8,warm.theta);
+    for(size_t i=0;i<8;++i)CompareWindow(again[i],half[i]);
+    if(!pack){
+        Atomic(full[0].folder+"/result/result_prefix128.dat","damaged\n");
+        bool rejected=false;
+        try{std::set<std::string> seen;ValidateStoredJob(merged[0].folder,seen);}
+        catch(const std::exception&){rejected=true;}
+        Require(rejected,"changed level prefix accepted");
+    }
+    std::cout<<"cached level halves controls="<<cv<<" packed="<<pack<<" verified\n";
+}
 int main(int argc,char** argv){
     try{
+        if(argc==4&&std::string(argv[1])=="--level-half"){
+            for(bool cv:{false,true})for(bool pack:{false,true})
+                CheckLevelHalf(std::string(argv[2])+"/"+Number(cv)+Number(pack),argv[3],cv,pack);
+            return 0;
+        }
         if(argc==4&&std::string(argv[1])=="--seed-grids"){
             for(bool cv:{false,true})CheckSeedGrids(std::string(argv[2])+"/"+Number(cv),argv[3],cv);
             return 0;
@@ -415,6 +478,8 @@ int main(int argc,char** argv){
         Require(argc==3,"OUTPUT BINARY");
         CheckWindowReceipt(std::string(argv[1])+"/receipts");
         CheckSliceGuards(std::string(argv[1])+"/guards",argv[2]);
+        for(bool cv:{false,true})
+            CheckLevelHalf(std::string(argv[1])+"/halves"+Number(cv),argv[2],cv,cv);
         for(bool cv:{false,true})
             CheckSeedGrids(std::string(argv[1])+"/seeds"+Number(cv),argv[2],cv);
         for(bool cv:{false,true})for(bool stop:{false,true})

@@ -2078,6 +2078,12 @@ struct Engine {
             if(Exists(j.folder+"/result")){std::string saved=j.folder+"/result_incomplete_"+std::to_string(getpid())+"_"+std::to_string(s);
                 Require(RenamePath(j.folder+"/result",saved)==0,"cannot preserve incomplete worker output");}
             if(preparationThreads){j.preparationThreads=preparationThreads;command.push_back("--po-prepare-threads");command.push_back(Number(preparationThreads));}
+            // This side product does not change the requested estimator. Keep
+            // its existing cache key, including on recovery of an older run.
+            if(weighted&&SaveLevelHalf(j,command)){
+                command.push_back("--orientation-prefix-output");
+                command.push_back(Number(j.count/2));
+            }
             command.push_back("--output");command.push_back(j.folder+"/result");commands[s]=command;result[s]=j;todo.push_back(s);
         }
         if(collecting){for(size_t index:todo){pendingJobs.push_back(result[index]);pendingCommands.push_back(commands[index]);}return result;}
@@ -2256,6 +2262,7 @@ struct Engine {
         job.preparationThreads=dispatchThreads;
     }
     #include "FullAutoCutoffCorrection.inc"
+    #include "FullAutoLevelHalf.inc"
     void ExecutePrepared(std::vector<Job>& result,std::vector<std::vector<std::string>>& commands,const std::vector<size_t>& todo,const std::function<void(size_t)>& onComplete={}){
         if(balancedCorrection&&!correctionExecuting&&ExecuteCorrected(result,commands,todo,onComplete))return;
         if(forbidNativeWork&&!todo.empty()){

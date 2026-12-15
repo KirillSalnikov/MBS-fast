@@ -120,7 +120,7 @@ Job CutoffPrefixView(const Job& source,int count){
         std::vector<std::string> original;while(std::getline(sourceCommand,argument))original.push_back(argument);
         const auto replay=CutoffChildCommand(original,count,job.depth,job.pairedDepth,false,job.folder+"/result");
         std::ostringstream recipe;recipe<<exe<<'\n';for(const auto& part:replay)recipe<<part<<'\n';Atomic(job.folder+"/command.args",recipe.str());
-        Atomic(job.folder+"/stdout.log","First orientations saved during balanced native pass; no repeated trace or diffraction.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
+        Atomic(job.folder+"/stdout.log","First orientations saved during native pass; no repeated trace or diffraction.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
         const auto sources=source.folder+"\t"+FileHash(source.folder+"/complete.txt")+"\n";
         Atomic(job.folder+"/angular_sources.tsv",sources);Atomic(job.folder+"/integral_outputs.fnv",integrity.str());
         PublishDerivedComplete(job,job.identity+" "+Number(job.seconds)+" "+FileHash(job.data)+" "+(job.hasControls?FileHash(job.summary):"none")+" "+Hash(sources)+" "+Hash(integrity.str())+"\n",outputFiles);
