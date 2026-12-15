@@ -52,6 +52,9 @@ void PhiTailFixture(const std::string& root){
     WorkingPhiPlan plan;plan.rows=rows;plan.count=2048;plan.oldPhi=32;plan.sourceHash="test";
     SaveWorkingPhi(e,plan);Require(!ReadWorkingPhi(e).directTailCount,"pending legacy diagnostic shortened");
     plan.directTailCount=256;SaveWorkingPhi(e,plan);Require(ReadWorkingPhi(e).directTailCount==256,"direct count lost");
+    Require(!ReadWorkingPhi(e).shareTailPhi,"pending independent pilots merged");
+    plan.shareTailPhi=true;SaveWorkingPhi(e,plan);
+    Require(ReadWorkingPhi(e).shareTailPhi,"shared azimuth plan lost");
     plan.retained={1};SaveWorkingPhi(e,plan);Require(ReadWorkingPhi(e).retained==plan.retained,"retained rows lost");
     plan.directTailCount=128;SaveWorkingPhi(e,plan);bool rejected=false;
     try{ReadWorkingPhi(e);}catch(const std::exception&){rejected=true;}

@@ -4,6 +4,7 @@
 struct WorkingPhiPlan {
     int phase=0,oldPhi=0,newPhi=0,count=0,attempt=0,peak=0;std::string sourceHash;
     int directTailCount=0;
+    bool shareTailPhi=false;
     Budgets counts;std::vector<size_t> rows,retained;
 };
 std::string WorkingPhiPath(const Engine& e){return e.root+"/working_phi_n"+Number(e.target)+".tsv";}
@@ -13,7 +14,7 @@ void SaveWorkingPhi(Engine& e,const WorkingPhiPlan& plan){
     file<<'\n';
     for(const auto& level:plan.counts){file<<level.size();for(int n:level)file<<' '<<n;file<<'\n';}
     file<<"retry "<<plan.attempt<<' '<<plan.peak<<'\n';
-    if(plan.directTailCount)file<<"direct_tail "<<plan.directTailCount<<'\n';
+    if(plan.directTailCount)file<<(plan.shareTailPhi?"direct_tail_32_64 ":"direct_tail ")<<plan.directTailCount<<'\n';
     if(!plan.retained.empty()){file<<"retained "<<plan.retained.size();for(size_t row:plan.retained)file<<' '<<row;file<<'\n';}
     Atomic(WorkingPhiPath(e),Hash(file.str())+"\n"+file.str());
 }
@@ -29,7 +30,9 @@ WorkingPhiPlan ReadWorkingPhi(Engine& e){
     std::string extra;
     if(file>>extra){Require(extra=="retry"&&bool(file>>p.attempt>>p.peak)&&p.attempt>=0&&p.attempt<3&&p.peak>=0,"invalid working phi retry metadata");
         if(file>>extra){
-            if(extra=="direct_tail"){
+            if(extra=="direct_tail"||extra=="direct_tail_32_64"){
+                p.shareTailPhi=extra=="direct_tail_32_64";
+                Require(!p.shareTailPhi||(p.oldPhi==32&&e.maxPhi>=64),"invalid azimuth pair");
                 Require(bool(file>>p.directTailCount)&&p.directTailCount==256&&p.directTailCount<=p.count&&p.attempt==0,
                         "invalid working phi direct tail count");
                 if(!(file>>extra))return p;
@@ -93,10 +96,43 @@ bool DirectPhiTail(const Engine& e,const std::vector<int>& depths,const Budgets&
     }
     return true;
 }
+// For the two direct diagnostic legs the coarse azimuths are exactly the
+// even cells of the fine grid. Use the existing native cell reduction,
+// including its separate analytic controls. No extra production samples
+// or cache entries are created from a subrule.
+std::vector<Job> PairedPilotAzimuth(Engine& e,const unsigned* seeds,int depth,
+                                     const std::vector<double>& x){
+    Require((e.phi==32||e.phi==64)&&!e.phiCutoffPilot&&!e.depthSharing&&e.coherent&&
+        !e.go&&(!e.controls||e.sharedMeans)&&!e.collecting,"invalid direct azimuth pair");
+    const int phi=e.phi;
+    struct Restore {
+        Engine& e;int phi;size_t length;
+        ~Restore(){e.base.resize(length);e.phi=phi;}
+    } restore{e,phi,e.base.size()};
+    e.phi=64;
+    e.base.push_back("--phi-subrules");e.base.push_back("32");
+    auto jobs=e.DirectStage(256,seeds,8,depth,x);
+    if(phi==64)return jobs;
+    std::set<std::string> seen;
+    for(auto& job:jobs){
+        ValidateStoredJob(job.folder,seen);
+        const auto directory=job.folder+"/result/phi_32";
+        job.data=directory+"/result.dat";job.summary=directory+"/result_analytic_facets.tsv";
+        job.matrix.clear();job.angles.clear();job.controls.clear();
+        job=e.Load(std::move(job),false);
+        Require(job.angles.size()==x.size(),"wrong phi subrule row count");
+        for(size_t i=0;i<x.size();++i)
+            Require(std::abs(job.angles[i]-x[i])<1e-10,"wrong phi subrule grid");
+        job.folder=directory;job.phi=phi;
+    }
+    return jobs;
+}
 WorkingPhiPilot EvaluateWorkingPhi(Engine& e,const std::vector<int>& depths,const Budgets& current,
-        const std::vector<size_t>& ids,const Matrix& reference,int n,const unsigned* seeds,int directTailCount=0){
+        const std::vector<size_t>& ids,const Matrix& reference,int n,const unsigned* seeds,int directTailCount=0,
+        bool shareTailPhi=false){
     WorkingPhiPilot result;Samples projected(8,reference);std::ostringstream sources;
     const bool directTail=DirectPhiTail(e,depths,current,ids);
+    Require(!shareTailPhi||directTailCount==256,"invalid shared phi count");
     if(directTailCount)Require(directTail&&directTailCount==256&&directTailCount<=n&&
         std::all_of(ids.begin(),ids.end(),[&](size_t i){return current[1][i]==directTailCount;}),
         "working phi direct sample no longer matches the production levels");
@@ -116,12 +152,17 @@ WorkingPhiPilot EvaluateWorkingPhi(Engine& e,const std::vector<int>& depths,cons
             Require(!group.first||std::min(n,e.incremental?e.orientationBlock:n)>=512,"phi pilot too small for the production cutoff estimator");
             std::vector<double> x;for(size_t r:group.second)x.push_back(e.theta[ids[r]]);
             if(x.size()==1){x.push_back(e.theta.front()==x[0]?e.theta.back():e.theta.front());std::sort(x.begin(),x.end());}
-            std::vector<Engine::WorkRequest> requests={{count,0,upperDepth,l&&e.depthSharing?depths[l-1]:0,x}};
-            if(l&&!e.depthSharing)requests.push_back({count,0,depths[l-1],0,x});
-            e.Prefetch(requests,seeds);
             std::vector<Job> upper,lower;
-            if(l&&e.depthSharing){auto pair=e.SharedStage(n,seeds,8,depths[l],depths[l-1],x);upper=pair.first;lower=pair.second;}
-            else upper=e.Stage(count,seeds,8,upperDepth,x);
+            if(fused&&shareTailPhi){
+                upper=PairedPilotAzimuth(e,seeds,upperDepth,x);
+                lower=PairedPilotAzimuth(e,seeds,depths[l-1],x);
+            }else{
+                std::vector<Engine::WorkRequest> requests={{count,0,upperDepth,l&&e.depthSharing?depths[l-1]:0,x}};
+                if(l&&!e.depthSharing)requests.push_back({count,0,depths[l-1],0,x});
+                e.Prefetch(requests,seeds);
+                if(l&&e.depthSharing){auto pair=e.SharedStage(n,seeds,8,depths[l],depths[l-1],x);upper=pair.first;lower=pair.second;}
+                else upper=e.Stage(count,seeds,8,upperDepth,x);
+            }
             auto data=e.Data(upper);const double upperSeconds=8*count*e.Cost(upper,count);
             seconds+=upperSeconds;
             for(const auto& job:upper)sources<<(fused?2:l)<<" 1 "<<count<<' '<<job.seed<<' '<<job.folder<<'\n';
@@ -142,7 +183,10 @@ WorkingPhiPilot EvaluateWorkingPhi(Engine& e,const std::vector<int>& depths,cons
             for(size_t row:group.second){const size_t at=std::lower_bound(x.begin(),x.end(),e.theta[ids[row]])-x.begin();const double scale=std::sqrt(double(count)/current[l][ids[row]]);
                 for(int s=0;s<8;++s)for(int j=0;j<16;++j)projected[s][row][j]+=scale*(data[s][at][j]-mean[at][j]);}
         }
-        result.workerSeconds+=seconds;
+        // The two estimates share one measured duration. Charge the real
+        // work once, when requesting the coarse rule first, and retain the
+        // duration as a conservative standalone estimate for both rules.
+        if(!fused||!shareTailPhi||e.phi==32)result.workerSeconds+=seconds;
         if(fused)++l;
         else result.cost.push_back(seconds/n/ids.size());
     }
@@ -243,6 +287,8 @@ bool TryWorkingPhi(Engine& e,AdaptiveState& state,const std::vector<int>& depths
         if(plan.attempt==0&&plan.count>256&&DirectPhiTail(e,depths,state.counts,plan.rows)&&
            std::all_of(plan.rows.begin(),plan.rows.end(),[&](size_t id){return state.counts[1][id]==256;}))
             plan.directTailCount=256;
+        plan.shareTailPhi=plan.directTailCount&&e.phi==32&&e.maxPhi>=64&&
+            (!e.controls||e.sharedMeans)&&e.orientationBlock>=256;
         plan.oldPhi=e.phi;plan.peak=PeakBudgets(state.counts)[0];plan.sourceHash=Hash(production.sources);
         SaveWorkingPhi(e,plan);
     }else Require(e.phi==plan.oldPhi&&plan.sourceHash==Hash(production.sources),"pending working phi production changed");
@@ -261,7 +307,7 @@ bool TryWorkingPhi(Engine& e,AdaptiveState& state,const std::vector<int>& depths
     std::ostringstream report;report<<"{\"attempt\":"<<plan.attempt<<",\"cutoff_estimator_matches_production\":true,\"cutoff_estimator\":"<<Quoted(e.balancedCorrection?"balanced_with_paired_off_correction":"direct")<<",\"production_peak\":"<<plan.peak<<",\"count_per_seed\":"<<plan.count<<",\"theta_rows\":"<<plan.rows.size()
         <<",\"baseline_policy\":\"observed completed production interval is a floor and fallback for an unbounded short pilot; scheduling only\",\"observed_production95\":"<<Number(productionError)<<",\"screening\":[";
     try{
-        for(size_t c=0;c<candidates.size();++c){e.phi=candidates[c];auto value=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,screen.data(),plan.directTailCount);
+        for(size_t c=0;c<candidates.size();++c){e.phi=candidates[c];auto value=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,screen.data(),plan.directTailCount,plan.shareTailPhi);
             const double sampled=value.error;
             // Millions of actual production samples must not be replaced by
             // an accidentally quiet short pilot of the SAME estimator.
@@ -274,6 +320,7 @@ bool TryWorkingPhi(Engine& e,AdaptiveState& state,const std::vector<int>& depths
                 +",\"projected95\":"+Number(value.error)+",\"projected_worker_cost\":"+Number(cost)+",\"forecast_only\":true}");
             if(c==0){baseline=value;oldCost=cost;}else if(cost<best){best=cost;winner=value;selected=e.phi;}
             report<<(c?",":"")<<"{\"phi\":"<<e.phi<<",\"pilot_projected95\":"<<Number(sampled)<<",\"projected95\":"<<Number(value.error)<<",\"projected_worker_cost\":"<<Number(cost)
+                <<",\"share_tail_phi_32_64\":"<<(plan.shareTailPhi?"true":"false")
                 <<",\"direct_tail_count_per_seed\":"<<value.tailCount<<",\"screen_worker_seconds\":"<<Number(value.workerSeconds)
                 <<",\"interpolated_middle_cost\":"<<(value.tailCount?"true":"false")<<",\"level_cost\":[";
             for(size_t l=0;l<value.cost.size();++l)report<<(l?",":"")<<Number(value.cost[l]);
@@ -282,9 +329,9 @@ bool TryWorkingPhi(Engine& e,AdaptiveState& state,const std::vector<int>& depths
         }
         report<<"],\"screening_old_remaining_cost\":"<<Number(oldCost)<<",\"candidate\":"<<selected;
         bool accepted=selected!=plan.oldPhi&&WorkingPhiImproves(baseline,winner,oldCost,best,probeCost);double ratio=1;
-        if(accepted){confirmed=true;e.phi=plan.oldPhi;auto before=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,confirm.data(),plan.directTailCount);
+        if(accepted){confirmed=true;e.phi=plan.oldPhi;auto before=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,confirm.data(),plan.directTailCount,plan.shareTailPhi);
             const double sampledBefore=before.error;before.error=WorkingPhiBaselineError(before.error,productionError);
-            e.phi=selected;const auto after=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,confirm.data(),plan.directTailCount);
+            e.phi=selected;const auto after=EvaluateWorkingPhi(e,depths,state.counts,plan.rows,reference,plan.count,confirm.data(),plan.directTailCount,plan.shareTailPhi);
             probeCost+=before.workerSeconds+after.workerSeconds;
             Atomic(e.root+"/working_phi_n"+Number(e.target)+"_confirmation_old_sources.tsv",before.sources);Atomic(e.root+"/working_phi_n"+Number(e.target)+"_confirmation_new_sources.tsv",after.sources);
             const double old=WorkingPhiCost(e,before,state.counts,ids,true),next=WorkingPhiCost(e,after,state.counts,ids,false);

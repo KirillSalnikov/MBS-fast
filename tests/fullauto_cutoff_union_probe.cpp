@@ -312,8 +312,57 @@ static void CheckCompleteAnchor(const std::string& path,const std::string& binar
     Require(rejected,"corrupt anchor accepted");
     std::cout<<"cached anchor controls="<<cv<<" interrupted="<<stop<<" verified\n";
 }
+static void CheckPhiSubrule(const std::string& path,const std::string& binary,bool cv,bool pack){
+    ArgPP args;RunConfig config;
+    auto init=[&](Engine& e,const std::string& r){
+        ConfigureUnion(e,r,binary,cv);e.depthSharing=false;e.phi=32;e.maxPhi=64;
+        e.workerPolicy="persistent";e.packJobs=pack;
+    };
+    const std::string common=path+"/shared";
+    Engine direct(args,config);init(direct,path+"/direct");
+    unsigned seeds[8];for(int i=0;i<8;++i)seeds[i]=1758000000+17*i;
+    const std::vector<double> x={0,170,175};
+    auto compare=[&](const std::vector<Job>& u,const std::vector<Job>& v){
+        Require(u.size()==8&&v.size()==8,"wrong subrule sample count");
+        for(size_t i=0;i<u.size();++i){
+            Require(u[i].angles==v[i].angles&&u[i].phi==v[i].phi&&u[i].seed==v[i].seed,
+                    "wrong subrule sampling");
+            Require(u[i].rowRefinement==v[i].rowRefinement,"wrong subrule error bound");
+            for(size_t t=0;t<x.size();++t){
+                for(int k=0;k<16;++k)Close(u[i].matrix[t][k],v[i].matrix[t][k],"subrule matrix");
+                if(cv)for(int k=0;k<5;++k)Close(u[i].controls[t][k],v[i].controls[t][k],"subrule controls");
+            }
+        }
+    };
+    const auto coarse=direct.DirectStage(256,seeds,8,8,x);
+    {
+        Engine fresh(args,config);init(fresh,common);
+        compare(PairedPilotAzimuth(fresh,seeds,8,x),coarse);
+        Require(fresh.phi==32&&fresh.base==direct.base,"leaked pilot options");
+    }
+    Engine resumed(args,config);init(resumed,common);resumed.WarmCache();resumed.forbidNativeWork=true;
+    const auto shared=PairedPilotAzimuth(resumed,seeds,8,x);
+    compare(shared,coarse);
+    resumed.phi=direct.phi=64;
+    const auto fine=PairedPilotAzimuth(resumed,seeds,8,x);
+    compare(fine,direct.DirectStage(256,seeds,8,8,x));
+    Require(resumed.cache.size()==8&&resumed.phi==64&&resumed.base==direct.base,"duplicate subrule jobs");
+    if(!pack){
+        Atomic(shared[0].data,Read(shared[0].data)+"altered");
+        bool rejected=false;
+        try{std::set<std::string> seen;ValidateStoredJob(fine[0].folder,seen);}
+        catch(const std::exception&){rejected=true;}
+        Require(rejected,"subrule corruption accepted");
+    }
+    std::cout<<"cached phi 32/64 controls="<<cv<<" packed="<<pack<<" verified\n";
+}
 int main(int argc,char** argv){
     try{
+        if(argc==4&&std::string(argv[1])=="--phi-pair"){
+            for(bool cv:{false,true})for(bool pack:{false,true})
+                CheckPhiSubrule(std::string(argv[2])+"/"+Number(cv)+Number(pack),argv[3],cv,pack);
+            return 0;
+        }
         Require(argc==3,"OUTPUT BINARY");
         CheckWindowReceipt(std::string(argv[1])+"/receipts");
         CheckSliceGuards(std::string(argv[1])+"/guards",argv[2]);

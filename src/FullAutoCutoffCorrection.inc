@@ -73,8 +73,22 @@ void WriteCutoffMatrix(Job& job,const std::vector<Job>& parts,const std::vector<
 // diagnostics. A completion marker never blesses an unchecked prefix.
 void AppendNativePrefixIntegrity(const Job& j,std::ostringstream& manifest)const{
     std::istringstream command(Read(j.folder+"/command.args"));std::string argument;std::vector<int> prefixes;
-    while(std::getline(command,argument))if(argument=="--orientation-prefix-output"){
-        Require(bool(std::getline(command,argument)),"missing native prefix count");prefixes=OrientationPrefixCounts(argument,j.count);}
+    while(std::getline(command,argument)){
+        if(argument=="--orientation-prefix-output"){
+            Require(bool(std::getline(command,argument)),"missing native prefix count");
+            prefixes=OrientationPrefixCounts(argument,j.count);
+        }else if(argument=="--phi-subrules"){
+            Require(bool(std::getline(command,argument)),"missing native phi subrules");
+            for(int phi:PhiSubrules(argument,j.phi)){
+                const auto stem=j.folder+"/result/phi_"+Number(phi)+"/result";
+                for(const char* suffix:{".dat","_integrals.tsv","_analytic_facets.tsv"}){
+                    if(!j.hasControls&&std::string(suffix)=="_analytic_facets.tsv")continue;
+                    const auto path=stem+suffix;
+                    manifest<<path<<' '<<FileHash(path)<<'\n';
+                }
+            }
+        }
+    }
     for(int prefix:prefixes)
     for(int depth:{0,j.pairedDepth}){
         const auto stem=j.folder+"/result/result_prefix"+Number(prefix)+(depth?"_depth"+Number(depth):"");
