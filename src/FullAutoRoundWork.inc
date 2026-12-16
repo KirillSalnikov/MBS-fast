@@ -491,7 +491,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         active+=tracePack.cohorts;
     }
     BaseTraceFill fill;OutputTraceFill outputFill;bool pricedStencilShortened=false;
-    size_t repackedBaseRows=0;double previousBaseSeconds=0.;
+    size_t repackedBaseRows=0,preservedMixedRows=0;double previousBaseSeconds=0.;
     if(accepted&&requiredPrefixes&&!separatePhi&&cohorts.empty()&&
        (knots.empty()||residualCounts)&&e.executionRound<e.roundLimit-2){
         const bool rates=forecast.packetRates;
@@ -533,7 +533,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             const double previous=forecast.seconds;
             repackedBaseRows=RepriceBaseStencil(e,work,current,wanted,*requiredPrefixes,residualCounts,
                                                  depths,ids,rank,coupled,selected,forecast,quote,budget,
-                                                 fill,prefixStepForecasts);
+                                                 fill,prefixStepForecasts,&preservedMixedRows);
             if(repackedBaseRows){
                 previousBaseSeconds=previous;
                 pricedStencilShortened=boundedPrefixStep=true;
@@ -560,6 +560,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
         +",\"repacked_base_stencil_rows\":"+Number(repackedBaseRows)
+        +",\"preserved_mixed_stencil_rows\":"+Number(preservedMixedRows)
         +",\"repacked_base_prior_worker_seconds\":"+Number(previousBaseSeconds)
         +",\"original_forecast_profiled\":"+(original.profiled?"true":"false")
         +",\"native_jobs_priced_from_measured_widths\":"+Number(accepted?forecast.measuredWidthJobs:original.measuredWidthJobs)

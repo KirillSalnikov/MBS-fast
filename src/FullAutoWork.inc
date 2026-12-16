@@ -454,6 +454,68 @@ public:
         }
         return std::min(best,ceiling);
     }
+    // Narrow packets can repeat for hours after changing producer counts.
+    // Match a narrow fast + balanced pair near the requested length to a
+    // wider pair on a shorter prefix. Use per-orientation time, not aggregate
+    // wait, to rule out slower wide samples. The placement, kernel and depth
+    // are already filtered when the tables are built.
+    size_t PairedTraceWidth(int depth,int count,size_t occupied)const{
+        if(occupied<2||occupied>6||count<4096||count>e.orientationBlock||
+           (count&(count-1))||!e.extendCutoffChild||e.dispatchThreads<=0)return 0;
+        const auto f=profiles.find(Depth{depth,0,1}),b=profiles.find(Depth{depth,0,3});
+        if(f==profiles.end()||b==profiles.end())return 0;
+        const auto& fast=f->second.secondHalf.samples;
+        const auto& balanced=b->second.secondHalf.samples;
+        const auto& full=b->second.rate.samples;
+        using Sample=PacketRate::Sample;
+        auto stable=[](const Sample& small,const Sample& wide){
+            if(!(small.seconds>=1.)||!(wide.seconds>=1.)||
+               small.waiting<.55*small.seconds||wide.waiting<.15*wide.seconds)return false;
+            const double cost=wide.seconds*small.orientations/(small.seconds*wide.orientations);
+            return cost>=.75&&cost<=1.25;
+        };
+        size_t ceiling=16,best=0;
+        // A replicated observation of a busy consumer always wins, even
+        // when a different window of the same length suggests headroom.
+        for(const auto* role:{&fast,&balanced,&full}){
+            const int target=role==&fast?count/2:count/16;
+            for(auto q=role->lower_bound(target/4);q!=role->end()&&q->first<=target;++q)
+                for(const auto& item:q->second){
+                    const auto& x=item.second;
+                    if(item.first<2||x.seconds<1.||!PacketRate::Replicated(x.seeds))continue;
+                    if(item.first<=occupied&&x.waiting<.50*x.seconds)return 0;
+                    if(x.waiting<.15*x.seconds)ceiling=std::min(ceiling,item.first/2);
+                }
+        }
+        for(int near=count;near>=count/4;near/=2){
+            const auto x=fast.find(near/2),y=balanced.find(near/16);
+            if(x==fast.end()||y==balanced.end())continue;
+            for(const auto& row:x->second){
+                if(row.first<2||row.first>6)continue;
+                const auto match=y->second.find(row.first);
+                if(match==y->second.end())continue;
+                const auto& fn=row.second;const auto& bn=match->second;
+                const unsigned narrow=fn.seeds&bn.seeds;
+                if(!PacketRate::Replicated(narrow))continue;
+                for(int small=near/2;small>=std::max(1024,count/16);small/=2){
+                    const auto fw=fast.find(small/2);
+                    if(fw==fast.end())continue;
+                    for(const auto* rate:{&balanced,&full}){
+                        const auto bw=rate->find(small/16);
+                        if(bw==rate->end())continue;
+                        for(const auto& item:fw->second){
+                            const auto w=item.first;
+                            if(w<12||w>96)continue;
+                            const auto m=bw->second.find(w);
+                            if(m==bw->second.end()||!PacketRate::Replicated(narrow&item.second.seeds&m->second.seeds))continue;
+                            if(stable(fn,item.second)&&stable(bn,m->second))best=std::max(best,2*w/3);
+                        }
+                    }
+                }
+            }
+        }
+        return std::min(best,ceiling);
+    }
     // A long prefix may be the first job of that length even after many
     // cheaper observations on the same worker. Interpolate throughput only
     // within one Sobol window kind. The two counts must bracket or approach

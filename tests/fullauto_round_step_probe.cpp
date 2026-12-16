@@ -290,6 +290,99 @@ void PricedStencil(const std::string& root){
             }else Require(!count&&result==prior&&prices.seconds==500.&&fill.rows==1,
                           "invalid shorter base step "+Number(variant));
         }
+        // A 1024->4096 window already shares the 2048->4096 trace.
+        // Splitting that shared packet would cost a third set of launches.
+        for(unsigned seed:e.seeds){
+            {
+                std::vector<double> grid;
+                for(size_t id:ids)if(id<19||id>21)grid.push_back(e.theta[id]);
+                Job j;e.SetSampling(j,4096,seed,14,grid,false);j.assembled=true;add(j);
+                j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
+            }
+            for(const auto role:{std::string(" staged-fast-child-v1"),std::string(" staged-balanced-child-v1")}){
+                Job j;const int n=role.find("fast")!=std::string::npos?8192:1024;
+                e.SetSampling(j,n,seed,14,{e.theta[0],e.theta[1]},false);
+                j.executionHash=Hash(recipe+role);j.seconds=j.traceSeconds=j.processingSeconds=.12*n;
+                j.preparedWaitSeconds=.9*j.seconds;j.diffractionSeconds=.1*j.seconds;
+                j.preparationThreads=4;j.pipelineChunks=8;add(j,true);
+            }
+        }
+        AdditionalWork mix(e,e.seeds.data());
+        for(int variant=0;variant<=8;++variant){
+            auto start=base;start[0].assign(32,4096);
+            start[0][20]=start[0][21]=1024;start[0][19]=2048;
+            auto prior=start,mandatory=start;
+            prior[0][20]=prior[0][21]=4096;
+            if(variant!=1)prior[0][19]=4096;
+            prior[0][22]=prior[0][23]=16384;prior[1][22]=512;
+            auto goal=prior;
+            std::vector<std::pair<double,std::vector<size_t>>> order={{1.,{20,21,22,23}}};
+            for(size_t id=3;id<14;++id){
+                goal[0][id]=8192;order.push_back({.1,{id}});
+                if(variant!=2||id==3)mandatory[0][id]=8192;
+            }
+            if(variant==3)mandatory[0][23]=16384;
+            auto cost=[&](const Budgets& b){
+                WorkForecast w;w.jobs=80;w.seconds=500.;
+                if(b[0][22]==8192){
+                    w.seconds=300.+4.*std::count(b[0].begin(),b[0].end(),8192);
+                    if(b[0][20]==2048){w.jobs=120;if(variant==4)w.profiled=false;}
+                    else if(variant==5)w.seconds=410.;
+                    else if(variant==6)++w.jobs;
+                    else if(variant==7)w.profiled=false;
+                    else if(variant==8&&std::count(b[0].begin(),b[0].end(),8192)>2)++w.jobs;
+                }
+                return w;
+            };
+            auto prices=cost(prior);auto result=prior;size_t probes=0,held=0;
+            BaseTraceFill fill;
+            const auto count=RepriceBaseStencil(e,mix,start,goal,mandatory,nullptr,depths,ids,
+                order,{20,21,22,23},result,prices,cost,1800.,fill,probes,&held);
+            if(!variant){
+                Require(count==2&&held==2&&probes==2&&result[1]==prior[1]&&
+                    result[0][19]==4096&&result[0][20]==4096&&result[0][21]==4096&&
+                    result[0][22]==8192&&result[0][23]==8192&&fill.rows>=2&&
+                    prices.jobs==80&&prices.seconds<=400.,"mixed endpoint split a working packet");
+            }else Require(!count&&!held&&result==prior&&prices.seconds==500.&&!fill.rows,
+                          "invalid mixed base step "+Number(variant));
+        }
+    }
+}
+void PairedTraceWidths(const std::string& root){
+    for(int variant=0;variant<=12;++variant){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(variant));
+        e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
+        e.balancedCorrection=e.kernel.pipeline=e.extendCutoffChild=true;
+        e.cutoffPolicy="staged-trace";e.selectedCutoff="off";e.gpus={"0"};e.dispatchThreads=20;
+        e.phi=64;e.orientationBlock=65536;
+        const auto recipe=e.ExecutionHash();size_t serial=0;
+        auto observe=[&](size_t k,bool bal,int n,bool second,int w,double wait,double cost,int cpu){
+            Job j;e.SetSampling(j,n,e.seeds[k],14,std::vector<double>(e.theta.begin(),e.theta.begin()+w),false);
+            j.executionHash=Hash(recipe+(bal?" staged-balanced-child-v1":" staged-fast-child-v1"));
+            j.offset=second?n:0;j.processingSeconds=j.seconds=j.traceSeconds=cost*n;
+            j.diffractionSeconds=(1.-wait)*j.seconds;j.preparedWaitSeconds=wait*j.seconds;
+            j.pipelineChunks=8;j.preparationThreads=cpu;
+            j.identity="coupled_width_"+Number(++serial);j.folder=e.root+"/jobs/c"+j.identity;
+            e.CacheJob(j);
+        };
+        for(size_t k=0;k<4;++k){
+            observe(k,false,4096,true,2,variant==1?.51:.66,.008,20);
+            observe(k,true,512,true,2,.75,.035,20);
+            const int wide=variant==2?10:25;
+            observe(k,false,512,true,wide,variant==3?.10:.20,variant==4?.012:.009,20);
+            if(variant!=5)observe(variant==6?k+4:k,true,64,variant==12,wide,
+                                 .36,.037,variant==7&&k==3?16:20);
+            if(variant==8)observe(k,false,8192,true,2,.40,.008,20);
+            if(variant==9)observe(k,true,1024,true,20,.06,.040,20);
+        }
+        e.extendCutoffChild=variant!=10;
+        if(variant==11)e.dispatchThreads=16;
+        AdditionalWork timing(e,e.seeds.data());
+        const size_t expected=variant==0||variant==12?16:variant==9?10:0;
+        Require(timing.PairedTraceWidth(14,16384,2)==expected&&
+                !timing.PairedTraceWidth(16,16384,2)&&!timing.PairedTraceWidth(14,16384,7)&&
+                !timing.PairedTraceWidth(14,8193,2)&&!timing.PairedTraceWidth(14,65536,2),
+                "mismatched suffix capacity "+Number(variant));
     }
 }
 void RequiredBaseTraces(const std::string& root){
@@ -1208,6 +1301,7 @@ int main(int argc,char** argv){try{
     MeasuredPacketCost(root+"/measured_packets");
     RequiredPacketRates(root+"/required_packets");
     PricedStencil(root+"/priced_stencil");
+    PairedTraceWidths(root+"/paired_trace_widths");
     RequiredBaseTraces(root+"/required_base");
     ResumeDemand(root+"/restored_demand");
     if(argc==3)MeasuredCutoffPartition(root+"/measured_partition",argv[2]);

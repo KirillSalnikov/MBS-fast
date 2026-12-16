@@ -154,7 +154,7 @@ BaseTraceFill FillRequiredBaseTraces(
     struct Group {
         size_t width=0,limit=0,attempts=0,pending=0;
         bool fresh=true,anchor=false,keepHalf=false,keepQuarter=false,checkResiduals=false;
-        bool doublingOnly=true,observedSuffix=false;
+        bool doublingOnly=true,observedSuffix=false,pairedWidth=false;
         std::set<int> residuals;
         std::vector<size_t> initial,extra;
         size_t nearby=0,partial=0,freshRows=0,missingSeeds=0;
@@ -279,6 +279,13 @@ BaseTraceFill FillRequiredBaseTraces(
             if(!estimated&&!g.limit&&g.fresh&&g.keepHalf&&g.doublingOnly){
                 estimated=work.ObservedSuffixWidth(depth,entry.first,g.width);
                 g.observedSuffix=estimated>g.width;
+            }
+            if(!largeRound&&!g.limit&&g.fresh&&g.keepHalf&&g.doublingOnly&&
+               price.seconds>budget&&estimated<16){
+                const auto paired=work.PairedTraceWidth(depth,entry.first,g.width);
+                if(paired>std::max(g.width,estimated)){
+                    estimated=paired;g.pairedWidth=true;
+                }
             }
             if(estimated<=std::max(g.width,g.limit))continue;
             g.limit=estimated;g.checkResiduals=false;room=true;
@@ -432,6 +439,7 @@ BaseTraceFill FillRequiredBaseTraces(
            <<",\"large_round\":"<<(largeRound?"true":"false")
            <<",\"nearby_count_rows\":"<<g.nearby
            <<",\"measured_suffix_width\":"<<(g.observedSuffix?"true":"false")
+           <<",\"paired_trace_width\":"<<(g.pairedWidth?"true":"false")
            <<",\"partial_rows_added\":"<<g.partial<<",\"missing_row_seeds\":"<<g.missingSeeds
            <<",\"partial_coverage\":"<<(g.fresh?"false":"true")
            <<",\"different_cached_residual_rows\":"<<mixed
@@ -447,7 +455,7 @@ BaseTraceFill FillRequiredBaseTraces(
     return result;
 }
 // A mixed 4x stencil often misses a large group of pending 2x prefix checks.
-// Take the first dyadic step for the *whole* base stencil or none. Preserve
+// Try the first dyadic step for the whole base stencil first. Preserve
 // all other admitted work, including any independently packed rows. Price
 // the whole candidate with the same audit requests as the original.
 template<class Quote>
@@ -456,24 +464,28 @@ size_t RepriceBaseStencil(Engine& e,AdditionalWork& work,const Budgets& current,
         const std::vector<int>& depths,const std::vector<size_t>& ids,
         const std::vector<std::pair<double,std::vector<size_t>>>& rank,
         const std::set<size_t>& coupled,Budgets& selected,WorkForecast& price,
-        const Quote& quote,double budget,BaseTraceFill& fill,size_t& probes){
+        const Quote& quote,double budget,BaseTraceFill& fill,size_t& probes,
+        size_t* preservedMixedRows=nullptr){
     if(!price.profiled||!price.jobs||!(price.seconds>0.)||!std::isfinite(price.seconds)||
        depths.empty()||!e.ShareCutoffSlices()||!e.extendCutoffChild||!e.pricedSubround||
        !e.nonconvexGeometry||!e.local||!e.incremental||!e.angularCache||!e.config.useGpu||
        !e.QueueEnabled()||!e.balancedCorrection||!e.kernel.pipeline||RoundPhysicalGpus(e)!=1||
        fill.rows>2||rank.empty()||rank.front().second.size()<2)return 0;
     const int depth=depths.front();
-    size_t cnt=0,changed=0;
+    size_t cnt=0,changed=0,held=0;
+    std::set<int> doubled;
+    int lo=INT_MAX,hi=0;
     auto shorter=selected;
     for(size_t id:ids){
         const int n=current[0][id],end=selected[0][id];
         if(end<=n)continue;
         if(++cnt>16)return 0;
-        if(end==2LL*n)continue;
+        if(end==2LL*n){doubled.insert(end);continue;}
         if(n<512||end!=4LL*n||end>e.orientationBlock||!coupled.count(id)||
            required[0][id]>end/2||!work.HasBasePrefix(depth,n,e.theta[id],true)||
            work.HasStartedTrace(depth,end,e.theta[id])||
            work.HasStartedTrace(depth,end/2,e.theta[id]))return 0;
+        lo=std::min(lo,end);hi=std::max(hi,end);
         shorter[0][id]=end/2;
         ++changed;
     }
@@ -482,15 +494,40 @@ size_t RepriceBaseStencil(Engine& e,AdditionalWork& work,const Budgets& current,
     auto next=quote(shorter);++probes;
     auto better=[&](){return next.profiled&&next.jobs&&next.jobs<=price.jobs&&
                            next.seconds>0.&&next.seconds<=limit;};
+    // At N, 2N and 4N, a single 4N endpoint can already cover both low
+    // prefixes. Halving its 4x request splits that packet into two. If the
+    // full proposal would add launches, keep this mixed packet intact and
+    // shorten *all* rows at the longer endpoint together. This decreases
+    // the spread of counts. Never defer a row, a seed or a required check.
+    if(next.profiled&&next.jobs>price.jobs&&lo<hi&&doubled.count(lo)&&
+       !doubled.count(hi)&&hi/2>lo){
+        for(size_t id:ids)if(selected[0][id]!=shorter[0][id]){
+            const int end=selected[0][id];
+            if(end==lo){shorter[0][id]=end;++held;}
+            else if(end!=hi)return 0;
+        }
+        changed-=held;
+        if(changed<2)return 0;
+        next=quote(shorter);++probes;
+    }
     if(!better())return 0;
     auto extra=FillRequiredBaseTraces(e,work,current,wanted,required,residual,depths,ids,
                                      rank,coupled,shorter,next,quote,budget,false,limit);
     if(!better()||extra.rows<changed)return 0;
+    if(held){
+        // A cheap row in the short window is not a benefit of changing the
+        // long window. Require enough newly covered requests at hi/2 itself.
+        size_t shared=0;
+        for(size_t id:ids)if(shorter[0][id]==hi/2&&selected[0][id]==current[0][id]&&
+                              shorter[0][id]>current[0][id])++shared;
+        if(shared<changed)return 0;
+    }
     if(fill.rows){
         extra.windows=fill.windows.substr(0,fill.windows.size()-1)+","+extra.windows.substr(1);
         extra.rows+=fill.rows;extra.groups+=fill.groups;
     }
     selected.swap(shorter);price=next;fill=std::move(extra);
+    if(preservedMixedRows)*preservedMixedRows=held;
     return changed;
 }
 template<class Forecast>
