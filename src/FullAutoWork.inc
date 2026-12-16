@@ -799,7 +799,7 @@ public:
     // unpruned correction shared with the last completed count is not
     // evidence of progress on the next count.
     bool HasStartedTrace(int depth,int count,double theta,unsigned mask=255,
-                         std::vector<const Job*>* sharedTails=nullptr)const{
+                         std::vector<const Job*>* sharedTails=nullptr,bool includeSubtractions=false)const{
         const auto parent=e.ExecutionHash();
         const Engine::CutoffSampleCounts legs(count),prior(count/2);
         auto started=[&](int size,const std::string& tag){
@@ -835,6 +835,10 @@ public:
             }
             return false;
         };
+        // A 256 -> 1024 probe has no previous staged estimate. Both
+        // subtractions and the off term belong to this new transaction.
+        if(includeSubtractions&&(started(legs.correction," staged-fast-child-v1")||
+            started(legs.off," staged-balanced-child-v1")||started(legs.off," off-child-v1")))return true;
         return started(count," staged-fast-child-v1")||
             (!legs.BalancedTermsCancel()&&started(legs.correction," staged-balanced-child-v1"))||
             ((count==512||legs.off>prior.off)&&started(legs.off," off-child-v1"));

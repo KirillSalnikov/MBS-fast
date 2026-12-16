@@ -359,6 +359,89 @@ void IntermediateTrace(const std::string& root){
     }
     std::cout<<"PASS shared intermediate quarter under full correction budget\n";
 }
+void CorrectionProbePair(const std::string& root){
+    for(int test=0;test<=20;++test){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(test));
+        e.coherent=e.automaticJoinedRosette=e.productivePadding=e.kernel.pipeline=e.nonconvexGeometry=true;
+        e.controls=e.sharedMeans=e.balancedCorrection=e.extendCutoffChild=e.pricedSubround=true;
+        e.dispatchThreads=4;e.gpus={"0"};e.cutoffPolicy="staged-trace";e.selectedCutoff="off";
+        e.orientationBlock=65536;e.phi=64;e.target=18;
+        if(test==14)e.depthSharing=true;
+        if(test==15)e.extendCutoffChild=false;
+        if(test==16)e.gpus={"0","1"};
+        const auto h=e.ExecutionHash();
+        const auto fast=Hash(h+" staged-fast-child-v1"),off=Hash(h+" off-child-v1");
+        const auto balanced=Hash(h+" staged-balanced-child-v1");
+        size_t serial=0;
+        for(unsigned seed:e.seeds){
+            auto store=[&](int n,int depth,const std::string& hash,const std::vector<double>& x,bool timed=false){
+                Job j;e.SetSampling(j,n,seed,depth,x,false);j.executionHash=hash;
+                j.identity="probe"+Number(++serial);j.folder=e.root+"/jobs/"+(hash==h?"j":"c")+j.identity;
+                j.assembled=!timed;
+                if(timed){
+                    j.seconds=j.traceSeconds=j.processingSeconds=.05*n;
+                    j.preparedWaitSeconds=.65*j.seconds;j.diffractionSeconds=.1*j.seconds;
+                    j.preparationThreads=4;j.pipelineChunks=8;
+                }
+                e.CacheJob(j);
+            };
+            const std::vector<double> extra{e.theta[2],e.theta[3]},reference{160.,161.};
+            auto low=e.theta;
+            if(test==3&&seed==e.seeds.back())low.erase(low.begin()+2);
+            store(1024,14,h,low);
+            for(int depth:{14,16})store(256,depth,h,e.theta);
+            for(int n:{128,1024})store(n,16,fast,reference,true);
+            for(int n:{64,128})store(n,16,balanced,reference,true);
+            if(test!=9)store(64,16,off,reference,true);
+            if(seed==e.seeds.back()){
+                if(test==4||test==18)store(1024,16,h,extra);
+                if(test==5)store(512,16,h,extra);
+                if(test==6)store(128,16,fast,extra);
+                if(test==7)store(64,16,off,extra);
+                if(test==8)store(128,16,balanced,extra);
+                if(test==19)store(64,16,balanced,extra);
+                if(test==20)store(1024,16,fast,{e.theta[12],e.theta[13]});
+            }
+        }
+        AdditionalWork timing(e,e.seeds.data());
+        std::vector<size_t> ids;for(size_t i=0;i<32;++i)ids.push_back(i);
+        const std::vector<int> depths{14,16,18};
+        AdaptiveState state;state.counts=Budgets(3,std::vector<int>(32,256));
+        state.interpolationCounts=state.counts;state.counts[0].assign(32,4096);state.round=5;
+        auto wanted=state.counts;wanted[1][12]=wanted[1][2]=1024;
+        CorrectionProbeReceipt proposal;proposal.attempt=1;proposal.sources="fixture";
+        proposal.rows.push_back({12,1,256,1024});
+        std::vector<RoundOutputPriority> groups{{.09,{2}},{.10,{12,5}}};
+        if(test==1)proposal.complete=true;
+        if(test==2)wanted[1][2]=512;
+        if(test==10)state.interpolationCounts[1][2]=128;
+        if(test==11)groups[0].nodes.push_back(4);
+        if(test==12)state.counts[1][2]=512;
+        if(test==17)groups[0].error=std::numeric_limits<double>::quiet_NaN();
+        if(test==18){groups.push_back({.08,{20}});wanted[1][20]=1024;}
+        const auto prior=state.counts;
+        const auto original=CorrectionProbeRequests(e,depths,proposal);
+        auto q=timing.Forecast(original);const auto cost=q;
+        auto fill=PairCorrectionProbe(e,timing,state,depths,ids,wanted,groups,
+                                     test==13?q.seconds*.95:q.seconds,proposal,q);
+        Require(state.counts==prior,"pair applied before completion");
+        if(test==0||test==18){
+            const size_t other=test==18?20:2;
+            const auto joined=CorrectionProbeRequests(e,depths,proposal);
+            Require(fill.rows==std::vector<size_t>{other}&&proposal.rows.size()==2&&
+                    fill.before>=fill.after&&cost.profiled&&q.jobs==cost.jobs&&q.seconds<=cost.seconds&&
+                    original.size()==2&&joined.size()==2,"missed equal-cost probe "+Number(test));
+            const std::vector<double> grid{e.theta[std::min(other,size_t(12))],e.theta[std::max(other,size_t(12))]};
+            for(size_t i=0;i<2;++i)Require(original[i].angles.size()==2&&joined[i].angles==grid&&
+                joined[i].count==1024&&joined[i].depth==original[i].depth,"incorrect two-row probe");
+            SaveCorrectionProbe(e,state,proposal);
+            const auto restored=ReadCorrectionProbe(e,state);
+            Require(!restored.complete&&restored.sources=="fixture"&&restored.rows.size()==2&&
+                CorrectionProbeRequests(e,depths,restored)[0].angles==grid,"pair lost on restart");
+        }else Require(fill.rows.empty()&&proposal.rows.size()==1&&q.seconds==cost.seconds,
+                      "unsafe correction pair "+Number(test));
+    }
+}
 void CorrectionTracePacking(const std::string& root){
     for(int test=0;test<=14;++test){
         ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(test));
@@ -1998,6 +2081,7 @@ int main(int argc,char** argv){try{
     RequiredPacketRates(root+"/required_packets");
     IntermediateTrace(root+"/intermediate");
     LongTracePacking(root+"/long_trace_packing");
+    CorrectionProbePair(root+"/correction_probe_pair");
     CorrectionTracePacking(root+"/correction_trace_packing");
     PricedStencil(root+"/priced_stencil");
     PairedTraceWidths(root+"/paired_trace_widths");

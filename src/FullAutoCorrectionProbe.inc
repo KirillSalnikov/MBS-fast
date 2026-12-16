@@ -33,6 +33,79 @@ std::vector<Engine::WorkRequest> CorrectionProbeRequests(const Engine& e,const s
         if(!e.depthSharing)requests.push_back({group.first.second,0,depths[level-1],0,angles});}
     return requests;
 }
+// The worker needs two angles. A one-row probe normally pays for an
+// endpoint of the requested grid as its second row. For a fresh 256 -> 1024
+// correction, use a second independent, already requested check instead.
+// Do not split interpolation stencils or extend beyond the allocator's
+// request. This only runs before the first receipt for this attempt.
+CorrectionTraceFill PairCorrectionProbe(Engine& e,AdditionalWork& work,const AdaptiveState& state,
+        const std::vector<int>& depths,const std::vector<size_t>& ids,const Budgets& proposed,
+        const std::vector<RoundOutputPriority>& supports,double budget,
+        CorrectionProbeReceipt& receipt,WorkForecast& price){
+    if(receipt.complete||receipt.rows.size()!=1||supports.empty()||depths.size()<2||
+       !e.ShareCutoffSlices()||!e.extendCutoffChild||!e.pricedSubround||!e.nonconvexGeometry||
+       !e.config.useGpu||!e.kernel.pipeline||!e.balancedCorrection||!e.local||
+       !e.QueueEnabled()||!e.incremental||!e.angularCache||RoundPhysicalGpus(e)!=1||
+       MixedResidualPhi(e)||state.interpolationCounts.size()!=depths.size()||
+       depths[0]<6||depths[1]!=depths[0]+2||e.orientationBlock<1024||e.maxTheta<2||
+       !price.profiled||!price.jobs||!(price.seconds>0.&&price.seconds<=budget)||!std::isfinite(budget))
+        return {};
+    const auto anchor=receipt.rows.front();
+    if(anchor.level!=1||anchor.before!=256||anchor.after!=1024)return {};
+    const auto eligible=[&](size_t id){
+        return std::binary_search(ids.begin(),ids.end(),id)&&state.counts[1][id]==256&&
+            proposed[1][id]>=1024&&state.interpolationCounts[1][id]>0&&
+            state.interpolationCounts[1][id]<=256;
+    };
+    if(!eligible(anchor.id))return {};
+    std::vector<std::pair<double,size_t>> ordered;
+    for(const auto& item:supports){
+        if(item.nodes.size()!=1||!std::isfinite(item.error)||item.error<=0.)continue;
+        const size_t id=item.nodes.front();
+        if(id!=anchor.id&&eligible(id))ordered.emplace_back(-item.error,id);
+    }
+    if(ordered.empty())return {};
+    std::sort(ordered.begin(),ordered.end());
+    const auto ready=[&](size_t id){
+        const double t=e.theta[id];
+        const int guard=state.interpolationCounts[1][id];
+        return work.HasBasePrefix(depths[0],1024,t,false)&&
+               work.HasBasePrefix(depths[0],256,t,false)&&work.HasBasePrefix(depths[1],256,t,false)&&
+               (guard==256||(work.HasBasePrefix(depths[0],guard,t,false)&&
+                             work.HasBasePrefix(depths[1],guard,t,false)))&&
+               work.FreshTraceRow(depths[1],1024,t)&&work.FreshTraceRow(depths[1],512,t)&&
+               !work.HasStartedTrace(depths[1],1024,t,255,nullptr,true)&&
+               !work.HasStartedTrace(depths[1],512,t);
+    };
+    if(!ready(anchor.id))return {};
+    const auto initial=CorrectionProbeRequests(e,depths,receipt);
+    const auto placed=work.Forecast(initial,false,true);
+    if(!placed.profiled||!placed.childQuote||!placed.jobs||!(placed.seconds>0.))return {};
+    const auto fits=[](const WorkForecast& a,const WorkForecast& b){
+        return b.profiled&&b.jobs==a.jobs&&b.childJobs>=a.childJobs&&
+            b.coveredScrambles>=a.coveredScrambles&&b.seconds>0.&&b.seconds<=a.seconds;
+    };
+    std::set<size_t> seen;
+    for(const auto& item:ordered){
+        const size_t id=item.second;
+        if(seen.size()>=32)break;
+        if(!seen.insert(id).second||!ready(id))continue;
+        auto candidate=receipt;
+        candidate.rows.push_back({id,1,256,1024});
+        if(id<anchor.id)std::swap(candidate.rows[0],candidate.rows[1]);
+        const auto requests=CorrectionProbeRequests(e,depths,candidate);
+        const auto plain=work.Forecast(requests);
+        if(!fits(price,plain))continue;
+        const auto both=work.Forecast(requests,false,true);
+        if(!fits(placed,both))continue;
+        CorrectionTraceFill result;
+        result.anchors=1;result.capacity=2;result.cohorts=1;result.rows={id};
+        result.before=placed.seconds;result.after=both.seconds;
+        receipt=std::move(candidate);price=plain;
+        return result;
+    }
+    return {};
+}
 // A probe can consume the whole turn before BoundRoundWork ever sees it.
 // Reuse a paid upper trace only for other failed output supports. Keep both
 // the original (undiscounted) 10% cap and the measured placement cap.
@@ -115,7 +188,10 @@ bool TryCorrectionProbe(Engine& e,AdaptiveState& state,const std::vector<int>& d
         }
         CorrectionTraceFill fill;
         if(accepted)fill=PackCorrectionProbe(e,work,state,depths,ids,proposed,supports,.1*base.seconds,receipt,probe);
+        const bool pair=accepted&&fill.rows.empty()&&receipt.rows.size()==1&&receipt.rows[0].after==1024;
+        if(pair)fill=PairCorrectionProbe(e,work,state,depths,ids,proposed,supports,.1*base.seconds,receipt,probe);
         e.Log("correction_subround_cost_gate","{\"round\":"+Number(state.round)+",\"probe_worker_seconds\":"+Number(probe.seconds)+",\"base_extension_worker_seconds\":"+Number(base.seconds)
+            +",\"padding_direction_replaced\":"+(pair&&!fill.rows.empty()?"true":"false")
             +",\"correction_trace_added_theta_ids\":"+OutputTraceFill::FormatIds(fill.rows)
             +",\"correction_trace_before_seconds\":"+Number(fill.before)+",\"correction_trace_after_seconds\":"+Number(fill.after)
             +",\"correction_trace_apart_seconds\":"+Number(fill.apart)
