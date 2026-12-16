@@ -101,3 +101,58 @@ def test_total_is_computed_before_median_and_only_for_matching_angles():
     assert 'calculated' not in d
     mismatch=NATIVE['result/orientation_budget.csv'].replace('180,','90,')
     assert 'orientations_per_seed' not in summary({**NATIVE,'result/orientation_budget.csv':mismatch})
+
+
+def test_angular_data_joined_by_theta_and_kept_out_of_summary(tmp_path):
+    from history_final import read
+    path = tmp_path/'run.zip'
+    with zipfile.ZipFile(path,'w') as z:
+        for name,value in NATIVE.items():
+            if name.endswith('orientation_budget.csv'):
+                head,*rows=value.splitlines()
+                value='\n'.join([head,*reversed(rows)])
+            z.writestr(name,json.dumps(value) if isinstance(value,dict) else value)
+    overview=read(path)
+    assert overview['angle_rows']==3 and 'angle_counts' not in overview and 'angle_values' not in overview
+    dataset=json.loads(read(path,angles=True))
+    assert dataset['seeds']==2
+    pts=dataset['points']
+    assert [r['kind'] for r in pts]==['support','interpolated','guard']
+    assert pts[0]['per_seed']==[32,8] and pts[0]['phi']==4
+    assert pts[2]['per_seed']==[64,8] and pts[2]['phi']==8
+    assert 'per_seed' not in pts[1] and pts[1]['error']==.04
+
+
+def test_unmatched_and_unannotated_angles():
+    def points(files):
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,'w') as z:
+            for k,v in files.items():
+                z.writestr(k,v)
+        result=[]
+        with zipfile.ZipFile(buf) as z:
+            summarize(z,result)
+        return result
+    files={'result/mueller_fullauto.dat':MATRIX,
+           'result/orientation_budget.csv':NATIVE['result/orientation_budget.csv']}
+    assert [r['kind'] for r in points(files)]==['computed','computed']
+    files['result/mueller_fullauto_annotated.csv']=ANNOTATED.replace('90,','45,')
+    assert all(r.get('error') is None for r in points(files))
+    files['result/mueller_fullauto_annotated.csv']=ANNOTATED
+    files['result/orientation_budget.csv']=files['result/orientation_budget.csv'].replace('180,','90,')
+    assert all('per_seed' not in r for r in points(files))
+
+
+def test_unmarked_matrix_keeps_unknown_roles_and_adda_uses_native_units(tmp_path):
+    from history_final import read
+    path = tmp_path/'old.zip'
+    with zipfile.ZipFile(path,'w') as z:
+        z.writestr('result/mueller_fullauto.dat',MATRIX)
+        z.writestr('result/orientation_budget.csv',NATIVE['result/orientation_budget.csv'])
+    points=json.loads(read(path,angles=True))['points']
+    assert [r['m11'] for r in points]==[4,3,1]
+    assert [r['kind'] for r in points]==['computed','unknown','computed']
+    assert points[0]['per_seed']==[32,8] and 'per_seed' not in points[1]
+    with zipfile.ZipFile(path,'w') as z:
+        z.writestr('result/mueller','theta s11\n0 56\n180 9\n')
+    assert json.loads(read(path,angles=True))['points'][1]=={'kind':'computed','theta':180,'s11':9}

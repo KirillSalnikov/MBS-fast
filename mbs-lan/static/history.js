@@ -150,6 +150,7 @@ const runLogView=(()=>{
    if(d.total){
      html+='<h3>Углы θ · '+range(d.theta,7)+'°</h3>'+
        metrics([['Всего углов',fmt(d.total,0)],['Рассчитано, включая контроль',fmt(d.computed,0)],['Без прямого расчёта',fmt(d.without_direct,0)]]);
+     if(d.angle_rows)html+='<section class="historyAngles">Загружаю статистику по углам…</section>';
      if(d.direct!=null){
        if(d.controls)html+='<p class="hint">Рассчитано <b>'+fmt(d.computed,0)+'</b> = <b>'+fmt(d.direct,0)+'</b> опорных + <b>'+fmt(d.controls,0)+'</b> контрольных. На контрольных углах решатель проверяет точность интерполяции и записывает в матрицу интерполированные значения.</p>';
        html+='<div class="angleSources"><div aria-hidden="true"><span style="width:'+100*d.direct/d.total+'%"></span></div>'+
@@ -200,7 +201,10 @@ const runLogView=(()=>{
      try{d=await api('history/'+row.key+'/final')}
      catch(err){warning='<p class="warn">'+esc(err.message)+'</p>'}
    }
-   if(seq===inspectorSeq&&dialog.open)$('runSummary').innerHTML=warning+renderSummary(row,d);
+   if(seq!==inspectorSeq||!dialog.open)return;
+   $('runSummary').innerHTML=warning+renderSummary(row,d);
+   const angles=$('runSummary').querySelector('.historyAngles');
+   if(angles)void showHistoryAngles(angles,row,d,seq);
  };
  $('historyLogin').onclick=()=>openLogin();
  $('historyExports').onclick=e=>{

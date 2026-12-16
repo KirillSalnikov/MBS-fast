@@ -155,3 +155,33 @@ aside{overflow-y:auto}
 .runLevels :first-child:is(th,td){text-align:left}
 #runSummary .scrolltable{margin-bottom:.4rem}
 @media(max-width:600px){.runLevels th,.runLevels td{padding:.35rem;font-size:.78rem}.runMetrics{grid-template-columns:1fr 1fr}}
+
+.historyAngles{margin:.8rem 0 1rem;min-width:0;border:1px solid #dfe5ec;border-radius:10px;padding:12px;background:white;font-size:.86rem}
+.historyAngles .angleBar,.angleKey,.anglePeaks,.anglePeaks>div{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.historyAngles .angleBar strong{margin-right:auto;font-size:1rem}
+.historyAngles .angleBar :is(button,input,select){width:auto;margin:0;padding:6px 9px;min-height:0;font:inherit;max-width:100%}
+.historyAngles .angleBar label{display:flex;align-items:center;gap:8px}
+.historyAngles .angleBar input[data-step]{width:90px;max-width:36%;min-width:0}
+.historyAngles .angleBar select{padding-right:30px}
+.historyAngles .angleBar label{max-width:100%}
+.historyAngles .angleKey{margin-top:12px;gap:6px 18px;font-size:.8rem;color:#354b65}
+.angleKey span:before{content:"";display:inline-block;width:9px;height:9px;margin-right:6px;border-radius:50%;background:var(--key)}
+.historyAngles .anglePlot{height:288px;width:100%;min-width:0;overflow:hidden}
+.historyAngles .anglePeaks{font-variant-numeric:tabular-nums;gap:8px 14px}
+.historyAngles .anglePeaks b{color:#a03925}
+.historyAngles .anglePeaks>div{gap:4px 12px}
+.historyAngles .jobLink{font-size:.84rem;white-space:nowrap}
+.historyAngles .angleBins{margin-top:11px;padding-top:10px;border-top:1px solid #e4e9ef}
+.angleBins summary{font-weight:600;cursor:pointer}
+.angleBins .angleBar{margin:8px 0}
+.historyAngles .scrolltable{max-height:300px;overflow:auto}
+.historyAngles .runAngleTable{min-width:0;width:100%;font-variant-numeric:tabular-nums}
+.runAngleTable :is(td,th){padding:6px 9px;white-space:nowrap;text-align:right}
+.runAngleTable tr>:first-child{text-align:left}
+@media(max-width:600px){
+ .historyAngles{padding:9px}
+ .historyAngles .angleBar{gap:6px}
+ .historyAngles .angleBar strong{width:100%}
+ .historyAngles .angleBar select{width:100%}
+ .historyAngles .angleKey{font-size:.74rem;gap:5px 10px}
+}

@@ -8,6 +8,8 @@ import re
 import zipfile
 from statistics import median
 
+import orjson
+
 from run_history import result_equal, result_members
 
 
@@ -54,7 +56,7 @@ def annotations(z, angles):
     if not angles or not data:
         return {}
     computed = direct = controls = checked = 0
-    calculated = {}
+    calculated, points = {}, {}
     worst = None
     size = 0
     for i, row in enumerate(csv.DictReader(io.StringIO(data))):
@@ -72,11 +74,14 @@ def annotations(z, angles):
         controls += source == 'interpolated' and flag == '1'
         checked += number(row.get('max_statistical95_scaled_M11')) is not None
         error = number(row.get('max_combined95'))
+        kind = ('guard' if flag=='1' else 'interpolated') if source=='interpolated' else (
+            'bin' if source=='direct_bin' else 'support')
+        points[angles[i]] = dict(kind=kind, error=error, m11=number(row.get('M11')))
         if error is not None and (not worst or error > worst['error']):
             worst = dict(theta=angles[i], error=error)
     if size != len(angles):
         return {}
-    return dict(calculated=calculated, computed=computed, direct=direct, interpolated=size-direct, controls=controls,
+    return dict(angle_values=points, calculated=calculated, computed=computed, direct=direct, interpolated=size-direct, controls=controls,
                 checked=checked, worst=worst)
 
 
@@ -100,7 +105,7 @@ def budget(z, angles, calculated=None):
         return {}
     counts, grid_set = {}, set(angles)
     samples = {k:[] for k in keys}
-    phi = []
+    phi = {}
     seeds, depths = set(), set()
     for row in reader:
         if row.get('kind') in ('forward_delta', 'backward_delta'):
@@ -119,7 +124,7 @@ def budget(z, angles, calculated=None):
             samples[k].append(n)
         counts[theta] = [samples[k][-1] for k in keys]
         if (points := count(row.get('phi_points'))) is not None:
-            phi.append(points)
+            phi[theta] = points
     if not counts or (calculated is not None and counts.keys() != calculated.keys()):
         return {}
     groups = {'computed':orientation_stats(counts.values())}
@@ -127,11 +132,11 @@ def budget(z, angles, calculated=None):
         direct = [ns for t,ns in counts.items() if calculated[t]]
         if direct:
             groups['direct'] = orientation_stats(direct)
-    result = dict(levels=[[min(ns),max(ns)] for ns in samples.values()],
+    result = dict(angle_counts=counts, angle_phi=phi, levels=[[min(ns),max(ns)] for ns in samples.values()],
                   medians_per_seed=[median(ns) for ns in samples.values()],
                   orientations_per_seed=groups, budget_rows=len(counts))
     if phi:
-        result['phi'] = [min(phi),max(phi)]
+        result['phi'] = [min(phi.values()),max(phi.values())]
     if len(depths) == 1:
         result['n'] = depths.pop()
     if len(seeds) == 1:
@@ -173,7 +178,7 @@ def adda(z, size):
     return out
 
 
-def summarize(z):
+def summarize(z, angular=None):
     members = result_members(z)
     matrix = members.get('matrix')
     if not matrix:
@@ -223,6 +228,18 @@ def summarize(z):
     if not same:
         return out
 
+    values = out.pop('angle_values',{})
+    counts = out.pop('angle_counts',{})
+    phi = out.pop('angle_phi',{})
+    if angular is not None and (values or counts):
+        # Join on the actual theta, not the row number. Guard angles have both
+        # an orientation budget and an interpolated value in the final matrix.
+        for theta in sorted(values.keys() | counts.keys()):
+            point = dict(theta=theta, **values.get(theta,{'kind':'computed'}))
+            if theta in counts:
+                point['per_seed'] = counts[theta]
+                point['phi'] = phi.get(theta)
+            angular.append(point)
     depth = metadata(z,'result/depth_selection.json')
     contract = metadata(z,'result/precision_contract.json')
     if out.get('n') is None:
@@ -262,12 +279,44 @@ def summarize(z):
     return out
 
 
-@lru_cache(maxsize=256)
+def matrix_points(z, points):
+    """Keep the original output scale for legacy matrices without row annotations."""
+    name = result_members(z).get('matrix')
+    if not name or z.getinfo(name).file_size > 192 * 1024**2:
+        return
+    by_theta = {r['theta']:r for r in points}
+    component = 's11' if name == 'result/mueller' else 'm11'
+    with z.open(name) as f:
+        header = next(f,b'').decode('utf-8-sig','replace').lower().split()
+        if component not in header:
+            return
+        i = header.index(component)
+        rows = []
+        for line in f:
+            if not line.strip():
+                continue
+            fields = line.split(None,i+1)
+            if len(fields)<=i or (theta:=number(fields[0])) is None:
+                return
+            point = by_theta.get(theta,dict(theta=theta,kind='computed' if component=='s11' else 'unknown'))
+            rows.append({**point,component:number(fields[i])})
+    if rows and len(rows)==len({r['theta'] for r in rows}) and any(r[component] is not None for r in rows):
+        points[:] = sorted(rows,key=lambda r:r['theta'])
+
+
+@lru_cache(maxsize=24)
 def archived(path, inode, modified, size):
     with zipfile.ZipFile(path) as z:
-        return summarize(z)
+        points = []
+        summary = summarize(z, points)
+        if summary.get('total') and not any(p.get('m11') is not None for p in points):
+            matrix_points(z, points)
+        if points:
+            summary['angle_rows'] = len(points)
+        return summary, orjson.dumps(dict(points=points, seeds=summary.get('seeds')))
 
 
-def read(path):
+def read(path, *, angles=False):
     stat = path.stat()
-    return archived(path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    summary, data = archived(path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    return data if angles else summary

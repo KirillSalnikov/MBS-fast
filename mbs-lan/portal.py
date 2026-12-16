@@ -394,11 +394,14 @@ def history_list():
 
 
 @app.get('/api/history/{key}/final')
-def history_final_summary(key:str):
+@app.get('/api/history/{key}/angles')
+def history_final_summary(key:str,request:Request):
     rows=history.records({key})
     if not rows or 'matrix' not in (rows[0].get('results') or ()):
         raise HTTPException(404,'Итоговая матрица ещё не сохранена.')
     try:
+        if request.url.path.endswith('/angles'):
+            return Response(history_final.read(history.path(key),angles=True),media_type='application/json')
         return history_final.read(history.path(key))
     except (OSError,ValueError,zipfile.BadZipFile):
         raise HTTPException(503,'Не удалось прочитать параметры из архива.')
