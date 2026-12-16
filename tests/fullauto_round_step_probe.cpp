@@ -575,6 +575,73 @@ void LookaheadTraces(const std::string& root){
                 e.traceLookahead.round<0,"bad lookahead attachment "+Number(test));
     }
 }
+void QuarterBaseTraces(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
+    e.controls=e.sharedMeans=e.balancedCorrection=e.kernel.pipeline=e.extendCutoffChild=true;
+    e.cutoffPolicy="staged-trace";e.selectedCutoff="off";e.gpus={"0"};e.dispatchThreads=8;
+    e.phi=64;e.orientationBlock=65536;e.executionRound=40;e.roundLimit=512;e.executionPhase="active";
+    e.nativeProfiledBlocks=80;e.nativeProcessingSeconds=1000;e.nativePreparedWaitSeconds=900;
+    const std::vector<int> depths={14,16}; const auto recipe=e.ExecutionHash();
+    const std::vector<size_t> ids={0,1,2,3,4,5,6,7,8,9};
+    std::vector<std::pair<double,std::vector<size_t>>> rank;
+    for(size_t i:ids)rank.push_back({1.,{i}});
+    size_t serial=0;
+    auto add=[&](Job j,bool child=false){
+        j.identity="quarter"+Number(++serial);j.folder=e.root+"/jobs/"+(child?"c":"j")+j.identity;
+        e.CacheJob(j);
+    };
+    for(auto seed:e.seeds){
+        Job j;e.SetSampling(j,512,seed,14,e.theta,false);j.assembled=true;add(j);
+        j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
+        for(const auto role:{std::string(" staged-fast-child-v1"),std::string(" staged-balanced-child-v1"),std::string(" off-child-v1")}){
+            const int count=role[1]=='o'?64:role.find("fast")!=std::string::npos?2048:256;
+            Job t;e.SetSampling(t,count,seed,14,{e.theta[12],e.theta[13]},false);
+            t.executionHash=Hash(recipe+role);t.seconds=t.traceSeconds=t.processingSeconds=.12*count;
+            t.preparedWaitSeconds=.9*t.seconds;t.diffractionSeconds=.1*t.seconds;
+            t.preparationThreads=8;t.pipelineChunks=8;add(t,true);
+        }
+    }
+    for(int test=0;test<=11;++test){
+        Budgets base(2,std::vector<int>(ids.size(),512));
+        auto selected=base,goal=base,required=base,residual=base;
+        selected[0][0]=selected[0][1]=2048;
+        goal[0].assign(ids.size(),test==1?1024:2048);
+        goal[0][0]=goal[0][1]=2048;
+        required[0].assign(ids.size(),test==2?512:1024);
+        // Never grow a coupled row, a single-step request, a different
+        // residual, or a row with an independently changing upper level.
+        goal[0][3]=1024;residual[0][4]=256;goal[1][5]=selected[1][5]=1024;
+        if(test==8)goal[0][7]=goal[0][8]=goal[0][9]=1024;
+        if(test==9)residual[0][0]=residual[0][1]=256;
+        if(test==11){
+            Job part;e.SetSampling(part,512,e.seeds.front(),14,{e.theta[0],e.theta[1]},false);
+            part.offset=512;part.executionHash=Hash(recipe+" staged-fast-child-v1");add(part,true);
+        }
+        AdditionalWork timing(e,e.seeds.data());
+        const auto initial=selected;
+        auto quote=[&](const Budgets& b){
+            WorkForecast f;f.profiled=true;f.jobs=40;f.seconds=1000.;
+            if(b[0][0]==512)f.seconds=test==7?100.:600.;
+            else if(b[0][6]==2048){
+                f.seconds=test==5?1850.:1100.;
+                if(test==4)++f.jobs;
+                if(test==6)f.profiled=false;
+            }
+            return f;
+        };
+        auto cost=quote(selected);
+        const auto fill=FillRequiredBaseTraces(e,timing,base,goal,required,test==10?nullptr:&residual,
+            depths,ids,rank,{0,1,2},selected,cost,quote,1800.,test==3);
+        if(test==0){
+            auto expected=initial;
+            for(size_t i=6;i<10;++i)expected[0][i]=2048;
+            Require(selected==expected&&fill.rows==4&&cost.jobs==40&&cost.seconds==1100.&&
+                    fill.windows.find("\"quarter_prefix_rows\":4")!=std::string::npos,
+                    "failed to pack requested growth from the same quarter");
+        }else Require(selected==initial&&!fill.rows&&cost.seconds==1000.,"invalid quarter packing "+Number(test));
+    }
+}
 void RequiredBaseTraces(const std::string& root){
     ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
     e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
@@ -1507,6 +1574,7 @@ void MeasuredCutoffPartition(const std::string& root,const std::string& path){
 int main(int argc,char** argv){try{
     Require(argc==2||argc==3,"OUTPUT [rosette timings]");const std::string root=argv[1];
     CheckMatchedSlopes(root+"/paired_slopes");
+    QuarterBaseTraces(root+"/quarter_base");
     CheckOutputAngles(root+"/output_checks");
     Run(root+"/wide",280,false,true);Run(root+"/paired",280,true,true);
     Run(root+"/irreducible",840,false,false);Run(root+"/unknown",0,true,false);

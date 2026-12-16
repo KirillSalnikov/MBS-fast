@@ -368,7 +368,7 @@ BaseTraceFill FillRequiredBaseTraces(
         }
     };
     collect(false);
-    const size_t direct=rankedExtras.size();
+    size_t direct=rankedExtras.size();
     // Reserve all original rows, even those in a different window. A wider
     // early window must never crowd out a later group at the latency cap.
     if(!restoring&&price.profiled&&total<rowLimit){
@@ -404,7 +404,7 @@ BaseTraceFill FillRequiredBaseTraces(
     // An earlier attempt may already have evaluated some scrambles for
     // another requested row. Leave pending recovery jobs unmodified. On a
     // new round append such rows last, never displacing a full-seed row.
-    const size_t regular=rankedExtras.size();
+    size_t regular=rankedExtras.size();
     if(!largeRound&&!restoring&&price.profiled&&total<rowLimit){
         bool room=false;
         for(auto& step:groups){
@@ -423,6 +423,49 @@ BaseTraceFill FillRequiredBaseTraces(
             for(const auto& row:rankedExtras)reserved.insert(row.second);
             collect(true);
         }
+    }
+    // The stability check only requests one doubling. Independently, the
+    // statistical allocator can request two. A trace starting at N/4 can
+    // then carry other N/4 -> N requests in both of its native windows.
+    // Only try this after the single-step candidates have been exhausted.
+    // Do not turn a single mandatory doubling into a speculative second one.
+    const bool quarter=rankedExtras.empty()&&!largeRound&&!restoring&&residual&&
+        price.profiled&&e.ShareCutoffSlices()&&e.extendCutoffChild;
+    if(quarter){
+        for(auto& step:groups){
+            const int end=step.first;
+            auto& g=step.second;
+            if(!g.keepQuarter||!g.fresh||g.width<2||g.width>=24||g.width>=g.limit||
+               g.initial.size()!=g.width||g.partialMask)continue;
+            const auto quarterReady=[&](size_t id){
+                const double angle=e.theta[id];
+                return 4LL*current[0][id]==end&&storedResidual(id)&&
+                    work.HasBasePrefix(depth,end/4,angle,true)&&
+                    work.FreshTraceRow(depth,end/2,angle)&&!work.HasStartedTrace(depth,end/2,angle)&&
+                    !work.HasStartedTrace(depth,end,angle);
+            };
+            const auto initial=std::find_if(g.initial.begin(),g.initial.end(),quarterReady);
+            if(initial==g.initial.end())continue;
+            const size_t room=std::min(rowLimit-total,std::min(g.limit,size_t(24))-g.width);
+            if(room<2)continue;
+            size_t attempts=0;
+            for(const auto& item:rank){
+                if(item.second.size()!=1)continue;
+                const size_t id=item.second.front();
+                if(coupled.count(id)||4LL*current[0][id]!=end||wanted[0][id]<end||
+                   required[0][id]!=end/2||residual->front()[id]!=residual->front()[*initial])continue;
+                bool untouched=true;
+                for(size_t l=0;l<current.size();++l)untouched=untouched&&selected[l][id]==current[l][id];
+                if(!untouched)continue;
+                if(++attempts>128)break;
+                if(!work.FreshTraceRow(depth,end,e.theta[id])||!quarterReady(id))continue;
+                rankedExtras.emplace_back(end,id);
+                if(rankedExtras.size()==room)break;
+            }
+            if(rankedExtras.size()>=2)break;
+            rankedExtras.clear();
+        }
+        direct=regular=rankedExtras.size();
     }
     if(rankedExtras.empty())return result;
     // The full proposal can lack a price because of another depth. Both
@@ -526,14 +569,15 @@ BaseTraceFill FillRequiredBaseTraces(
         }
     }
     if(!lo)return {};
-    if(largeRound){
+    if(quarter&&lo<2)return {};
+    if(largeRound||quarter){
         // A wide, expensive GPU job in a different window must not subsidise
         // an uneconomic extension through the round-wide latency allowance.
         auto extra=current;
         for(size_t i=0;i<lo;++i)extra[0][rankedExtras[i].second]=rankedExtras[i].first;
         const auto alone=quote(extra);
         if(!alone.profiled||!alone.jobs||!(alone.seconds>0.)||!std::isfinite(alone.seconds)||
-           !(after.seconds-before.seconds<.80*alone.seconds))return {};
+           !(after.seconds-before.seconds<(quarter?.50:.80)*alone.seconds))return {};
     }
     candidate=selected;
     for(size_t i=0;i<lo;++i){
@@ -558,6 +602,7 @@ BaseTraceFill FillRequiredBaseTraces(
         log<<"{\"depth\":"<<depth<<",\"phi\":"<<e.phi<<",\"count\":"<<entry.first
            <<",\"selected_before\":"<<g.width<<",\"capacity\":"<<g.limit
            <<",\"large_round\":"<<(largeRound?"true":"false")
+           <<",\"quarter_prefix_rows\":"<<(quarter?g.extra.size():0)
            <<",\"nearby_count_rows\":"<<g.nearby
            <<",\"measured_suffix_width\":"<<(g.observedSuffix?"true":"false")
            <<",\"paired_trace_width\":"<<(g.pairedWidth?"true":"false")
