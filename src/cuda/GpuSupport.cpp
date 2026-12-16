@@ -30,6 +30,12 @@ bool EvaluateAnalyticAzimuthGaussianGpu(
 #endif
 
 #ifdef USE_CUDA
+// Each persistent worker runs many requests on the same thread. Only the
+// first context initialization needs to wait for another process's GPU
+// trace. A diagnostic memory read must not queue behind its aperture splits.
+// Never cache a free-memory value or a failed device check.
+static thread_local int initializedRuntimeDevice = -1;
+
 // cudaGetDeviceProperties fills every attribute of a device and takes
 // milliseconds; a persistent fullauto worker asked for it on every request.
 // Device properties cannot change while a process runs, so keep each device's
@@ -168,21 +174,26 @@ bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
         }
     }
 
-    GpuProcessLock processLock(deviceId);
+    if (initializedRuntimeDevice != deviceId)
+    {
+        GpuProcessLock processLock(deviceId);
+        err = cudaFree(0);
+        if (err != cudaSuccess)
+        {
+            error = std::string("CUDA context initialization failed: ") + cudaGetErrorString(err);
+            return false;
+        }
+    }
     size_t freeBytes = 0;
     size_t totalBytes = 0;
     err = cudaMemGetInfo(&freeBytes, &totalBytes);
     if (err != cudaSuccess)
     {
+        initializedRuntimeDevice = -1;
         error = std::string("cudaMemGetInfo failed: ") + cudaGetErrorString(err);
         return false;
     }
-    err = cudaFree(0);
-    if (err != cudaSuccess)
-    {
-        error = std::string("CUDA context initialization failed: ") + cudaGetErrorString(err);
-        return false;
-    }
+    initializedRuntimeDevice = deviceId;
 
     int runtimeVersion = 0;
     int driverVersion = 0;
@@ -212,12 +223,15 @@ bool QueryActiveGpuMemory(long long &freeBytes, long long &totalBytes,
     error = "CUDA support is not compiled into this binary";
     return false;
 #else
-    GpuProcessLock processLock;
+    // Startup and final resource reports inspect an active context. No
+    // trace workspace is allocated here. Actual trace launches retain
+    // their per-device process lock.
     size_t freeValue = 0;
     size_t totalValue = 0;
     const cudaError_t err = cudaMemGetInfo(&freeValue, &totalValue);
     if (err != cudaSuccess)
     {
+        initializedRuntimeDevice = -1;
         error = std::string("cudaMemGetInfo failed: ") + cudaGetErrorString(err);
         return false;
     }
@@ -265,6 +279,7 @@ bool QueryVisibleGpuMemoryTransient(int device,long long& freeBytes,long long& t
     if(selected!=cudaSuccess){error=cudaGetErrorString(selected);return false;}
     size_t freeValue=0,totalValue=0;const auto result=cudaMemGetInfo(&freeValue,&totalValue);
     cudaDeviceReset();
+    initializedRuntimeDevice = -1;
     if(result!=cudaSuccess){error=cudaGetErrorString(result);return false;}
     freeBytes=freeValue;totalBytes=totalValue;error.clear();return true;
 #endif
