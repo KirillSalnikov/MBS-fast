@@ -78,7 +78,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         for(size_t id:ids){
             for(size_t l=0;l<current.size();++l)if(proposed[l][id]>current[l][id]){++growing;break;}
         }
-        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v20\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
+        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v21\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
             +",\"producer_team_jobs\":"+Number(original.teamJobs)
             +",\"production_depth_pairs_cached\":"+Number(original.reusedDepthPairs)
@@ -508,7 +508,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         active+=tracePack.cohorts;
     }
     BaseTraceFill fill;OutputTraceFill outputFill;IntermediateTraceFill middle;
-    MeasuredTraceFill refit;CorrectionTraceFill correction;
+    MeasuredTraceFill refit;CorrectionTraceFill correction;SuffixFill suffix;
     bool pricedStencilShortened=false;
     size_t repackedBaseRows=0,preservedMixedRows=0;double previousBaseSeconds=0.;
     if(accepted&&requiredPrefixes&&!separatePhi&&cohorts.empty()&&
@@ -586,7 +586,11 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             correction=FillCorrectionTraces(e,work,current,wanted,*residualCounts,depths,ids,
                 failedCorrectionSupports,coupled,selected,forecast,quote,limit);
         }
-        active+=fill.rows+outputFill.cohorts+middle.rows+correction.cohorts;
+        if(!boundedPrefixStep&&residualCounts&&!knots.empty()&&outputFill.cached.empty()&&
+           !tracePack.added&&!middle.rows&&matchTeam)
+            suffix=FillMeasuredSuffix(e,work,current,wanted,*requiredPrefixes,*residualCounts,
+                depths,ids,rank,coupled,selected,forecast,quote);
+        active+=fill.rows+outputFill.cohorts+middle.rows+correction.cohorts+suffix.rows.size();
     }
     if(accepted)proposed=selected;
     size_t growing=0;for(size_t id:ids){bool grows=false;for(size_t l=0;l<current.size();++l)grows=grows||proposed[l][id]>current[l][id];growing+=grows;}
@@ -599,7 +603,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             e.unknownRound.workerSeconds=e.nativeWorkerSeconds;e.unknownRound.nativeBlocks=e.nativeCommitted;
         }
     }
-    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v20\",\"applied\":"+std::string(accepted?"true":"false")
+    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v21\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
@@ -647,6 +651,12 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"measured_suffix_before_seconds\":"+Number(refit.before)
         +",\"measured_suffix_after_seconds\":"+Number(refit.after)
         +",\"measured_suffix_apart_seconds\":"+Number(refit.apart)
+        +",\"suffix_envelope_count\":"+Number(suffix.count)
+        +",\"suffix_envelope_anchors\":"+Number(suffix.anchors)
+        +",\"suffix_envelope_added_theta_ids\":"+OutputTraceFill::FormatIds(suffix.rows)
+        +",\"suffix_envelope_reserved_seconds\":"+Number(suffix.reserved)
+        +",\"suffix_envelope_upper_seconds\":"+Number(suffix.envelope)
+        +",\"suffix_envelope_ordinary_seconds\":"+Number(suffix.ordinary)
         +",\"coverage_index_bytes\":"+Number(work.CoverageIndexBytes())
         +",\"correction_trace_anchors\":"+Number(correction.anchors)
         +",\"correction_trace_capacity\":"+Number(correction.capacity)

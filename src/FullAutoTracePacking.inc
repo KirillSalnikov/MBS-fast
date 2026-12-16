@@ -872,6 +872,98 @@ MeasuredTraceFill RefitBaseTraces(Engine& e,AdditionalWork& work,
     selected.swap(candidate);price=cost;fill=std::move(next);
     return result;
 }
+
+// Last admission pass. Reuse an already paid-for, measured suffix for
+// independent, required prefix failures. Do not give the resulting headroom
+// to any other window, change a stencil or reopen a partial seed.
+struct SuffixFill {
+    std::vector<size_t> rows;
+    int count=0;
+    size_t anchors=0;
+    double reserved=0.,envelope=0.,ordinary=0.;
+};
+template<class Quote>
+SuffixFill FillMeasuredSuffix(Engine& e,AdditionalWork& work,
+        const Budgets& current,const Budgets& wanted,const Budgets& required,
+        const Budgets& residual,const std::vector<int>& depths,const std::vector<size_t>& ids,
+        const std::vector<std::pair<double,std::vector<size_t>>>& rank,
+        const std::set<size_t>& coupled,Budgets& selected,const WorkForecast& price,const Quote& quote){
+    if(!price.profiled||!price.childQuote||!price.jobs||!price.childJobs||
+       !e.ShareCutoffSlices()||!e.extendCutoffChild||!e.pricedSubround||
+       !e.balancedCorrection||!e.nonconvexGeometry||!e.kernel.pipeline||
+       depths.empty()||depths.front()<6||e.maxTheta<6||!(price.seconds>0.)||!std::isfinite(price.seconds))return {};
+    const int depth=depths.front();
+    std::map<int,std::vector<size_t>,std::greater<int>> windows;
+    size_t total=0;
+    for(size_t id:ids)if(selected[0][id]>current[0][id]){
+        if(++total>124)return {};
+        windows[selected[0][id]].push_back(id);
+    }
+    // Prefer the longest trace. Only one window can receive extra rows.
+    for(const auto& item:windows){
+        const int n=item.first;
+        const size_t width=item.second.size();
+        if(n<4096||n>e.orientationBlock||(n&(n-1))||width<2||width>32)continue;
+        size_t cap=std::min({size_t(std::min(64,e.maxTheta)),128-total+width,
+            std::max({work.SpareTraceWidth(depth,n,width),work.NearbyTraceWidth(depth,n,width),
+                      work.ObservedSuffixWidth(depth,n,width),work.PairedTraceWidth(depth,n,width)})});
+        while(cap>=width+4&&!work.SuffixEnvelope(depth,n,width,cap))--cap;
+        if(cap<width+4)continue;
+        auto ready=[&](size_t id){
+            for(size_t l=1;l<current.size();++l)if(selected[l][id]!=current[l][id])return false;
+            const double x=e.theta[id];
+            const int r=residual[0][id];
+            return 2LL*current[0][id]==n&&r>0&&r<=current[0][id]&&
+                work.FreshTraceRow(depth,n,x)&&!work.HasStartedTrace(depth,n,x)&&
+                work.HasBasePrefix(depth,n/2,x,true)&&work.HasBasePrefix(depth,r,x,false)&&
+                work.HasStagedSuffixInputs(depth,n,{x});
+        };
+        if(!std::all_of(item.second.begin(),item.second.end(),ready))continue;
+        std::vector<double> angles;
+        for(size_t id:item.second)angles.push_back(e.theta[id]);
+        auto isolated=[&](){
+            std::sort(angles.begin(),angles.end());
+            return work.Forecast({Engine::WorkRequest{n,0,depth,0,angles}},price.packetRates,true);
+        };
+        auto complete=[](const WorkForecast& q){
+            return q.profiled&&q.childQuote&&q.jobs==40&&q.childJobs==40&&q.seconds>0.&&std::isfinite(q.seconds);
+        };
+        const auto narrow=isolated();
+        if(!complete(narrow)||narrow.seconds>price.seconds)continue;
+        std::vector<size_t> extra;
+        std::set<size_t> visited;
+        for(const auto& entry:rank){
+            if(entry.second.size()!=1)continue;
+            const size_t id=entry.second.front();
+            if(required[0][id]!=n||wanted[0][id]<n||selected[0][id]!=current[0][id]||
+               coupled.count(id)||!visited.insert(id).second)continue;
+            if(visited.size()>128)break;
+            if(ready(id))extra.push_back(id);
+            if(extra.size()+width>=cap)break;
+        }
+        if(extra.size()<4)continue;
+        const double estimate=work.SuffixEnvelope(depth,n,width,width+extra.size());
+        if(!(estimate>0.)||estimate>narrow.seconds)continue;
+        auto trial=selected;
+        for(size_t id:extra){trial[0][id]=n;angles.push_back(e.theta[id]);}
+        const auto wide=isolated();
+        if(!complete(wide)||wide.seconds>1.6*narrow.seconds)continue;
+        const auto combined=quote(trial);
+        // The entire delta must come from the single isolated leaf. All
+        // remaining jobs retain their existing price and reuse receipts.
+        if(!combined.profiled||!combined.childQuote||!std::isfinite(combined.seconds)||
+           combined.jobs!=price.jobs||combined.childJobs!=price.childJobs||
+           combined.coveredScrambles!=price.coveredScrambles||
+           combined.reusedDepthPairs!=price.reusedDepthPairs||
+           std::abs((combined.seconds-price.seconds)-(wide.seconds-narrow.seconds))>1.e-6)continue;
+        selected.swap(trial);
+        SuffixFill out;
+        out.rows=std::move(extra);out.count=n;out.anchors=width;
+        out.reserved=narrow.seconds;out.envelope=estimate;out.ordinary=wide.seconds;
+        return out;
+    }
+    return {};
+}
 // A mixed 4x stencil often misses a large group of pending 2x prefix checks.
 // Try the first dyadic step for the whole base stencil first. Preserve
 // all other admitted work, including any independently packed rows. Price

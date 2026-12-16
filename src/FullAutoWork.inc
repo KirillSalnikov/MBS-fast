@@ -885,6 +885,54 @@ public:
                HasNativeGrid(prev.off,depth,2,x)&&HasNativeGrid(next.correction,depth,1,x)&&
                HasNativeGrid(next.off,depth,3,x);
     }
+    // Price only a doubling whose five required inputs are already present.
+    // A long prefix is not a new full trace: repeat the actual second halves,
+    // not the full counts or either cached subtraction. Require an observation
+    // bracketing each end on all eight seeds for each positive leg separately.
+    // This quote never replaces the initial round budget or ranks.
+    double SuffixEnvelope(int depth,int n,size_t occupied,size_t width)const{
+        if(!forecastChildren||n<4096||n>e.orientationBlock||(n&(n-1))||
+           occupied<2||width<occupied+4||width>64)return 0.;
+        const Engine::CutoffSampleCounts next(n),prev(n/2);
+        double base=0.,wide=0.,overhead=0.,busyOff=0.;
+        auto leg=[&](int role,int count,bool cached=false){
+            const auto p=profiles.find(Depth{depth,0,role});
+            if(p==profiles.end())return false;
+            overhead+=p->second.setup;
+            if(cached)return true;
+            const auto& samples=p->second.secondHalf.samples;
+            const auto at=samples.find(count);
+            if(at==samples.end())return false;
+            double narrowRate=0.,slowest=0.;
+            bool busy=false;
+            for(const auto& item:at->second){
+                if(item.first>64)break;
+                const auto& s=item.second;
+                if(item.first<2||s.seeds!=255||!(s.seconds>0.)||!(s.orientations>0.))continue;
+                const double time=count*s.seconds/s.orientations;
+                // The short unpruned leg alone can be GPU-bound. Charge
+                // its worst observed cost and bound its share separately.
+                if(s.waiting<.15*s.seconds){
+                    if(role!=2)return false;
+                    busy=true;
+                }
+                if(item.first<=occupied){
+                    if(role!=2&&s.waiting<.50*s.seconds)return false;
+                    narrowRate=std::max(narrowRate,time);
+                }
+                slowest=std::max(slowest,time);
+                if(item.first<width)continue;
+                if(!narrowRate||time<.67*narrowRate||slowest>1.40*narrowRate)return false;
+                if(busy)busyOff=slowest;
+                base+=narrowRate;wide+=slowest;return true;
+            }
+            return false;
+        };
+        if(!leg(1,n/2)||!leg(3,prev.correction)||!leg(2,prev.off,next.off==prev.off)||
+           !leg(1,next.correction,true)||!leg(3,next.off,true)||
+           wide>1.20*base||busyOff>.15*wide)return 0.;
+        return 1.20*seeds.size()*(wide+overhead);
+    }
     // EvaluateUniformBudget skips a whole paired production group when
     // CompleteCachedPrefix succeeds for both depths. For a cached upper
     // and lower result the original jobs need not have run as a pair.

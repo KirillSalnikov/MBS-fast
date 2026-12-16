@@ -547,6 +547,91 @@ void CorrectionTracePacking(const std::string& root){
                       "unsafe correction fill "+Number(test));
     }
 }
+void SuffixEnvelopePacking(const std::string& root){
+    for(int test=0;test<=24;++test){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(test));
+        e.coherent=e.automaticJoinedRosette=e.productivePadding=e.kernel.pipeline=e.nonconvexGeometry=true;
+        e.controls=e.sharedMeans=e.balancedCorrection=e.extendCutoffChild=e.pricedSubround=true;
+        e.dispatchThreads=4;e.gpus={"0"};e.cutoffPolicy="staged-trace";e.selectedCutoff="off";
+        e.orientationBlock=65536;e.phi=64;
+        const auto h=e.ExecutionHash(),f=Hash(h+" staged-fast-child-v1"),
+                   b=Hash(h+" staged-balanced-child-v1"),o=Hash(h+" off-child-v1");
+        size_t serial=0;
+        for(unsigned seed:e.seeds){
+            auto store=[&](int n,const std::string& recipe,const std::vector<double>& x,int offset=0){
+                Job j;e.SetSampling(j,n,seed,14,x,false);j.executionHash=recipe;j.offset=offset;
+                j.identity="suffix"+Number(++serial);j.folder=e.root+"/jobs/"+(offset?"h":recipe==h?"j":"c")+j.identity;
+                j.assembled=offset==0;
+                if(offset){
+                    const bool large=x.size()>2;
+                    j.seconds=j.traceSeconds=j.processingSeconds=.05*n*(test==5&&large?1.5:
+                        test==22&&recipe==o?20.:1.);
+                    j.preparedWaitSeconds=((test==6&&!large)||(test==7&&large&&recipe==b)||
+                                           (test>=21&&large&&recipe==o)?.01:.90)*j.seconds;
+                    j.diffractionSeconds=.01*j.seconds;
+                    j.preparationThreads=(test==8&&large?8:4);j.pipelineChunks=8;
+                }
+                e.CacheJob(j);
+            };
+            const bool last=seed==e.seeds.back();
+            store(4096,h,e.theta);store(4096,f,e.theta);
+            if(test!=1||!last)store(512,b,e.theta);
+            if(test!=2||!last)store(64,o,e.theta);
+            if(test!=3||!last)store(1024,f,e.theta);
+            if(test!=4||!last)store(128,b,e.theta);
+            for(size_t width:{2u,12u}){
+                std::vector<double> x;
+                for(size_t k=0;k<width;++k)x.push_back(160.+.01*k);
+                store(4096,f,x,4096);store(512,b,x,512);
+                if(test!=9||!last||width==2)store(64,o,x,64);
+            }
+            if(test==10&&last)store(512,b,{e.theta[0],176.},512);
+            if(test==11&&last)store(8192,h,{e.theta[1],177.});
+            if(test==19&&last)store(4096,f,{e.theta[3],178.},4096);
+        }
+        if(test==12)e.gpus.push_back("1");
+        if(test==13)e.productivePadding=false;
+        if(test==14)e.extendCutoffChild=false;
+        if(test==23)e.maxTheta=5;
+        if(test==24)e.maxTheta=7;
+        AdditionalWork timing(e,e.seeds.data());
+        std::vector<size_t> ids;
+        std::vector<std::pair<double,std::vector<size_t>>> rank;
+        Budgets current(2,std::vector<int>(32,256));current[0].assign(32,4096);
+        auto required=current,initial=current;
+        for(size_t i=0;i<32;++i){
+            ids.push_back(i);required[0][i]=8192;
+            if(i<2)initial[0][i]=8192;
+            else rank.push_back({1./i,{i}});
+        }
+        initial[1][5]=512;
+        const std::set<size_t> coupled={2};
+        auto quote=[&](const Budgets& counts){
+            std::vector<double> x;for(size_t i:ids)if(counts[0][i]==8192)x.push_back(e.theta[i]);
+            auto q=timing.Forecast({Engine::WorkRequest{8192,0,14,0,x}},false,true);
+            if(x.size()>2){
+                if(test==15)++q.jobs;
+                if(test==16)q.seconds+=1.;
+                if(test==17)q.profiled=false;
+                if(test==18)--q.childJobs;
+            }
+            return q;
+        };
+        auto selected=initial;
+        auto price=quote(initial);
+        if(test==20)price.seconds*=.50;
+        const auto out=FillMeasuredSuffix(e,timing,current,required,required,current,{14,16},ids,rank,
+            coupled,selected,price,quote);
+        if(!test||test==19||test==21||test==24){
+            Require(out.count==8192&&out.anchors==2&&out.rows.size()==(test==24?5u:10u)&&out.envelope>0.&&
+                    out.envelope<=out.reserved&&out.ordinary>0.,"suffix not bounded by the reserved cost");
+            Require(selected[0][2]==4096&&selected[0][5]==4096&&selected[1]==initial[1]&&
+                    (test!=19||selected[0][3]==4096),"replaced a coupled, partial or upper suffix");
+            CheckBounds(current,required, Budgets{selected.front(),current.back()});
+        }else Require(out.rows.empty()&&selected==initial,"unexpected suffix extension "+Number(test));
+    }
+    std::cout<<"PASS measured suffixes require complete controls, native inputs, scrambles and unchanged job set\n";
+}
 void LongTracePacking(const std::string& root){
     for(int test=0;test<=8;++test){
         ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(test));
@@ -2081,6 +2166,7 @@ int main(int argc,char** argv){try{
     RequiredPacketRates(root+"/required_packets");
     IntermediateTrace(root+"/intermediate");
     LongTracePacking(root+"/long_trace_packing");
+    SuffixEnvelopePacking(root+"/suffix_envelope");
     CorrectionProbePair(root+"/correction_probe_pair");
     CorrectionTracePacking(root+"/correction_trace_packing");
     PricedStencil(root+"/priced_stencil");
