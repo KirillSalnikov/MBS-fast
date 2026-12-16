@@ -85,3 +85,19 @@ def test_median_uses_actual_angles_not_midrange_or_uncomputed_zeroes():
     assert d['levels']==[[16,128],[8,64]] and d['medians_per_seed']==[32,8]
     d=summary({**NATIVE,'result/orientation_budget.csv':data})
     assert 'medians_per_seed' not in d and 'levels' not in d
+
+
+def test_total_is_computed_before_median_and_only_for_matching_angles():
+    data='theta_deg,N_level0,N_level1\n180,128,64\n0,16,128\n90,32,8\n'
+    d=summary({'result/mueller_fullauto.dat':MATRIX,'result/orientation_budget.csv':data})
+    all_rows=d['orientations_per_seed']['computed']
+    assert all_rows=={'angles':3,'contributions':[40,144,192],'distinct':[32,128,128]}
+    d=summary(NATIVE)
+    stats=d['orientations_per_seed']
+    assert stats['computed']=={'angles':2,'contributions':[40,56,72],'distinct':[32,48,64]}
+    assert stats['direct']=={'angles':1,'contributions':[40,40,40],'distinct':[32,32,32]}
+    assert d['orientations']['computed']=={'angles':2,'contributions':[80,112,144],'distinct':[64,96,128]}
+    assert d['orientations']['direct']['contributions']==[80,80,80]
+    assert 'calculated' not in d
+    mismatch=NATIVE['result/orientation_budget.csv'].replace('180,','90,')
+    assert 'orientations_per_seed' not in summary({**NATIVE,'result/orientation_budget.csv':mismatch})

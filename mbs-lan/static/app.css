@@ -139,10 +139,12 @@ aside{overflow-y:auto}
 .orientationTile{flex:1 1 345px;min-width:0;background:#eef7f6;color:#105d5b;border:1px solid #bddcd6;border-radius:7px;padding:9px 12px;font-variant-numeric:tabular-nums}
 .orientationTile>b{display:block;font-size:.95rem}
 .orientationTile small{color:#356866;font-size:.78rem}
-.orientationTile>div{display:flex;justify-content:space-between;gap:5px;margin-top:8px}
-.orientationTile strong{display:block;margin-top:2px;color:#114844}
-#runSummary .runLevels small{display:block;margin-top:.18rem}
-@media(max-width:600px){.orientationTile strong{font-size:.85rem}.orientationTile small{font-size:.72rem}.runHeadline .runMetrics{grid-template-columns:repeat(3,1fr)}.runHeadline .runMetrics>div{padding:7px 4px;min-width:0}.runHeadline .runMetrics strong{font-size:.85rem}}
+#runSummary .orientationTile table{min-width:0;width:100%;margin:7px 0 0;color:#114844;font-size:.88rem}
+#runSummary .orientationTile :is(th,td){position:static;background:none;padding:3px 0;border:none;text-align:right;white-space:nowrap;font-size:inherit;text-transform:none;letter-spacing:normal}
+#runSummary .orientationTile th{font-weight:400;color:#356866;font-size:.78rem}
+#runSummary .orientationTile tbody th{text-align:left}
+.orientationTile tbody tr:first-child td{font-weight:700}
+@media(max-width:600px){#runSummary .orientationTile table{font-size:.77rem}#runSummary .orientationTile th{font-size:.7rem;white-space:normal}.orientationTile small{font-size:.72rem}.runHeadline .runMetrics{grid-template-columns:repeat(3,1fr)}.runHeadline .runMetrics>div{padding:7px 4px;min-width:0}.runHeadline .runMetrics strong{font-size:.85rem}}
 .angleSources{display:flex;flex-wrap:wrap;gap:.45rem 1.4rem;font-size:.88rem}
 .angleSources>div{flex-basis:100%;height:7px;background:#d3d9ee;border-radius:4px;overflow:hidden}
 .angleSources>div>span{display:block;height:100%;background:#167f79}

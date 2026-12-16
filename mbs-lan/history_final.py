@@ -54,6 +54,7 @@ def annotations(z, angles):
     if not angles or not data:
         return {}
     computed = direct = controls = checked = 0
+    calculated = {}
     worst = None
     size = 0
     for i, row in enumerate(csv.DictReader(io.StringIO(data))):
@@ -64,6 +65,8 @@ def annotations(z, angles):
                 or (source != 'interpolated' and flag != '1')):
             return {}
         size += 1
+        if flag == '1':
+            calculated[angles[i]] = source != 'interpolated'
         computed += flag == '1'
         direct += source != 'interpolated'
         controls += source == 'interpolated' and flag == '1'
@@ -73,11 +76,20 @@ def annotations(z, angles):
             worst = dict(theta=angles[i], error=error)
     if size != len(angles):
         return {}
-    return dict(computed=computed, direct=direct, interpolated=size-direct, controls=controls,
+    return dict(calculated=calculated, computed=computed, direct=direct, interpolated=size-direct, controls=controls,
                 checked=checked, worst=worst)
 
 
-def budget(z, angles):
+def orientation_stats(rows):
+    # A correction is one paired difference per sample. All depths use the
+    # same Sobol prefixes per seed, so their union is the longest prefix.
+    def stats(values):
+        return [min(values),median(values),max(values)]
+    return dict(angles=len(rows), contributions=stats([sum(row) for row in rows]),
+                distinct=stats([max(row) for row in rows]))
+
+
+def budget(z, angles, calculated=None):
     data = text(z, 'result/orientation_budget.csv', 32)
     if not data:
         return {}
@@ -86,7 +98,7 @@ def budget(z, angles):
     keys = [k for k in fields if re.fullmatch(r'N_level\d+(?:_per_seed)?|N_per_seed', k)]
     if not keys:
         return {}
-    seen, grid_set = set(), set(angles)
+    counts, grid_set = {}, set(angles)
     samples = {k:[] for k in keys}
     phi = []
     seeds, depths = set(), set()
@@ -94,9 +106,8 @@ def budget(z, angles):
         if row.get('kind') in ('forward_delta', 'backward_delta'):
             continue
         theta = number(row.get('theta_deg'))
-        if theta in seen or theta not in grid_set:
+        if theta in counts or theta not in grid_set:
             return {}
-        seen.add(theta)
         if 'depth' in fields:
             depths.add(count(row.get('depth')))
         if 'seeds' in fields:
@@ -106,13 +117,19 @@ def budget(z, angles):
             if n is None:
                 return {}
             samples[k].append(n)
+        counts[theta] = [samples[k][-1] for k in keys]
         if (points := count(row.get('phi_points'))) is not None:
             phi.append(points)
-    if not seen:
+    if not counts or (calculated is not None and counts.keys() != calculated.keys()):
         return {}
+    groups = {'computed':orientation_stats(counts.values())}
+    if calculated and not all(calculated.values()):
+        direct = [ns for t,ns in counts.items() if calculated[t]]
+        if direct:
+            groups['direct'] = orientation_stats(direct)
     result = dict(levels=[[min(ns),max(ns)] for ns in samples.values()],
                   medians_per_seed=[median(ns) for ns in samples.values()],
-                  budget_rows=len(seen))
+                  orientations_per_seed=groups, budget_rows=len(counts))
     if phi:
         result['phi'] = [min(phi),max(phi)]
     if len(depths) == 1:
@@ -182,7 +199,7 @@ def summarize(z):
             out['computed'] = count(validation.get('direct'))
     if same:
         out.update(annotations(z, angles))
-        allocation = budget(z, angles)
+        allocation = budget(z, angles, out.pop('calculated',None))
         if out.get('computed') in (None, allocation.get('budget_rows')):
             out.update(allocation)
 
@@ -217,6 +234,13 @@ def summarize(z):
             out[key] = value
     if isinstance(state.get('seeds'),list) and state['seeds']:
         out.setdefault('seeds',len(state['seeds']))
+    if out.get('seeds') and 'orientations_per_seed' in out:
+        out['orientations'] = {
+            group:dict(angles=stats['angles'],
+                       contributions=[n*out['seeds'] for n in stats['contributions']],
+                       distinct=[n*out['seeds'] for n in stats['distinct']])
+            for group, stats in out['orientations_per_seed'].items()
+        }
     if matching_round:
         if not accepted:
             for key in ('max_pointwise95_scaled_M11','max_guard_residual95_scaled_M11','independent_combined_error95'):

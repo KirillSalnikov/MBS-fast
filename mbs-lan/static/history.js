@@ -113,18 +113,26 @@ const runLogView=(()=>{
    const levels=d.levels||peaks?.map(x=>[null,x]);
    if(!levels?.length)return {tile:'',details:'<p class="hint">Число ориентаций не сохранено.</p>'};
    const factor=d.seeds||1;
-   const scope=d.seeds?'за '+fmt(d.seeds,0)+' наборов':'на один набор';
-   const stats=levels.map(([lo,hi],i)=>[lo,d.medians_per_seed?.[i],hi]);
-   const total=x=>x==null?'—':fmt(x*factor,1);
+   const stats=levels.map(([lo,hi],i)=>[lo,d.medians_per_seed?.[i],hi].map(x=>x==null?null:x*factor));
    const labels=['Минимум','Медиана','Максимум'];
-   const tile='<div class="orientationTile"><b>Ориентации N на угол</b><small>Базовый уровень · '+scope+'</small>'+
-      '<div>'+stats[0].map((x,i)=>'<div><small>'+labels[i]+'</small><strong>'+total(x)+'</strong></div>').join('')+'</div></div>';
-   const body=stats.map((values,i)=>'<tr><td>'+(i?'Поправка '+i:'Базовый')+'</td>'+
-     values.map(x=>'<td>'+total(x)+(d.seeds&&x!=null?'<small>'+fmt(x,1)+'</small>':'')+'</td>').join('')+'</tr>').join('');
-   const details='<h3>Ориентации N по уровням</h3><div class="scrolltable"><table class="runLevels"><thead><tr><th>Уровень</th>'+
-     labels.map(k=>'<th>'+k+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table></div>'+
-     '<small>'+(d.seeds?'Верхнее число в каждой ячейке — '+scope+', нижнее — на один набор. ':'Значения на один набор. ')+
-     (d.budget_rows?'Статистика по рассчитанным углам ('+fmt(d.budget_rows,0)+'), включая контрольные.':'Сохранены только максимумы по уровням.')+'</small>';
+   const groups=d.orientations||d.orientations_per_seed;
+   const selected=groups?.direct||groups?.computed;
+   const scope=groups?.direct?'Опорные углы итоговой матрицы':selected?'Все рассчитанные углы':'Только базовый уровень';
+   const header=labels.map(k=>'<th>'+k+'</th>').join('');
+   const line=(label,values)=>'<tr><th scope="row">'+label+'</th>'+values.map(v=>'<td>'+fmt(v,1)+'</td>').join('')+'</tr>';
+   const tile='<div class="orientationTile"><b>Ориентации N на угол</b><small>'+scope+(d.seeds?'':' · на один набор')+'</small>'+
+      '<table><thead><tr><th></th>'+header+'</tr></thead><tbody>'+
+      (selected?line('Всего',selected.contributions)+(levels.length>1?line('Без повторов',selected.distinct):''):line('База',stats[0]))+
+      '</tbody></table></div>';
+   const body=stats.map((values,i)=>line(i?'Поправка '+i:'Базовый',values)).join('');
+   const all=groups?.computed;
+   const details='<h3>Ориентации на угол · все рассчитанные углы'+(all?' ('+fmt(all.angles,0)+')':'')+'</h3>'+
+     '<div class="scrolltable"><table class="runLevels"><thead><tr><th>Уровень</th>'+header+'</tr></thead><tbody>'+body+
+     (all&&levels.length>1?line('Всего по уровням',all.contributions)+line('Без повторов',all.distinct):'')+'</tbody></table></div>'+
+     '<small>'+(d.seeds?'Учтены все независимые наборы ('+fmt(d.seeds,0)+'). ':'Значения на один набор. ')+
+     (!all?'Сохранены только максимумы по уровням.':levels.length>1?
+       'Для каждого угла сложены база и поправки. Если ориентация встречается на нескольких уровнях, в строке «Без повторов» она учтена один раз. ':'')+
+     (groups?.direct?'В таблицу входят и контрольные углы. В верхней плитке учтены только опорные ('+fmt(groups.direct.angles,0)+').':'')+'</small>';
    return {tile,details};
  }
  function renderSummary(row,d){
