@@ -30,6 +30,43 @@ class CalculationTests(unittest.TestCase):
         cmd=calculation.prepare(body,p,'cpu',{'threads':4},'geom','out',edited)
         return cmd,p['_direct']
 
+    def test_automatic_depth(self):
+        for mode in ('go','po','cuda'):
+            def make(edit=None,**advanced):
+                return calculation.prepare(dict(method='po' if mode=='cuda' else mode,
+                    backend='cuda' if mode=='cuda' else 'cpu'),dict(shape='bullet',advanced=advanced),
+                    'gpu' if mode=='cuda' else 'cpu',{'threads':4},'geom','out',edit)
+            cmd=make()
+            for flag in ('--fullauto-depth-search on','--fullauto-depth-max 18','--fullauto-final-checks on'):
+                self.assertIn(flag,cmd)
+                with self.assertRaises(ValueError): make(cmd.replace(flag,''))
+            for extra in (' -n 12',' --max-reflections 12',' --fullauto-depth-start 18',' --fullauto_depth_search off'):
+                with self.assertRaises(ValueError): make(cmd+extra)
+            for key,val in [('fullauto-depth-search','off'),('max-reflections',12),('fullauto-final-checks','off'),('fullauto-depth-max',12)]:
+                with self.assertRaises(ValueError): make(**{key:val})
+            for flag in ('--fullauto-depth-search','--fullauto-final-checks'):
+                with self.assertRaises(ValueError): make(cmd.replace(flag+' on',flag+' off'))
+            with self.assertRaises(ValueError): make(cmd.replace('--fullauto-depth-max 18','--fullauto-depth-max 12'))
+            self.assertIn('--fullauto-depth-max 22',make(**{'fullauto-depth-max':22}))
+
+    def test_old_depth_not_reused_for_refinement(self):
+        from refine_worker import refinement_plan
+        for flags,prior in [(['-n','12'],{}),(['--max-reflections','12'],{}),
+                            (['--fullauto_depth_search','off'],{}),([] ,{'depth_selection_fallback':True}),
+                            ([],{'automatic_depth':False}),([],{'final_checks':False})]:
+            info=dict(argv=['--output','old','--fullauto','0.04','--fullauto-depth-start','18',
+                            '--fullauto-final-checks','off']+flags,available=True,
+                      selected=dict({'target_depth':18,'automatic_depth':True,'final_checks':True},**prior),
+                      support={'fullauto-refine-window':True,'fullauto-depth-start':True},
+                      kind='disk',root='old',output='old',percent=4)
+            plan=refinement_plan(info,5,(0,180))
+            self.assertEqual(plan['mode'],'fresh')
+            args=plan['args']
+            for key in ('-n','--max-reflections','--fullauto_depth_search','--fullauto-depth-start'):
+                self.assertNotIn(key,args)
+            for key in ('--fullauto-depth-search','--fullauto-final-checks'):
+                self.assertEqual(args[args.index(key)+1],'on')
+
     def test_obj(self):
         data=obj_to_native(TETRA)
         self.assertTrue(data.startswith(b'0\n0\n180 360\n'))
@@ -45,7 +82,7 @@ class CalculationTests(unittest.TestCase):
             self.assertIn('--threads 2',cmd)
             self.assertIn('--symmetry 1 6',cmd)
             self.assertEqual('--fullauto-theta-range' in cmd,method=='po')
-            edited=cmd.replace('--fullauto 0.03' if method=='go' else '--fullauto 0.04','--fullauto 0.02')+' --max-reflections 2'
+            edited=cmd.replace('--fullauto 0.03' if method=='go' else '--fullauto 0.04','--fullauto 0.02')+' --fullauto-depth-start 4'
             self.assertEqual(self.plan(method,edited)[1]['argv'],shlex.split(edited))
             for invalid in [cmd+' --output out',cmd.replace('--threads 2','--threads 200'),cmd+'; echo x',
                             cmd+' --save-geometry /tmp/out',cmd+' --fullauto-pilot 3 && bad']:
@@ -106,8 +143,8 @@ class CalculationTests(unittest.TestCase):
         cmd=calculation.prepare({},p,'gpu',{},'geom','/test',None)
         self.assertNotIn('_direct',p)
         self.assertIn('--backend cuda',cmd)
-        calculation.prepare({},p,'gpu',{},'geom','/test',cmd+' --max-reflections 2')
+        calculation.prepare({},p,'gpu',{},'geom','/test',cmd+' --fullauto-depth-start 4')
         self.assertNotIn('--output',p['_argv'])
-        self.assertEqual(p['_argv'][-2:],['--max-reflections','2'])
+        self.assertEqual(p['_argv'][-2:],['--fullauto-depth-start','4'])
         with self.assertRaises(ValueError):
             calculation.prepare({},p,'gpu',{},'geom','/test',None)

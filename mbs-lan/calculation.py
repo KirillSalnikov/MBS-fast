@@ -68,7 +68,7 @@ def checked_command(original,edited,start,adda):
            '-iter':('qmr','bicgstab','bicg','cgnr','csym','qmr2','bicgstab2'),
            '-pol':('ldr','cldr','cm','rr','fcd','igt_so'),
            '-scat_matr':('muel','both'),'-asym':(),'-Csca':()} if adda else {
-           '--fullauto':(0,1),'--incoherent':(),'--max-reflections':(0,30),
+           '--fullauto':(0,1),'--incoherent':(),
            '--convergence-passes':(1,1000),'--po-shadow-model':('projected','surface')}
     advanced={} if adda else {'--'+f['key']:f for f in parameters._advanced_fields()}
     for key in before.keys() | after.keys():
@@ -99,6 +99,12 @@ def checked_command(original,edited,start,adda):
             good=vals[0].isascii() and vals[0].isdigit() and rule[0]<=int(vals[0])<=rule[1]
         if not good:
             raise ValueError('Проверьте значение '+key)
+    if not adda:
+        start_depth=int(after.get('--fullauto-depth-start',['6'])[0])
+        if start_depth>=int(after.get('--fullauto-depth-max',['18'])[0]):
+            raise ValueError('Для автоподбора нужна начальная глубина ниже предела поиска.')
+        if '--fullauto-depth-max' not in after:
+            raise ValueError('Сохраните верхний предел поиска FullAuto.')
     return new
 
 
@@ -190,7 +196,10 @@ def prepare(body,p,host,sample,geom,output,edited):
     else:
         if method=='go':
             args[1]='go'
-            args=args[:args.index('--fullauto')+2]
+            # Keep FullAuto depth search and validation when removing PO-only options.
+            auto=[token for i,key in enumerate(args) if key.startswith(('--fullauto-depth-','--fullauto-final-'))
+                  or key=='--fullauto-physics-audit' for token in args[i:i+2]]
+            args=args[:args.index('--fullauto')+2]+auto
             intervals,control=go_grid(body)
             run.update(go_control=control,go_intervals=intervals)
             args+=['--scattering-grid','0','180','1',str(intervals),'--convergence-passes','2']

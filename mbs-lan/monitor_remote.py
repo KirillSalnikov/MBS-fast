@@ -84,9 +84,23 @@ jobs = []
 for name, rec in s.get('jobs', {}).items():
     meta = manifest.get(name, {})
     a = rec.get('fullauto') or {}
+    # Some scheduler versions retain accuracy but omit the depth decision.
+    if rec.get('output') and (rec.get('state') in ('running','stopped') or
+            (name.startswith('lan_') and rec.get('state') in ('converged','incomplete'))):
+        path = Path(rec['output']) / 'fullauto_status.json'
+        if not path.is_file():
+            path = path.parent / 'work' / path.name
+        native_status = read(path)
+        if isinstance(native_status,dict):
+            a = dict(a)
+            for key in ('target_depth','depth_selection_fallback','automatic_depth','final_checks'):
+                if key in native_status:
+                    a[key] = native_status[key]
     row = dict(id=name,queue_position=positions.get(name), reason=rec.get('reason'),output=rec.get('output'), state=rec.get('state'), gpu=rec.get('gpu'), threads=rec.get('threads'),
                shape=meta.get('shape'), particle_name=meta.get('particle_name'),size=meta.get('size_um'), wave=meta.get('wavelength_um'),
                started=rec.get('started'), finished=rec.get('finished'), revision=rec.get('binary_commit'),
+               depth_selection_fallback=a.get('depth_selection_fallback'), automatic_depth=a.get('automatic_depth'),
+               final_checks=a.get('final_checks'),
                error=a.get('combined_error95'), n=a.get('target_depth'), phi=a.get('phi'),
                round=a.get('round'), rows=a.get('evaluated_theta'), counts=a.get('counts_per_seed'),
                phase=a.get('status'), error_time=rec.get('accuracy_updated_unix'))

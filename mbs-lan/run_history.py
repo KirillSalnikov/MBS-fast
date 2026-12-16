@@ -75,7 +75,19 @@ def result_equal(z, first, second):
 @lru_cache(maxsize=4096)
 def available_results(path, inode, modified):
     with zipfile.ZipFile(path) as z:
-        return tuple(result_members(z))
+        results = result_members(z)
+        fallback = False
+        if results.get('matrix') == 'result/mueller_fullauto.dat':
+            try:
+                entry = z.getinfo('result/depth_selection.json')
+                if entry.file_size <= 1024**2:
+                    depth = json.loads(z.read(entry))
+                    if isinstance(depth, dict):
+                        fallback = bool(depth.get('depth_selection_fallback') or depth.get('fallback_maximum')
+                                        or depth.get('pilot_passed') is False)
+            except (KeyError,ValueError):
+                pass
+        return tuple(results), fallback
 
 
 def result_name(row):
@@ -176,7 +188,9 @@ class RunHistory:
                     stat = path.stat()
                     row['archive_bytes'] = stat.st_size
                     if row['state'] in ('converged','incomplete'):
-                        row['results'] = available_results(path,stat.st_ino,stat.st_mtime_ns)
+                        row['results'], fallback = available_results(path,stat.st_ino,stat.st_mtime_ns)
+                        if fallback:
+                            row['depth_selection_fallback'] = True
                 except (OSError,zipfile.BadZipFile):
                     status, note = '', ''
             if not status:

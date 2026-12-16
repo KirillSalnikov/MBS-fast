@@ -156,3 +156,24 @@ def test_unmarked_matrix_keeps_unknown_roles_and_adda_uses_native_units(tmp_path
     with zipfile.ZipFile(path,'w') as z:
         z.writestr('result/mueller','theta s11\n0 56\n180 9\n')
     assert json.loads(read(path,angles=True))['points'][1]=={'kind':'computed','theta':180,'s11':9}
+
+
+def test_go_failed_pilot_does_not_report_pilot_error_as_final(tmp_path):
+    from history_final import read
+    path = tmp_path/'pilot.zip'
+    with zipfile.ZipFile(path,'w') as z:
+        z.writestr('result/mueller_fullauto.dat',MATRIX)
+        z.writestr('result/mueller_fullauto_annotated.csv',
+                   HEADER.rstrip()+',max_statistical95_scaled_M11,max_ratio95_absolute,M11\n'
+                   '0,finite_bin,direct_bin,1,,,,4\n90,finite_bin,direct_bin,1,,.01,.012,3\n'
+                   '180,finite_bin,direct_bin,1,,,,1\n')
+        z.writestr('result/precision_contract.json',json.dumps(dict(method='go',statistical_budget=.0225)))
+        z.writestr('result/depth_selection.json',json.dumps(dict(target_depth=12,depth_selection_fallback=True,
+                   pilot_candidate_depth=6,reference_depth=10,comparison_depth=12,residual_upper95=.361,
+                   reference_upper95=.12,budget=.0075)))
+    d=read(path)
+    assert d['n']==12 and d['depth_selection_fallback'] and d.get('depth_residual') is None
+    assert d['depth_pilot']['reference_upper95']==.12 and d['depth_pilot']['pilot_candidate_depth']==6
+    assert d['statistical_worst']==dict(theta=90,error=.012) and d['statistical_budget']==.0225
+    assert d['error'] is None and d['worst'] is None and d['checked']==1
+    assert [r.get('statistical95') for r in json.loads(read(path,angles=True))['points']]==[None,.012,None]

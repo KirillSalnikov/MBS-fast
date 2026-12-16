@@ -57,7 +57,7 @@ def annotations(z, angles):
         return {}
     computed = direct = controls = checked = 0
     calculated, points = {}, {}
-    worst = None
+    worst = statistical_worst = None
     size = 0
     for i, row in enumerate(csv.DictReader(io.StringIO(data))):
         source = row.get('value_source')
@@ -77,12 +77,21 @@ def annotations(z, angles):
         kind = ('guard' if flag=='1' else 'interpolated') if source=='interpolated' else (
             'bin' if source=='direct_bin' else 'support')
         points[angles[i]] = dict(kind=kind, error=error, m11=number(row.get('M11')))
+        if kind=='bin':
+            # GO has statistical bounds for the checked bins, no combined
+            # PO interpolation bound. Excluded endpoints remain unknown.
+            intervals = [number(row.get(k)) for k in ('max_statistical95_scaled_M11','max_ratio95_absolute')]
+            if intervals[0] is not None:
+                stat = max(x for x in intervals if x is not None)
+                points[angles[i]]['statistical95'] = stat
+                if not statistical_worst or stat > statistical_worst['error']:
+                    statistical_worst = dict(theta=angles[i], error=stat)
         if error is not None and (not worst or error > worst['error']):
             worst = dict(theta=angles[i], error=error)
     if size != len(angles):
         return {}
     return dict(angle_values=points, calculated=calculated, computed=computed, direct=direct, interpolated=size-direct, controls=controls,
-                checked=checked, worst=worst)
+                checked=checked, worst=worst, statistical_worst=statistical_worst)
 
 
 def orientation_stats(rows):
@@ -244,11 +253,27 @@ def summarize(z, angular=None):
     contract = metadata(z,'result/precision_contract.json')
     if out.get('n') is None:
         out['n'] = count(final.get('physical_target_depth',state.get('target_depth',depth.get('target_depth'))))
-    out['depth_residual'] = number(depth.get('residual_upper95'))
+    if depth:
+        out['depth_pilot'] = {key:count(depth.get(key)) for key in
+                              ('pilot_candidate_depth','reference_depth','comparison_depth','count_per_seed')}
+        for key in ('residual_upper95','reference_upper95','budget'):
+            out['depth_pilot'][key] = number(depth.get(key))
+    if contract.get('method') == 'go':
+        out['statistical_budget'] = number(contract.get('statistical_budget'))
+    audit = metadata(z,'result/physics_validation.json')
+    if audit.get('enabled'):
+        out['depth_check'] = dict(passed=audit.get('depth_pass'),comparison_depth=count(audit.get('comparison_depth')),
+            residual=number(audit.get('depth_plus2_residual95_scaled_M11',audit.get('depth_comparison_residual95_scaled_M11'))),
+            budget=number(audit.get('depth_budget')))
+    fallback = any(v.get('depth_selection_fallback') for v in (depth,state,contract,final)) or depth.get('pilot_passed') is False
+    if not fallback:
+        out['depth_residual'] = number(depth.get('residual_upper95'))
     for key in ('depth_selection_fallback','automatic_depth','mirror_gamma','final_checks'):
-        value = state.get(key,final.get(key))
+        value = state.get(key,final.get(key,contract.get(key,depth.get(key))))
         if isinstance(value,bool):
             out[key] = value
+    if fallback:
+        out['depth_selection_fallback'] = True
     if isinstance(state.get('seeds'),list) and state['seeds']:
         out.setdefault('seeds',len(state['seeds']))
     if out.get('seeds') and 'orientations_per_seed' in out:

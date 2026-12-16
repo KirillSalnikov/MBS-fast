@@ -367,6 +367,8 @@ def queue():
             spec=p['_direct']
             progress=json.loads(r['cpu_progress'] or '{}')
             info.update(method=spec['method'],threads=spec['threads'],direct=True,
+                        n=progress.get('target_depth'),automatic_depth=progress.get('automatic_depth'),
+                        depth_selection_fallback=progress.get('depth_selection_fallback'),final_checks=progress.get('final_checks'),
                         go_control=spec.get('go_control'),go_intervals=spec.get('go_intervals'),
                         target_percent=None if spec['method']=='adda' else 100*float(spec['argv'][spec['argv'].index('--fullauto')+1]),
                         command=shlex.join(spec['argv']),started=progress.get('start'),can_stop=False,

@@ -11,10 +11,27 @@ def status(state, detail):
                                  updated=time.time(),identity=identity)))
     p.replace('state.json')
 
+def depth_confirmed():
+    def read(name):
+        path=Path('result')/name
+        return json.loads(path.read_text()) if path.is_file() else {}
+    selection=read('depth_selection.json')
+    audit=read('physics_validation.json')
+    return (selection.get('automatic') is True and selection.get('pilot_passed') is True
+            and not selection.get('depth_selection_fallback') and not selection.get('fallback_maximum')
+            and audit.get('enabled') is True and audit.get('depth_pass') is True
+            and audit.get('passed') is True and audit.get('comparison_depth',-1)>selection.get('target_depth',30))
+
 start=time.time()
 identity=Path('/proc/self/stat').read_text().split()[21]
 try:
     spec=json.loads(Path('request.json').read_text())
+    mbs=spec['method'] in ('po','go')
+    if mbs:
+        argv=spec['argv']
+        if (any(k in argv for k in ('--max-reflections','-n')) or
+                any(argv[argv.index(k)+1]!='on' for k in ('--fullauto-depth-search','--fullauto_depth_search') if k in argv)):
+            raise ValueError('Фиксированная глубина запрещена. Создайте новый запуск FullAuto.')
     env=dict(os.environ,OMP_NUM_THREADS=str(spec['threads'] if spec['method']!='adda' else 1),
              OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1')
     if spec.get('lib'):
@@ -39,11 +56,14 @@ try:
         if len(angles)!=spec['go_intervals']+1 or angles[0]!=0 or angles[-1]!=180:
             raise ValueError('GO сохранила неполную сетку 0–180°.')
         detail='Матрица 0–180° записана.'
-        if contract.get('depth_selection_fallback'):
-            detail+=' Точность по глубине отражений не подтверждена.'
+        if not depth_confirmed():
+            status('incomplete',detail+' Точность по глубине отражений не подтверждена.')
+            raise SystemExit(0)
         if not contract.get('independent_audit_enabled'):
             detail+=' Без независимой итоговой проверки.'
         status('converged',detail)
+    elif mbs and not depth_confirmed():
+        status('incomplete','Матрица записана. Точность по глубине отражений не подтверждена.')
     elif spec['method']=='adda' and 'avg' in spec['argv']:
         path=Path('result/log_orient_avg')
         report=path.read_text(errors='replace') if path.is_file() else ''
@@ -60,7 +80,10 @@ except Exception as exc:
             f.seek(max(0,os.fstat(f.fileno()).st_size-640))
             detail=f.read().decode(errors='replace').strip()[-380:] or detail
     if isinstance(exc,subprocess.CalledProcessError):
-        detail='Код завершения '+str(exc.returncode)+'. '+detail
+        if exc.returncode==4 and spec['method'] in ('po','go'):
+            detail='FullAuto не прошёл итоговую проверку. См. physics_validation.json. '+detail
+        else:
+            detail='Код завершения '+str(exc.returncode)+'. '+detail
     elif isinstance(exc,ValueError):
         detail=str(exc)
     status('failed',detail[:400])

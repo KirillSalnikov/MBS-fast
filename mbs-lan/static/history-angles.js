@@ -7,6 +7,7 @@ async function showHistoryAngles(root,row,d,seq){
  try{
    const [{points,seeds}]=await Promise.all([api('history/'+row.key+'/angles'),loadPlot()]);
    if(!current())return;
+   const statistical=points.some(p=>p.statistical95!=null);
    const factor=seeds||1;
    const width=points.reduce((w,r)=>Math.max(w,r.per_seed?.length||0),0);
    for(const p of points){
@@ -15,14 +16,15 @@ async function showHistoryAngles(root,row,d,seq){
        p.n=Math.max(...p.levels);
        p.sum=p.levels.reduce((x,y)=>x+y,0);
      }
-     if(p.error!=null)p.pct=p.error*100;
+     const err=statistical?p.statistical95:p.error;
+     if(err!=null)p.pct=err*100;
    }
    const measures={};
    if(width){
      measures.n='N без повторов';
      if(width>1)measures.sum='N по всем уровням';
    }
-   if(points.some(p=>p.pct!=null))measures.pct='Ошибка матрицы, %';
+   if(points.some(p=>p.pct!=null))measures.pct=statistical?'Статистическая оценка 95 %, %':'Ошибка матрицы, %';
    if(points.some(p=>p.m11!=null))measures.m11='M11 в матрице';
    if(points.some(p=>p.s11!=null))measures.s11='S11 в матрице ADDA';
    if(!Object.keys(measures).length){root.remove();return}
@@ -35,6 +37,7 @@ async function showHistoryAngles(root,row,d,seq){
      '<div class="angleBar"><label>Ширина интервала, ° <input type="number" min="0.001" max="180" step="any" data-step></label>'+
      '<small>Нажмите на диапазон, чтобы увеличить его на графике.</small></div><div class="scrolltable"></div></details>';
    const el=s=>root.querySelector(s),metric=el('[data-measure]'),type=el('[data-type]'),chart=el('.anglePlot');
+   if(row.method==='go'&&measures.m11)metric.value='m11';
    const step=el('[data-step]'),bins=el('.angleBins .scrolltable'),peaks=el('.anglePeaks');
    const start=d.theta[0],end=d.theta[1],span=end-start;
    step.value=[.001,.005,.01,.05,.1,.25,.5,1,2,5,10,15].find(x=>span/x<=15)||15;
@@ -92,7 +95,7 @@ async function showHistoryAngles(root,row,d,seq){
          marker:{color,size:peak?9:5,opacity:peak?1:.8},hovertemplate:'<b>θ = %{x:.7f}°</b><br>%{text}<extra></extra>',
          text:rows.map(p=>[types[p.kind][0],p.n!=null?'N без повторов '+ints.format(p.n):'',p.phi!=null?'Азимуты φ '+ints.format(p.phi):'',
            p.sum!=null&&width>1?'N по уровням '+ints.format(p.sum):'',p.m11!=null?'M11 '+scientific.format(p.m11):'',p.s11!=null?'S11 '+scientific.format(p.s11):'',
-           p.pct!=null?'Ошибка '+pct.format(p.pct)+' %':''].filter(Boolean).join('<br>'))});
+           p.pct!=null?(statistical?'Стат. 95 % · ':'Ошибка ')+pct.format(p.pct)+' %':''].filter(Boolean).join('<br>'))});
      }
      for(const kind of kinds){
        const list=data.filter(p=>p.kind===kind);
@@ -118,8 +121,8 @@ async function showHistoryAngles(root,row,d,seq){
      const layout={height:288,margin:{l:54,r:12,t:12,b:42},hovermode:'closest',showlegend:false,
        font:{size:11,color:'#455a70'},plot_bgcolor:'#f8fafc',dragmode:'zoom',hoverlabel:{align:'left'},
        xaxis:{range:limits,ticksuffix:'°',gridcolor:'#e2e8f0',zeroline:false},yaxis:y};
-     const threshold=d.epsilon!=null?100*d.epsilon:row.target_percent;
-     if(m==='pct'&&threshold>0&&threshold<max*2){
+     const threshold=statistical?100*d.statistical_budget:d.epsilon!=null?100*d.epsilon:row.target_percent;
+     if(m==='pct'&&threshold>0&&(statistical||threshold<max*2)){
        el('.angleKey').insertAdjacentHTML('beforeend','<span style="--key:#b34b36">Допуск '+fmt(threshold,5)+' %</span>');
        layout.shapes=[{type:'line',xref:'paper',x0:0,x1:1,y0:threshold,y1:threshold,line:{dash:'dot',color:'#b34b36'}}];
        y.range=[0,Math.max(max,threshold)*1.08];
@@ -142,7 +145,7 @@ async function showHistoryAngles(root,row,d,seq){
    };
    el('[data-csv]').onclick=()=>{
      const scope=seeds?'all_seeds':'per_seed';
-     const headers=['theta_deg','kind',measures.s11?'S11_output':'M11_output','error_output_pct','N_distinct_'+scope,'N_sum_'+scope,'phi_points','seed_count',
+     const headers=['theta_deg','kind',measures.s11?'S11_output':'M11_output',statistical?'statistical95_pct':'error_output_pct','N_distinct_'+scope,'N_sum_'+scope,'phi_points','seed_count',
        ...Array.from({length:width},(_,i)=>'N_level'+i+'_'+scope)];
      const lines=points.map(p=>[p.theta,p.kind,p.m11??p.s11,p.pct,p.n,p.sum,p.phi,seeds,...(p.levels||Array(width).fill(null))].join(','));
      const link=document.createElement('a');

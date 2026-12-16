@@ -40,7 +40,7 @@ const runLogView=(()=>{
  function draw(){
    const q=$('historyQuery').value.trim(),h=$('historyHost').value,m=$('historyMethod').value;
    const st=$('historyState').value,a=$('historyArchive').value;
-   filtered=data.filter(r=>($('historyMatrixOnly').getAttribute('aria-pressed')!=='true'||hasMatrix(r))&&(!h||r.host===h)&&(!m||r.method===m)&&(!st||r.state===st)&&(!a||r.archive===a)&&(!q||matches(r,q)));
+   filtered=data.filter(r=>($('historyMatrixOnly').getAttribute('aria-pressed')!=='true'||hasMatrix(r))&&(!h||r.host===h)&&(!m||r.method===m)&&(!st||displayState(r)===st)&&(!a||r.archive===a)&&(!q||matches(r,q)));
    const visible=new Set(filtered.map(r=>r.key));
    for(const key of selected)if(!visible.has(key))selected.delete(key);
    const count=filtered.length,pages=Math.ceil(count/limit);
@@ -48,8 +48,9 @@ const runLogView=(()=>{
    $('historyCount').textContent='Найдено '+fmt(count,0)+' из '+fmt(data.length,0)+' · архивов '+fmt(filtered.filter(r=>r.archive==='ready'||r.archive==='partial').length,0);
    $('historyRows').innerHTML=filtered.slice(pageIndex*limit,(pageIndex+1)*limit).map(r=>{
      const at=r.started||r.submitted||r.finished,finished=r.finished&&r.state!=='running';
-     const state=r.state==='converged'?'':r.state==='running'||['failed','incomplete'].includes(r.state)?'warn':'off';
-     const status=r.state==='converged'?'Завершён':states[r.state]||r.state;
+     const shown=displayState(r);
+     const state=shown==='depth_unconfirmed'?'warn':shown==='converged'?'':r.state==='running'||['failed','incomplete'].includes(r.state)?'warn':'off';
+     const status=shown==='converged'?'Завершён':states[shown]||shown;
      const matrix=hasMatrix(r)?'<a class="historyGet matrixGet" href="/api/history/'+r.key+'/matrix" download>↓ Матрица</a>':'';
      const label=r.method==='adda'?'MPI':'пот.';
      const worker=[r.gpu!=null?'GPU '+r.gpu:'',r.threads!=null?fmt(r.threads,0)+' '+label:''].filter(Boolean).join(' · ');
@@ -70,7 +71,7 @@ const runLogView=(()=>{
    data=rows;
    fillFilter('historyHost',data.map(r=>r.host),v=>v,'Все серверы');
    fillFilter('historyMethod',data.map(r=>r.method),v=>methods[v]||v,'Все методы');
-   fillFilter('historyState',data.map(r=>r.state),v=>v==='converged'?'Завершён':states[v]||v,'Все статусы');
+   fillFilter('historyState',data.map(displayState),v=>v==='converged'?'Завершён':states[v]||v,'Все статусы');
    fillFilter('historyArchive',data.map(r=>r.archive),v=>files[v]||v,'Все запуски');
    draw();
  }
@@ -136,7 +137,7 @@ const runLogView=(()=>{
    return {tile,details};
  }
  function renderSummary(row,d){
-   const saved=hasMatrix(row),done=row.state==='converged';
+   const saved=hasMatrix(row),done=displayState(row)==='converged'&&!d.depth_selection_fallback;
    const title=d.accepted?'Принято по порогу оператора':done&&d.total?'Итоговые параметры':row.state==='running'?'Текущие параметры':'Последние сохранённые параметры';
    const target=d.epsilon!=null?percent(d.epsilon):row.target_percent!=null?fmt(row.target_percent,5)+' %':null;
    const phi=range(d.phi)||fmt(d.peak_phi??(d.accepted?null:row.phi),0);
@@ -144,9 +145,21 @@ const runLogView=(()=>{
    let html='<div class="sectionline"><h3>'+title+'</h3>'+
      (saved&&d.total?'<a class="historyGet" href="/api/history/'+row.key+'/final" download="parameters_'+row.key+'.json">↓ Параметры JSON</a>':'')+'</div>';
    const orientation=orientations(row,d);
-   html+='<div class="runHeadline">'+orientation.tile+metrics([['Ошибка',percent(d.error??row.error)],['Допуск',target],['Глубина n',row.method==='adda'?null:n],
+   html+='<div class="runHeadline">'+orientation.tile+metrics([d.statistical_worst?['Стат. 95 %',percent(d.statistical_worst.error)]:['Ошибка',percent(d.error??row.error)],['Допуск',target],['Глубина n',row.method==='adda'?null:n],
      [d.phi?'Азимуты φ':'Максимум φ',phi],['Время',duration(row.elapsed_seconds)]])+'</div>';
-   if(d.depth_selection_fallback)html+='<p class="warn">Достигнут предел глубины. Точность по глубине не подтверждена.</p>';
+   if(d.depth_selection_fallback||displayState(row)==='depth_unconfirmed'){
+     const p=d.depth_pilot;
+     html+='<p class="warn"><b>Общий допуск '+(target||'')+' не подтверждён.</b> Подбор глубины не прошёл проверку. Матрица сохранена'+(n!=null?' при n = '+fmt(n,0):'')+'.</p>';
+     if(p?.reference_upper95!=null&&p.comparison_depth!=null&&p.reference_depth!=null){
+       html+='<p class="hint">Пилот по глубине · верхние оценки 95 % при допуске '+percent(p.budget)+'. '+
+         (p.pilot_candidate_depth!=null?'n = '+fmt(p.pilot_candidate_depth,0)+' и '+fmt(p.comparison_depth,0)+' — '+percent(p.residual_upper95)+'. ':'')+
+         'Проверка опорной глубины '+fmt(p.reference_depth,0)+' и '+fmt(p.comparison_depth,0)+' — '+percent(p.reference_upper95)+'. '+
+         'Эти оценки относятся к пилоту. Итоговая ошибка M11 по ним неизвестна.</p>';
+     }
+   }
+   if(d.statistical_worst)html+='<p class="hint">Максимум статистической оценки 95 % при θ = '+fmt(d.statistical_worst.theta,7)+'°'+
+     (d.statistical_budget!=null?' · допуск по ориентациям '+percent(d.statistical_budget):'')+'. Показан максимум по элементам относительно M11 и по отношениям. Ошибка глубины сюда не входит.</p>';
+   if(row.method==='go'&&d.total)html+='<p class="hint">Углы GO обозначают центры интервалов. Строго прямое и обратное направления сохранены отдельно в mueller_forward.dat и mueller_backward.dat.</p>';
    if(d.total){
      html+='<h3>Углы θ · '+range(d.theta,7)+'°</h3>'+
        metrics([['Всего углов',fmt(d.total,0)],['Рассчитано, включая контроль',fmt(d.computed,0)],['Без прямого расчёта',fmt(d.without_direct,0)]]);
@@ -164,7 +177,10 @@ const runLogView=(()=>{
      'Статистическая ошибка 95 % относительно M11':percent(d.max_pointwise95_scaled_M11),
      'Невязка на контрольных углах 95 %':percent(d.max_guard_residual95_scaled_M11),
      'Подбор глубины':d.automatic_depth==null?null:d.automatic_depth?'Автоматический':'Задана вручную',
-     'Оценка ошибки по глубине 95 %':percent(d.depth_residual),
+     'Пилот по глубине 95 %':percent(d.depth_residual),
+     'Итоговая проверка глубины':d.depth_check?yesNo(d.depth_check.passed):null,
+     'Глубина сравнения':d.depth_check?.comparison_depth,
+     'Итоговая невязка по глубине 95 %':percent(d.depth_check?.residual),
      'Интервал проверки GO':control?range(control,6)+'°':null,
      'Углов с оценкой статистической ошибки':fmt(d.checked,0),'Финальные проверки включены':yesNo(d.final_checks),
      'Независимая оценка 95 %':percent(d.independent_combined_error95),
@@ -186,7 +202,7 @@ const runLogView=(()=>{
    if(!row)return;
    const seq=openInspect(name(row),row.host+' · '+row.id);
    dialog.scrollTop=0;
-   const facts={'Серия':row.batch,'Метод':methods[row.method],'Состояние':states[row.state],
+   const facts={'Серия':row.batch,'Метод':methods[row.method],'Состояние':states[displayState(row)],
      'Поставлен':dateTime(row.submitted),'Начало':dateTime(row.started),'Завершение':dateTime(row.finished),
      'Длина волны, мкм':row.wave,'Заданные углы θ, °':row.angles,
      'Потоки или процессы MPI':row.threads,'Видеокарта':row.gpu,'Сборка':row.revision,'Комментарий':row.reason};

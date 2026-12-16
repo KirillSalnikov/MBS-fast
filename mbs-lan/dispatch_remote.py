@@ -226,6 +226,19 @@ def update_manifest(root, requests, pending, manifest, rows, answers):
         save_manifest(root / 'jobs.json', manifest)
 
 
+def install_refinement_worker(root):
+    # The scheduler starts this separate helper per job. Refresh it before
+    # making a new refinement visible, also when the scheduler is already live.
+    path = root / 'lan_refine_v1.py'
+    if path.is_file() and not path.is_symlink() and path.read_text()==REFINE_SOURCE:
+        return
+    with tempfile.NamedTemporaryFile(mode='w',dir=str(root),delete=False) as helper:
+        helper.write(REFINE_SOURCE)
+        helper.flush()
+        os.fsync(helper.fileno())
+    os.replace(helper.name,str(path))
+
+
 def append(root, requests, ctl):
     # Serialize portal writers through acknowledgement without creating a lockfile on busy hosts.
     fd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
@@ -244,6 +257,8 @@ def append(root, requests, ctl):
             deferred=[k for k in pending if requests[k].get('lan_refinement') and status.get('lan_refine_version')!=1]
             waiting(answers,deferred,'Досчёт ожидает штатного завершения текущей очереди для подключения обработчика.')
             pending=[k for k in pending if k not in deferred]
+            if any(requests[k].get('lan_refinement') for k in pending):
+                install_refinement_worker(root)
             update_manifest(root, requests, pending, manifest, rows, answers)
             outstanding = [k for k in pending if answers[k]['state'] in ('missing','waiting')]
             return waiting(answers, outstanding, 'Диспетчер примет задачу при ближайшем опросе.')
@@ -270,11 +285,7 @@ def append(root, requests, ctl):
                         updated = with_queue_edits(upgraded(source))
                         if refinement:
                             updated = with_refinement(updated)
-                            with tempfile.NamedTemporaryFile(mode='w',dir=str(root),delete=False) as helper:
-                                helper.write(REFINE_SOURCE)
-                                helper.flush()
-                                os.fsync(helper.fileno())
-                            os.replace(helper.name,str(root/'lan_refine_v1.py'))
+                            install_refinement_worker(root)
                     except ValueError:
                         return waiting(answers, pending, 'Версия диспетчера требует обновления.')
                     with tempfile.NamedTemporaryFile(mode='w',dir=str(root),delete=False) as tmp:

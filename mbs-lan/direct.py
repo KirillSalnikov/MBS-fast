@@ -52,7 +52,8 @@ def tick(host,connect):
     try:
         res=execute(host,root,json.loads(row['params']) if launching else None)
         state,detail=res['state'],res['detail']
-        progress=json.dumps({key:res.get(key) for key in ('start','elapsed','round')})
+        progress=json.dumps({key:res.get(key) for key in ('start','elapsed','round','target_depth',
+                            'automatic_depth','depth_selection_fallback','final_checks')})
     except (ValueError,FileNotFoundError) as e:
         state,detail='failed',str(e)
     except Exception:

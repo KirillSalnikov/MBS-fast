@@ -90,6 +90,8 @@ SHAPE_BY_NAME = {item["value"]: item for item in SHAPES}
 # Values inherited from multispectral_small_20261116/prepare_jobs.py. The joined
 # rosette has its own verified geometry and policy in rosette_joined_release.
 CAMPAIGN = {
+    "fullauto-depth-search": "on", "fullauto-depth-max": 18,
+    "fullauto-final-checks": "on", "fullauto-final-audit": "off",
     "fullauto-max-rounds": 512, "fullauto-cutoffs": "staged",
     "fullauto-resources": "off", "fullauto-workers": "persistent",
     "fullauto-memory-mib": 1024, "fullauto-checkpoint-seconds": 300,
@@ -117,15 +119,12 @@ OPTIONS = [
     ("fullauto-incremental", "Повторное использование последовательности Соболя", ON_OFF, "on"),
     ("fullauto-max-rounds", "Предел раундов уточнения", (1, None), "32"),
     ("convergence-passes", "Последовательных успешных проходов", (1, 8), "1"),
-    ("max-reflections", "Фиксированная глубина отражений", (1, 30), "автоподбор"),
-    ("fullauto-depth-search", "Подбор глубины", ON_OFF, "on без фиксированной глубины"),
-    ("fullauto-depth-start", "Начальная глубина", (1, 28), "6"),
-    ("fullauto-depth-max", "Предел поиска глубины", (1, 28), "18, для ряда невыпуклых форм 12"),
+    ("fullauto-depth-start", "Начальная глубина", (1, 27), "6"),
+    ("fullauto-depth-max", "Предел поиска глубины", (13, 28), "18, для ряда невыпуклых форм 12"),
     ("fullauto-depth-pilot", "Ориентаций на набор в пилоте глубины", (1, None), "min(512, стартовая выборка)"),
     ("fullauto-depth-order", "Порядок подбора глубины", ["auto", "sampling-first", "depth-first"], "auto"),
     ("fullauto-depth-sharing", "Общая трассировка двух глубин", ON_OFF, "on на поддерживаемой геометрии"),
     ("fullauto-ratio-accuracy", "Проверка отношений Mij/M11", ON_OFF, "on"),
-    ("fullauto-final-checks", "Итоговые проверки", ["off", "on"], "off"),
     ("fullauto-final-audit", "Независимые проверочные наборы", ON_OFF, "on при включённых итоговых проверках"),
     ("fullauto-physics-audit", "Проверка глубины и отсечений", ON_OFF, "off"),
     ("fullauto-cutoffs", "Политика отсечений", ["auto", "fast", "staged", "off"], "auto"),
@@ -166,15 +165,14 @@ OPTION_HELP = {
     "fullauto-incremental": "При увеличении N использует уже рассчитанное начало последовательности Соболя.",
     "fullauto-max-rounds": "Останавливает уточнение после заданного числа раундов. При превышении предела результат сохраняет статус незавершённого.",
     "convergence-passes": "Требует несколько последовательных успешных проходов перед завершением.",
-    "max-reflections": "Фиксирует глубину дерева внутренних отражений и преломлений. Оставьте пустым для подбора.",
-    "fullauto-depth-search": "Сравнивает парные оценки на разных глубинах. off оставляет стартовую глубину.",
-    "fullauto-depth-start": "С какой глубины начать автоматический поиск при отсутствии фиксированной глубины.",
-    "fullauto-depth-max": "Верхняя граница поиска. Проверка может дополнительно рассчитать глубину на два уровня больше.",
+    "fullauto-depth-search": "Портал всегда включает автоподбор глубины FullAuto.",
+    "fullauto-final-checks": "Портал всегда включает финальную проверку с увеличением глубины.",
+    "fullauto-depth-start": "С какой глубины начать автоматический поиск FullAuto.",
+    "fullauto-depth-max": "Верхняя граница поиска, не значение n. Предел выше 12 сохраняет проверку на большей глубине и для невыпуклых частиц.",
     "fullauto-depth-pilot": "Начальное число парных ориентаций на набор для сравнения глубин.",
     "fullauto-depth-order": "Задаёт очередность подбора выборки и глубины. auto обычно начинает с выборки на CUDA и с глубины на CPU.",
     "fullauto-depth-sharing": "Проверяет возможность использовать одну трассировку для двух глубин выпуклой частицы.",
     "fullauto-ratio-accuracy": "Дополнительно проверяет интервалы Филлера для отношений Mij/M11 с учётом ковариации.",
-    "fullauto-final-checks": "Включает дополнительные проверки после сходимости основного расчёта.",
     "fullauto-final-audit": "Проверяет результат по независимым наборам ориентаций. Явное on также включает итоговые проверки.",
     "fullauto-physics-audit": "Проверяет изменение при глубине n+2 и при отключении отсечений. Явное on включает итоговые проверки.",
     "fullauto-cutoffs": "Выбирает отсечения слабых пучков. staged последовательно использует сильное, умеренное и отключённое отсечение с поправками.",
@@ -218,7 +216,7 @@ def parameter_schema():
         shape['symmetry']=_dimensions(shape['value'],defaults,'input.dat')[1]
     return deepcopy(dict(fields=FIELDS, shapes=shapes, advanced=_advanced_fields(),
                          waves=[dict(wavelength_um=w, ri_real=n, ri_imag=k) for w, n, k in WAVES],
-                         flags=list(FLAGS.values()), budget_help=BUDGET_HELP))
+                         flags=[v for k,v in FLAGS.items() if k != "max-reflections"], budget_help=BUDGET_HELP))
 
 
 def _number(raw, key):
@@ -353,15 +351,8 @@ def _validate_settings(opts, p, backend, symmetry):
         if not test:
             raise ValueError(message)
 
-    fixed = opts.get("max-reflections")
-    if fixed:
-        require(not ({"fullauto-depth-start", "fullauto-depth-max"} & opts.keys()) and
-                opts.get("fullauto-depth-search") != "on", "Фиксированная глубина несовместима с поиском глубины")
-    if fixed or opts.get("fullauto-depth-search") == "off":
-        require(not ({"fullauto-depth-pilot", "fullauto-depth-order"} & opts.keys()),
-                "Пилот и порядок поиска требуют автоматического подбора глубины")
-    require(opts.get("fullauto-depth-start", 6) <= opts.get("fullauto-depth-max", 18),
-            "Начальная глубина превышает предел поиска")
+    require(opts.get("fullauto-depth-start", 6) < opts["fullauto-depth-max"],
+            "Для автоподбора нужна начальная глубина ниже предела поиска")
     require(opts.get("fullauto-theta-start", 2) <= opts.get("max-theta-points", 2147483646),
             "Начальное число углов превышает предел θ")
     require(opts.get("phi-points", 1) <= opts.get("max-phi-points", 2147483646),
@@ -383,9 +374,6 @@ def _validate_settings(opts, p, backend, symmetry):
             "Отключение проверок требует явно известной симметрии")
     require(backend == "cuda" or opts.get("fullauto-trace-backend") in (None, "cpu", "auto"),
             "Выбранный режим трассировки требует CUDA")
-    if opts.get("fullauto-final-checks") == "off":
-        require(opts.get("fullauto-final-audit") != "on" and opts.get("fullauto-physics-audit") != "on",
-                "Включите итоговые проверки для выбранного аудита")
 
 
 def build_arguments(params, *, backend="cuda", geometry_file=None, host=None):

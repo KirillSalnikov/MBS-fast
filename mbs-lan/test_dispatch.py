@@ -209,7 +209,7 @@ out.mkdir(exist_ok=True)
             (old/name).write_text('fixture')
         (old/'controller_command.json').write_text(json.dumps(dict(executable=str(fixture),cwd=str(self.root),
             argv=['--fullauto','0.04','--ri','1.31','0','--output',str(old)])))
-        (old/'fullauto_status.json').write_text(json.dumps(dict(target_depth=14,counts_per_seed=[4096])))
+        (old/'fullauto_status.json').write_text(json.dumps(dict(target_depth=14,counts_per_seed=[4096],automatic_depth=True,final_checks=True)))
         info=checkpoint_info(str(original))
         self.jobs={}
         for percent,mode in ((2,'fresh'),(5,'window')):
@@ -227,7 +227,9 @@ out.mkdir(exist_ok=True)
             self.assertTrue((self.root/'results'/key/'mueller_fullauto.dat').is_file())
         fresh=json.loads((self.root/'results/lan_fresh/argv.json').read_text())
         self.assertEqual(fresh[fresh.index('--fullauto-initial')+1],'4096')
-        self.assertEqual(fresh[fresh.index('--fullauto-depth-start')+1],'14')
+        self.assertNotIn('--fullauto-depth-start',fresh)
+        self.assertEqual(fresh[fresh.index('--fullauto-depth-search')+1],'on')
+        self.assertEqual(fresh[fresh.index('--fullauto-final-checks')+1],'on')
         self.assertTrue((old/'refine_theta0_180_eps0p05/argv.json').is_file())
 
     def test_native_ack_replay_conflict_and_matrix_ownership(self):

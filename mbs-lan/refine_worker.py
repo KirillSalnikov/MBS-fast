@@ -46,7 +46,10 @@ def checkpoint_info(origin):
     status=document(root/'fullauto_status.json')
     selected=document(root/'fullauto_parameters.json').get('selected_state') or {}
     selected.update({k:v for k,v in status.items() if v is not None})
-    physics={k:selected[k] for k in ('round','phi','target_depth','counts_per_seed','seeds','evaluated_theta','selected_cutoff') if k in selected}
+    physics={k:selected[k] for k in ('round','phi','target_depth','counts_per_seed','seeds','evaluated_theta','selected_cutoff','automatic_depth','depth_selection_fallback','final_checks') if k in selected}
+    depth=document(root/'depth_selection.json')
+    if depth.get('depth_selection_fallback') or depth.get('pilot_passed') is False:
+        physics['depth_selection_fallback']=True
     import mmap
     with exe.open('rb') as fp, mmap.mmap(fp.fileno(),0,access=mmap.ACCESS_READ) as binary:
         support={k:binary.find(k.encode())>=0 for k in ('fullauto-refine-window','fullauto-depth-start','fullauto-initial')}
@@ -64,22 +67,42 @@ def refinement_plan(info, percent, angles):
     limits=list(map(float,angles))
     if not 0<=limits[0]<limits[1]<=180:raise ValueError('Нет диапазона углов для уточнения.')
     eps=format(p/100,'.12g')
-    window=info['support']['fullauto-refine-window'] and info['kind']=='disk' and info['root']==info['output'] and p>=info['percent']
+    prior=info['selected']
+    def pop_option(name):
+        old=None
+        for key in ('--'+name,'--'+name.replace('-','_'))+ (('-n',) if name=='max-reflections' else ()):
+            while key in a:
+                i=a.index(key)
+                old=a[i+1]
+                del a[i:i+2]
+        return old
+    # A window reuses its checkpoint's depth. Never inherit a fixed or failed one.
+    fixed=pop_option('max-reflections')
+    search=pop_option('fullauto-depth-search')
+    reset=(fixed is not None or search not in (None,'on') or prior.get('automatic_depth') is False
+           or prior.get('depth_selection_fallback'))
+    checked=prior.get('automatic_depth') is True and prior.get('final_checks') is True
+    window=checked and not reset and info['support']['fullauto-refine-window'] and info['kind']=='disk' and info['root']==info['output'] and p>=info['percent']
     if window:
+        a=list(info['argv'])
         a+=['--fullauto-refine-window',*(format(v,'.12g') for v in limits),eps]
     else:
         if any(k in a for k in ('--fullauto-resume-compatible','--fullauto-cutoff-upgrade','--fullauto-dispatch-pipeline','--analytic-mean-cache')):
             raise ValueError('Исходная команда привязана к другому чекпоинту или внешнему кешу.')
         a[a.index('--fullauto')+1]=eps
-        prior=info['selected']
+        limit=max(18,int(pop_option('fullauto-depth-max') or 18))
+        initial=pop_option('fullauto-depth-start')
+        pop_option('fullauto-final-checks')
+        audit=pop_option('fullauto-final-audit') or 'off'
+        a.extend(['--fullauto-depth-search','on','--fullauto-depth-max',str(limit),
+                  '--fullauto-final-checks','on','--fullauto-final-audit',audit])
         counts=prior.get('counts_per_seed')
         if isinstance(counts,list) and counts and isinstance(counts[0],int) and counts[0]>0 and not counts[0]&(counts[0]-1):
             if info['support']['fullauto-initial'] and not any(k in a for k in ('--fullauto-initial','--fullauto_initial','--adaptive-config')):
                 a.extend(['--fullauto-initial',str(counts[0])])
-        depth=prior.get('target_depth')
-        if isinstance(depth,int) and 1<=depth<=28 and info['support']['fullauto-depth-start']:
-            if not any(k in a for k in ('--max-reflections','-n','--fullauto-depth-start','--fullauto_depth_start','--adaptive-config')):
-                a.extend(['--fullauto-depth-start',str(depth)])
+        depth=int(initial) if initial else None
+        if not reset and isinstance(depth,int) and 1<=depth<limit and info['support']['fullauto-depth-start']:
+            a.extend(['--fullauto-depth-start',str(depth)])
         output=next(k for k in ('--output','-o') if k in a)
         a[a.index(output)+1]='@new_output'
     return dict(mode='window' if window else 'fresh',args=a,percent=p,angles=limits)
@@ -107,7 +130,10 @@ def run_refinement(request, output):
     src=checkpoint_info(request['origin'])
     if not src.get('available') or src['token']!=request['token']:
         raise ValueError('Исходная команда или доступность чекпоинта изменилась.')
-    src['selected']=request['selected']
+    # Legacy requests may lack the verification fields. Read them from the
+    # source checkpoint instead of trusting a missing flag in the saved plan.
+    src['selected']=dict(request['selected'],**{k:v for k,v in src['selected'].items()
+                          if k in ('automatic_depth','depth_selection_fallback','final_checks')})
     plan=refinement_plan(src,request['percent'],request['angles'])
     if plan['mode']!=request['mode']:raise ValueError('Способ досчёта изменился.')
     executable=refinement_executable(request,plan,src['executable'],Path(__file__).resolve().parent)

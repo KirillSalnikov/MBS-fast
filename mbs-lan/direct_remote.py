@@ -22,6 +22,13 @@ def main():
                 r=json.loads(state.read_text())
                 if r['state']=='running':
                     return dict(state='failed',detail='Процесс завершился вне очереди. Проверьте stdout.log.')
+        try:
+            native=json.loads((root/'result'/'fullauto_status.json').read_text())
+            for key in ('target_depth','depth_selection_fallback','automatic_depth','final_checks'):
+                if key in native:
+                    r[key]=native[key]
+        except (OSError,ValueError):
+            pass
         progress=root/'result'/'execution_progress.json'
         if progress.exists():
             try:
