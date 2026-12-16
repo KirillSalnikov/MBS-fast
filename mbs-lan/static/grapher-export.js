@@ -40,8 +40,8 @@ function grapherSnapshot(div, fallbackTitle) {
   const wave = pole ? $('poleWave').value : common('wave');
   const nm = Number(wave)>0 ? Math.round(Number(wave)*1000)+'nm' : '';
   const element = axes.yaxis.title.match(/^(?:M[1-4][1-4]|LDR)(?:\s*\/\s*M11)?/)?.[0];
-  const fileLabel = [pole?'back':common('method'),shape,nm,
-    element?.replace(/\s*\/\s*/, '_over_') || 'matrix'].filter(Boolean).join('_');
+  const fileLabel = [pole?div.dataset.sizeScope:common('method'),shape,nm,
+    element?.replace(/\s*\/\s*/, '_over_') || (pole?$('poleElement').value:'matrix')].filter(Boolean).join('_');
   return {title:fallbackTitle, axes, traces, fileLabel};
 }
 
@@ -75,7 +75,7 @@ for (const button of document.querySelectorAll('[data-grapher-export]')) {
     button.disabled=true;
     try {
       const res=await fetch('/api/exports/grapher',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({kind:pole?'backscatter':'angular',charts,format})});
+        body:JSON.stringify({kind:pole?'size':'angular',charts,format})});
       if (res.status===503) await refreshGrapherFormats();
       if (!res.ok) throw Error((await res.json().catch(()=>({}))).detail || 'Не удалось подготовить проект Grapher.');
       const url=URL.createObjectURL(await res.blob()), link=document.createElement('a');

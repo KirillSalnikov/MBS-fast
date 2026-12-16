@@ -121,3 +121,18 @@ details[open]>.matrixSectionTitle:after,.matrixParameters[open]>summary:after { 
 #addaFilters .opticsFields>small { grid-column:1/-1; }
 
 #addaFilters .opticsFields>label:has(#addaSeries) { grid-column:1/-1; }
+#pole .sectionline { flex-wrap:wrap; gap:8px; }
+#pole .poleExports { justify-content:flex-start; }
+#pole .poleExports button { padding:7px 10px; }
+#poleAngles { display:flex; flex-wrap:wrap; align-items:end; gap:12px; margin:12px 0; }
+#poleAngles>label { width:110px; margin:0; }
+#poleAngles .poleSlider { flex:1 1 200px; }
+#poleRange { padding:0; height:36px; accent-color:#5947aa; cursor:pointer; }
+#poleAngles .poleChecks { margin:0 0 5px; }
+#poleOverlay { align-items:center; border-block:1px solid #e4e8f0; padding:8px 0; }
+#poleRefs { display:contents; }
+#poleStatus { font-variant-numeric:tabular-nums; }
+#pole .sizeOptions { grid-template-columns:repeat(auto-fill,minmax(7rem,1fr)); }
+#pole .muted { margin:6px 0; }
+#polePlot { min-height:440px; }
+@media(max-width:640px){#pole #poleOverlay { display:flex; }#poleAngles .poleSlider { flex-basis:100%; }}

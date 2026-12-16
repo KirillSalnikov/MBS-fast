@@ -35,6 +35,7 @@ import downloads
 import lifecycle_dispatch
 import refinements
 import pole
+import size_series
 import server_settings
 import password_auth
 import particles
@@ -679,6 +680,20 @@ def curves(body:dict):
         except (FileNotFoundError,KeyError,ValueError):
             result[ident]=None
     return Response(orjson.dumps(result,option=orjson.OPT_SERIALIZE_NUMPY),media_type='application/json')
+
+
+@app.get('/api/size-series/catalog')
+def size_catalog():
+    return size_series.catalogue(publications)
+
+
+@app.get('/api/size-series')
+def size_data(shape:str,wave:float,method:str='PO',element:str='M11'):
+    try:
+        data=size_series.series(publications,shape,wave,method,element)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc))
+    return Response(orjson.dumps(data,option=orjson.OPT_SERIALIZE_NUMPY),media_type='application/json')
 
 
 @app.get('/api/backscatter/catalog')

@@ -71,7 +71,7 @@ def clean_trace(value):
 
 
 def valid_charts(payload):
-    require(isinstance(payload,dict) and payload.get('kind') in ('backscatter','angular'), 'Неизвестный график.')
+    require(isinstance(payload,dict) and payload.get('kind') in ('backscatter','angular','size'), 'Неизвестный график.')
     charts=payload.get('charts')
     require(isinstance(charts,list) and 0<len(charts)<=1000, 'Выберите графики для экспорта.')
     figures=[]

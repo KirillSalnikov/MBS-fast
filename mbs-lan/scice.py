@@ -11,6 +11,7 @@ from settings import data_path
 ROOT = data_path('scice')
 FAMILIES = {'column':('Column','L'), 'plate':('Plate','D'), 'bullet':('Bullet','L'),
             'droxtal':('Droxtal','Dmax'), 'arb':('Arbitrary1','Dmax')}
+FAMILIES.update({'arb'+str(i):('Arbitrary'+str(i),'Dmax') for i in (2,3,4)})
 AXES = {'bullet':'L шестигранной части', 'column':'Длина столбика L', 'plate':'Диаметр D',
         'droxtal':'Dmax (диаметр описанной сферы в ScIce)', 'arb':'Dmax'}
 PATTERN = re.compile(r'_complete_lmd([\d.]+)_n([\d.]+)_k([\d.eE+-]+)\.txt$')
@@ -39,7 +40,11 @@ def _rows(shape,wave,n,k,path,mtime):
             m11,m22=float(raw['M11']),float(raw['M22'])
             if not all(map(math.isfinite,(size,m11,m22))) or size<=0:
                 raise ValueError(f'{path.name}, строка {line}')
-            result.append(dict(id=f'{path.stem}:{line}',method='ScIce',shape=shape,mode=None,
+            props = {}
+            for field,key in [('Cext','Cext'),('Qext','Qext'),('S/4','projected_area'),('LR','LR')]:
+                if raw.get(field) and math.isfinite(float(raw[field])):
+                    props[key] = float(raw[field])
+            result.append(dict(xeq=float(raw['xeq']),integrals=props,id=f'{path.stem}:{line}',method='ScIce',shape=shape,mode=None,
                                size=size,size_label=f'{axis} = {size:g} мкм',wave=wave,state='reference',
                                source=path.name,source_row=line,sha256=digest,
                                diameter_um=float(raw['D']) if 'D' in raw else None,

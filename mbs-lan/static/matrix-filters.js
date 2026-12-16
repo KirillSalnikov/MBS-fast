@@ -3,7 +3,7 @@ const opticalMethods=['po','go','adda'];
 const comparisonMethods=['po','go'];
 let sharedShapeComparison=false;
 const sizeChoices=new Map();
-function sizeScope(key){return 'mbs-sizes-v1/'+key+'/'+$(key+'Shape').value}
+function sizeScope(key){return 'mbs-sizes-v1/'+key+'/'+$(key+'Shape').value+(key==='pole'?'/'+$('poleMethod').value:'')}
 function sizeSelection(key){
  const scope=sizeScope(key);
  if(!sizeChoices.has(scope)){
@@ -165,7 +165,7 @@ function methodOptions(key,initial){
 }
 function sizeLabel(key){
  const inputs=$(key+'Sizes').querySelectorAll('input');
- $(key+'SizeLabel').textContent=(key==='adda'?'Размеры ka_eq · ':key==='pole'?'Размеры PO, мкм · ':'Размеры, мкм · ')+[...inputs].filter(x=>x.checked).length+' из '+inputs.length;
+ $(key+'SizeLabel').textContent=(key==='adda'?'Размеры ka_eq · ':key==='pole'&&$('poleMethod').value==='ADDA'?'Размеры ka_eq · ':'Размеры, мкм · ')+[...inputs].filter(x=>x.checked).length+' из '+inputs.length;
 }
 function filteredMethodRows(key){
  let rows=matchField(matchField(methodScope(key),key+'Shape','shape'),key+'Wave','wave');
@@ -192,8 +192,8 @@ function renderSizeList(key,rows){
  if(inputs.length!==sizes.length||sizes.some((v,i)=>inputs[i].value!==String(v))){
   grid.innerHTML=sizes.map(v=>{
    const row=rows.find(r=>r.size===v);
-   const label=key==='adda'?'ka '+fmt(row.xeq,3):v==null?'Без размера':fmt(v,2);
-   return '<label title="'+esc(key==='adda'?row.size_label:v==null?'Размер не указан':String(v)+' мкм')+'"><input type="checkbox" data-size value="'+esc(String(v))+'"><span>'+esc(label)+'</span></label>';
+   const label=key==='pole'&&row.method==='ADDA'?fmt(row.xeq,5):key==='adda'?'ka '+fmt(row.xeq,3):v==null?'Без размера':fmt(v,2);
+   return '<label title="'+esc(key==='adda'||key==='pole'?row.size_label:v==null?'Размер не указан':String(v)+' мкм')+'"><input type="checkbox" data-size value="'+esc(String(v))+'"><span>'+esc(label)+'</span></label>';
   }).join('');
  }
  for(const input of grid.querySelectorAll('input'))input.checked=sizeChecked(key,input.value);
