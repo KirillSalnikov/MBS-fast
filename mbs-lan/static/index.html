@@ -1,6 +1,6 @@
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#161d31"><link rel="icon" href="data:,"><title>MBS-fast · Вычислительная панель</title><link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/matrix.css?v=adda-20261214"><script defer src="/static/app.js"></script><script defer src="/static/inspector.js?v=adda-20261214"></script><script defer src="/static/assembly.js"></script><script defer src="/static/matrix-filters.js"></script><script defer src="/static/refine.js"></script><script defer src="/static/compare.js?v=adda-20261214"></script><script defer src="/static/pole.js"></script><script defer src="/static/reports.js"></script><script defer src="/static/server-settings.js"></script></head>
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#161d31"><link rel="icon" href="data:,"><title>MBS-fast · Вычислительная панель</title><link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/matrix.css?v=adda-20261214"><script defer src="/static/app.js"></script><script defer src="/static/inspector.js?v=adda-20261214"></script><script defer src="/static/assembly.js"></script><script defer src="/static/matrix-filters.js"></script><script defer src="/static/refine.js"></script><script defer src="/static/compare.js?v=adda-20261214"></script><script defer src="/static/pole.js"></script><script defer src="/static/reports.js"></script><script defer src="/static/server-settings.js"></script><script defer src="/static/history.js"></script></head>
 <body><aside><a class="brand" href="#servers"><i class="crystal"></i><span>MBS<span class="light">-fast</span></span></a><div class="navcap">РАБОЧАЯ ОБЛАСТЬ</div><nav>
-<a href="#servers" data-tab="servers"><i>▦</i> Серверы</a><a href="#create" data-tab="create"><i>＋</i> Создание очереди</a><a href="#queue" data-tab="queue"><i>≡</i> Статус очереди</a><a href="#matrix" data-tab="matrix"><i>∿</i> База матриц</a><a href="#pole" data-tab="pole"><i>∿</i> Назад по размерам</a><a href="#report" data-tab="report"><i>▤</i> Отчёты</a><a href="#settings" id="settingsLink" data-tab="settings" hidden><i>⚙</i> Настройки</a></nav><div class="sidefoot"><span class="tinycrystal">◇</span> PO / GO / ADDA</div></aside>
+<a href="#servers" data-tab="servers"><i>▦</i> Серверы</a><a href="#create" data-tab="create"><i>＋</i> Создание очереди</a><a href="#queue" data-tab="queue"><i>≡</i> Статус очереди</a><a href="#history" data-tab="history"><i>◷</i> История</a><a href="#matrix" data-tab="matrix"><i>∿</i> База матриц</a><a href="#pole" data-tab="pole"><i>∿</i> Назад по размерам</a><a href="#report" data-tab="report"><i>▤</i> Отчёты</a><a href="#settings" id="settingsLink" data-tab="settings" hidden><i>⚙</i> Настройки</a></nav><div class="sidefoot"><span class="tinycrystal">◇</span> PO / GO / ADDA</div></aside>
 <main><header><div><div class="crumb">MBS-fast <span>/</span> <b id="crumb">Серверы</b></div><h1 id="heading">Состояние серверов</h1></div><div class="actions"><button id="account" class="secondary">Гость · Войти</button><button id="refresh" class="secondary">↻ &nbsp; Обновить</button></div></header><p id="notice" role="status" hidden></p>
 <section id="servers"><div id="summary" class="stats"></div><div class="sectionline"><h2>Вычислительные узлы</h2><span class="muted" id="sampletime"></span></div><div id="nodes" class="nodegrid"></div></section>
 <section id="settings" hidden>
@@ -32,7 +32,7 @@
 <option value="go">Геометрическая оптика · CPU</option>
 <option value="adda">ADDA · MPI</option>
 </select></label>
-<label id="threadBox" hidden><span id="threadLabel">Потоков на задачу</span><input id="threads" type="number" step="1" min="1" value="8" required></label>
+<label id="threadBox" hidden><span id="threadLabel">Потоков на задачу</span><input id="threads" type="number" step="1" min="1" required></label>
 </div><small id="executionNote"></small>
 <div id="goControls" hidden>
 <div class="fields">
@@ -58,6 +58,31 @@
 <div class="actions"><button type="button" id="preview" class="secondary">Проверить параметры</button></div>
 <article id="plan" hidden><h2 id="planTitle">План запуска</h2><p id="planStatus" role="status"></p><small>Разверните размер, чтобы изменить команду. Можно добавлять и менять расчётные флаги. Программу, геометрию, симметрию, оптические параметры, потоки и пути задаёт форма. Команды оболочки запрещены. Изменение формы сбрасывает правки.</small><div id="planItems"></div><div class="actions"><button id="submitQueue" type="submit" class="primary" disabled>Создать очередь</button></div></article></form></section>
 <section id="queue" hidden><article><div class="sectionline"><h2>Задачи</h2><span class="muted" id="qcount"></span></div><div class="queueAccess" id="queueAccess"><span>Для изменения порядка и снятия ожидающих задач войдите как администратор.</span> <button type="button" class="secondary" id="queueLogin">Войти</button></div><div class="filters"><label>Статус<select id="qstate"><option value="active">Текущие и ожидающие</option><option value="">Все статусы</option><option value="running">В работе</option><option value="waiting">Ожидают запуска</option><option value="converged">Сошлись</option><option value="failed">С ошибкой</option><option value="transferred">Перенесены на другой сервер</option></select></label><label>Сервер<select id="qhost"><option value="">Все серверы</option></select></label><label>Поиск<input id="qsearch" placeholder="Форма, размер, сервер, версия"></label></div><div class="scrolltable"><table><thead><tr><th>Расчёт</th><th>Сервер / GPU</th><th>Сборка MBS-fast</th><th>Состояние и очередь</th><th>Время расчёта</th><th>Ошибка</th><th>Раунд</th><th title="Базовый уровень, затем поправки в порядке глубины. Значения приведены на один независимый набор.">Ориентации на набор</th><th>n / φ</th></tr></thead><tbody id="qrows"></tbody></table></div><div id="qpages" class="pager"></div></article></section>
+<section id="history" hidden>
+<article>
+<div class="sectionline historyTitle"><h2>Запуски</h2><span class="muted" id="historyCount" role="status">Загрузка…</span></div>
+<div class="filters" id="historyFilters">
+<label>Поиск<input type="search" id="historyQuery" placeholder="Серия, частица, размер, ID"></label>
+<label>Метод<select id="historyMethod"></select></label>
+<label>Сервер<select id="historyHost"></select></label>
+<label>Статус<select id="historyState"></select></label>
+<label>Файлы<select id="historyArchive"></select></label>
+<button class="secondary" type="button" id="historyReset">Сбросить</button>
+</div>
+<div class="historyTools">
+<div id="historyScope"></div>
+<button type="button" class="secondary" id="historyLogin">Войти для выгрузки</button>
+<div id="historyExports" hidden>
+<button type="button" class="secondary" data-export="csv">Таблица CSV</button>
+<button type="button" class="primary" data-export="zip">Скачать ZIP</button>
+</div></div>
+<div class="scrolltable"><table><thead><tr>
+<th><input id="historyAll" type="checkbox" aria-label="Выбрать все отфильтрованные запуски"></th>
+<th>Запуск</th><th>Расчёт</th><th>Сервер</th><th>Состояние</th><th>Время</th><th>Файлы</th>
+</tr></thead><tbody id="historyRows"></tbody></table></div>
+<div id="historyPages" class="pager"></div>
+<small>ZIP содержит сводку и сохранённые результаты. Для активных задач и запусков без полученных файлов доступны записи истории. Параметры и журналы входят в архив администратора.</small>
+</article></section>
 <section id="matrix" hidden aria-label="База матриц">
   <div class="matrixWorkspace">
     <details id="matrixFiltersPanel" open>

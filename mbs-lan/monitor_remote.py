@@ -84,7 +84,7 @@ jobs = []
 for name, rec in s.get('jobs', {}).items():
     meta = manifest.get(name, {})
     a = rec.get('fullauto') or {}
-    row = dict(id=name,queue_position=positions.get(name), reason=rec.get('reason'),output=rec.get('output'), state=rec.get('state'), gpu=rec.get('gpu'),
+    row = dict(id=name,queue_position=positions.get(name), reason=rec.get('reason'),output=rec.get('output'), state=rec.get('state'), gpu=rec.get('gpu'), threads=rec.get('threads'),
                shape=meta.get('shape'), particle_name=meta.get('particle_name'),size=meta.get('size_um'), wave=meta.get('wavelength_um'),
                started=rec.get('started'), finished=rec.get('finished'), revision=rec.get('binary_commit'),
                error=a.get('combined_error95'), n=a.get('target_depth'), phi=a.get('phi'),

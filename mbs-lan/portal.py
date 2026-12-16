@@ -11,13 +11,16 @@ import re
 import shlex
 import sqlite3
 import threading
+import tempfile
 import time
 import uuid
 
+from starlette.background import BackgroundTask
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import monitor
+import run_history
 import calculation
 import direct
 import completion_report
@@ -80,6 +83,7 @@ with connect() as db:
 
 
 publications = Publications(connect,fleet)
+history = run_history.RunHistory(connect,STATE)
 
 
 def checked(request):
@@ -237,6 +241,7 @@ def delivery(h):
 @asynccontextmanager
 async def lifespan(app):
     threading.Thread(target=fleet.loop,daemon=True).start()
+    threading.Thread(target=history.loop,args=(queue,),daemon=True).start()
     threading.Thread(target=publications.periodic,daemon=True).start()
     for h in monitor.HOSTS:
         threading.Thread(target=delivery,args=(h,),daemon=True).start()
@@ -254,11 +259,11 @@ async def local_only(req,call_next):
     allowed=allowed_hosts()
     if host not in allowed or (req.method=='POST' and req.headers.get('origin') not in (None,'http://'+host,'https://'+host)):
         return JSONResponse({'detail':'Источник запроса не разрешён.'},status_code=403)
-    if req.method=='POST' and (not req.headers.get('content-length','0').isdigit() or int(req.headers.get('content-length','0'))>{'/api/preview':2**20, '/api/submit':2**20, '/api/particles':particles.MAX_BYTES, '/api/exports/grapher':grapher_export.MAX_BODY_BYTES, '/api/matrix-series/export':SERIES_REQUEST_BYTES}.get(req.url.path,65536) or req.headers.get('transfer-encoding')):
+    if req.method=='POST' and (not req.headers.get('content-length','0').isdigit() or int(req.headers.get('content-length','0'))>{'/api/history/export':2**20, '/api/preview':2**20, '/api/submit':2**20, '/api/particles':particles.MAX_BYTES, '/api/exports/grapher':grapher_export.MAX_BODY_BYTES, '/api/matrix-series/export':SERIES_REQUEST_BYTES}.get(req.url.path,65536) or req.headers.get('transfer-encoding')):
         return JSONResponse({'detail':'Слишком большой запрос.'},status_code=413)
     response=await call_next(req)
     response.headers['X-Content-Type-Options']='nosniff'
-    response.headers['Referrer-Policy']='no-referrer'
+    response.headers['Referrer-Policy']='same-origin' if req.url.path=='/' else 'no-referrer'
     response.headers['X-Frame-Options']='DENY'
     response.headers['Cache-Control']='no-store' if req.url.path.startswith('/api') else 'no-cache'
     return response
@@ -397,6 +402,61 @@ def queue():
         elif edit['state']=='cancelled' and job['state'] in WAITING_STATES:
             job['state']='cancelled'
     return list(native.values())
+
+
+@app.get('/api/history')
+def history_list():
+    history.sync(queue)
+    return history.records()
+
+
+@app.get('/api/history/{key}/download')
+def history_download(key:str,request:Request):
+    checked(request)
+    rows=history.records({key})
+    if not rows:
+        raise HTTPException(404,'Запуск не найден.')
+    row=rows[0]
+    if row['archive']=='pending':
+        history.save(row)
+        rows=history.records({key})
+    if rows and rows[0]['archive'] in ('ready','partial'):
+        return FileResponse(history.path(key),media_type='application/zip',
+                            filename='mbs_'+row['method']+'_'+key+'.zip')
+    if row['archive']=='pending':
+        raise HTTPException(503,'Итоговые файлы ещё не получены. Повторите позже.')
+    return history_package(rows)
+
+
+def history_package(rows):
+    with tempfile.NamedTemporaryFile(dir=history.folder,suffix='.zip',delete=False) as out:
+        path=Path(out.name)
+        try:
+            history.export(rows,out)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+    return FileResponse(path,media_type='application/zip',filename='mbs_history.zip',
+                        background=BackgroundTask(path.unlink))
+
+
+@app.post('/api/history/export')
+async def history_export(request:Request):
+    from urllib.parse import parse_qs
+    from starlette.concurrency import run_in_threadpool
+    checked(request)
+    fields=parse_qs((await request.body()).decode('ascii','replace'))
+    keys=set(fields.get('key',[]))
+    kind=fields.get('format',[''])[0]
+    if not keys or kind not in ('csv','zip'):
+        raise HTTPException(422,'Выберите запуски и формат.')
+    rows=await run_in_threadpool(history.records,keys)
+    if len(rows)!=len(keys):
+        raise HTTPException(409,'Данные обновились. Обновите список запусков.')
+    if kind=='csv':
+        return Response(run_history.csv_data(rows),media_type='text/csv',
+                        headers={'Content-Disposition':'attachment; filename="mbs_history.csv"'})
+    return await run_in_threadpool(history_package,rows)
 
 
 @app.get('/api/stopped')

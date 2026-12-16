@@ -3,7 +3,7 @@ const $=id=>document.getElementById(id);
 const esc=x=>String(x??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 const fmt=(x,d=1)=>x!=null&&Number.isFinite(+x)?(+x).toLocaleString('ru-RU',{maximumFractionDigits:d}):'—';
 const clock=x=>x?new Date(x*1000).toLocaleTimeString('ru-RU'):'—';
-const names={servers:'Состояние серверов',create:'Создание очереди',queue:'Статус очереди',matrix:'База данных матриц',pole:'Назад по размерам',report:'Отчёты по расчётам',settings:'Настройки серверов'};
+const names={servers:'Состояние серверов',create:'Создание очереди',queue:'Статус очереди',history:'История запусков',matrix:'База данных матриц',pole:'Назад по размерам',report:'Отчёты по расчётам',settings:'Настройки серверов'};
 const states={running:'В работе',queued:'В очереди сервера',waiting:'Ожидает передачи',pending:'Сохранена на сайте',submitted:'Передана серверу',converged:'Сошлась',failed:'Ошибка',incomplete:'Не завершена',stopped:'Остановлена',cancelled:'Снята с очереди',transferred:'Перенесена',unavailable:'Нет связи',invalid:'Ошибка параметров',conflict:'Конфликт',final:'Итог',intermediate:'Промежуточная',pilot:'Пилотная',reference:'Архив GO',archived:'Архивная'};
 const shapes={uploaded:'Частица из файла',arb:'Арбитрари 1',arbitrary:'Произвольная',bullet:'Буллит',column:'Столбик',bullet_rosette:'Буллет-розета',droxtal:'Дроксталл'};
 let tab,hosts=[],schema,queue=[],catalog=[],shownMatrix,chartSerial=0,page=0,requestId=null,lastBody='',matrixLoaded=false,formInit=false,plotLib;
@@ -43,7 +43,35 @@ const op=new Set(['wavelength_um','ri_real','ri_imag']);
 putFields('optics',schema.fields.filter(f=>op.has(f.key)),'opt');const angle=new Set(['theta_min','theta_max']);putFields('angleFields',schema.fields.filter(f=>angle.has(f.key)),'par');putFields('params',schema.fields.filter(f=>!op.has(f.key)&&!angle.has(f.key)&&f.key!=='size_um'),'par');putFields('advanced',schema.advanced||[],'adv');
 $('preset').innerHTML=option('','Ввести вручную')+(schema.waves||[]).map((w,i)=>({w,i})).sort((a,b)=>a.w.wavelength_um-b.w.wavelength_um).map(({w,i})=>option(i,'Лёд · λ '+fmt(w.wavelength_um,3)+' мкм')).join('');
 $('outputPaths').innerHTML=hosts.map(h=>'<label data-path-host="'+esc(h.host)+'">'+esc(h.host)+'<input id="path-'+esc(h.host)+'" aria-label="Папка результатов на '+esc(h.host)+'" value="'+esc(h.default_output_parent)+'" placeholder="'+esc(h.default_output_parent)+'" spellcheck="false"></label>').join('');
-function syncPaths(){for(const row of $('outputPaths').children)row.hidden=true;for(const box of $('hostpick').querySelectorAll('input')){$('path-'+box.value).parentElement.hidden=!box.checked}}
+function syncPaths(event){
+ const previous=new Map();
+ if(event)for(const el of document.querySelectorAll('#execution [data-threads-host]:enabled')){
+   previous.set(el.dataset.threadsHost,el.value);
+ }
+ const selected=[...$('hostpick').querySelectorAll('input:checked')].map(box=>box.value);
+ for(const row of $('outputPaths').children)row.hidden=!selected.includes(row.dataset.pathHost);
+ const mode=$('method').value;
+ const box=$('threadBox'),first=$('threads');
+ for(const el of document.querySelectorAll('#execution .extraThreads'))el.remove();
+ box.hidden=first.disabled=mode==='cuda'||!selected.length;
+ if(first.disabled)return;
+ const label=mode==='adda'?'MPI-процессов':'Потоков';
+ let last=box;
+ selected.forEach((name,index)=>{
+   const cap=Math.max(1,Number(hosts.find(h=>h.host===name)?.threads)||1);
+   const id=index?'threads-'+name:'threads';
+   if(index){
+     const extra=document.createElement('label');
+     extra.className='extraThreads';
+     extra.innerHTML='<span></span><input type="number" step="1" min="1" required>';
+     last.after(extra);last=extra;
+   }
+   last.querySelector('span').textContent=label+' · '+name+' (до '+cap+')';
+   const field=last.querySelector('input');
+   field.id=id;field.dataset.threadsHost=name;field.max=cap;
+   field.value=previous.get(name)??Math.max(1,Math.floor(cap/2));
+ });
+}
 const tolerances={go:'3',po:$('par-tolerance_percent').value};
 let currentTolerance='po';
 function updateGoRange(){
@@ -85,6 +113,7 @@ function refreshMethod(){
  $('threadBox').hidden=mode==='cuda';$('threads').disabled=mode==='cuda';
  $('threadLabel').textContent=adda?'MPI-процессов на задачу':'Потоков на задачу';
  $('executionNote').textContent=mode==='cuda'?'Потоки CUDA назначает штатный диспетчер GPU. Для ручного выбора потоков используйте режим CPU.':adda?'Один поток на MPI-процесс. Число процессов задаётся для каждого выбранного сервера.':mode==='go'?'GO fullauto · 3% по умолчанию. Углы контроля и углы выходной матрицы задаются раздельно.':'Потоки OpenMP задаются для каждой задачи.';
+ if(mode!=='cuda')$('executionNote').textContent+=' При выборе сервера подставляется половина доступных потоков. Значение можно изменить.';
  $('addaControls').hidden=!adda;$('dpl').disabled=!adda;$('averaging').disabled=!adda;
  $('jmax').disabled=!adda||$('averaging').value!=='avg';
  $('mbsFields').hidden=adda;$('mbsFlags').hidden=adda;
@@ -137,7 +166,7 @@ const sizes=$('sizes').value.trim().split(/[;\s]+/).filter(Boolean).map(x=>{cons
 const selected=[...$('hostpick').querySelectorAll(':checked')].map(x=>x.value);
 const mode=$('method').value;
 const go=mode==='go'?{go_control:$('goControl').value,go_step:readGoStep(),go_min:Number($('goMin').value),go_max:Number($('goMax').value)}:{};
-return {...go,method:mode==='cuda'?'po':mode,backend:mode==='cuda'?'cuda':'cpu',threads:Number($('threads').value),dpl:Number($('dpl').value),jmax:Number($('jmax').value),average:$('averaging').value==='avg',priority:$('priority').value,output_parents:Object.fromEntries(selected.map(h=>[h,$('path-'+h).value.trim()||$('path-'+h).placeholder])),name:$('batchname').value.trim(),params:p,hosts:selected,sizes,size_mode:$('sizeMode').value,size_min:$('smin').value,size_max:$('smax').value,size_step:$('sstep').value}}
+return {...go,method:mode==='cuda'?'po':mode,backend:mode==='cuda'?'cuda':'cpu',threads_by_host:Object.fromEntries([...document.querySelectorAll('#execution [data-threads-host]:enabled')].map(el=>[el.dataset.threadsHost,Number(el.value)])),dpl:Number($('dpl').value),jmax:Number($('jmax').value),average:$('averaging').value==='avg',priority:$('priority').value,output_parents:Object.fromEntries(selected.map(h=>[h,$('path-'+h).value.trim()||$('path-'+h).placeholder])),name:$('batchname').value.trim(),params:p,hosts:selected,sizes,size_mode:$('sizeMode').value,size_min:$('smin').value,size_max:$('smax').value,size_step:$('sstep').value}}
 let planRows=[], approvedPlan=null, planVersion=0, submitting=false;
 function updatePlanActions(){
  $('submitQueue').disabled=!isAdmin||!approvedPlan||submitting;
@@ -366,12 +395,12 @@ async function downloadSource(kind){
  finally{if(shownMatrix===m)button.disabled=false}
 }
 $('nativeDat').onclick=()=>downloadSource('matrix');$('runLog').onclick=()=>downloadSource('log');
-async function switchTab(){const [id,routeHost,routeJob]=location.hash.slice(1).split('/');tab=Object.hasOwn(names,id)&&(id!=='settings'||isAdmin)?id:'servers';Object.keys(names).forEach(k=>$(k).hidden=k!==tab);for(const a of document.querySelectorAll('[data-tab]')){a.classList.toggle('active',a.dataset.tab===tab);if(a.dataset.tab===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}$('heading').textContent=names[tab];$('crumb').textContent=({servers:'Серверы',create:'Параметры запуска',queue:'Очередь',matrix:'Матрицы',pole:'Обратное рассеяние',report:'Отчёты',settings:'Настройки'})[tab];notice('');if(tab==='settings')await openServerSettings();if(tab==='queue'){
+async function switchTab(){const [id,routeHost,routeJob]=location.hash.slice(1).split('/');tab=Object.hasOwn(names,id)&&(id!=='settings'||isAdmin)?id:'servers';Object.keys(names).forEach(k=>$(k).hidden=k!==tab);for(const a of document.querySelectorAll('[data-tab]')){a.classList.toggle('active',a.dataset.tab===tab);if(a.dataset.tab===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}$('heading').textContent=names[tab];$('crumb').textContent=({servers:'Серверы',create:'Параметры запуска',queue:'Очередь',history:'История',matrix:'Матрицы',pole:'Обратное рассеяние',report:'Отчёты',settings:'Настройки'})[tab];notice('');if(tab==='history')await runLogView.load();if(tab==='settings')await openServerSettings();if(tab==='queue'){
  await queues();
  if(routeHost&&routeJob){const id=decodeURIComponent(routeJob);const j=queue.find(x=>x.host===routeHost&&x.id===id);
  if(j)await inspectJob(routeHost,id,(shapes[j.shape]||j.shape)+' · '+fmt(j.size,3)+' мкм');else notice('Эта задача отсутствует в последнем снимке очереди.')}
  }if(tab==='create'&&resumeView&&isAdmin)await loadStopped();if(tab==='pole')await openPole();if(tab==='report')await renderReport();if(tab==='matrix'){if(!matrixLoaded)await loadCatalog();else if(window.Plotly){const visible=$('plot').hidden?[...$('multiPlots').querySelectorAll('.singlePlot')]:[$('plot')];for(const graph of visible)if(graph.data)await Plotly.Plots.resize(graph)}}}
-$('refresh').onclick=guarded(async()=>{const b=$('refresh');b.disabled=true;try{if(tab==='settings'){await openServerSettings(true);return}if(tab==='pole'){await openPole();return}if(tab==='matrix'){const r=await api('matrices/refresh',{});await loadCatalog();notice(r.message||'Каталог обновлён.');if(r.busy)watchSync()}else{await api('refresh',{});if(tab==='report')await renderReport();await servers();if(tab==='queue')await queues();notice('Опрос запущен. Показания обновляются по мере ответа серверов.');setTimeout(guarded(async()=>{await servers();if(tab==='queue')await queues();if(tab==='report')await renderReport()}),1700)}}finally{b.disabled=false}});
+$('refresh').onclick=guarded(async()=>{const b=$('refresh');b.disabled=true;try{if(tab==='history'){await runLogView.load();return}if(tab==='settings'){await openServerSettings(true);return}if(tab==='pole'){await openPole();return}if(tab==='matrix'){const r=await api('matrices/refresh',{});await loadCatalog();notice(r.message||'Каталог обновлён.');if(r.busy)watchSync()}else{await api('refresh',{});if(tab==='report')await renderReport();await servers();if(tab==='queue')await queues();notice('Опрос запущен. Показания обновляются по мере ответа серверов.');setTimeout(guarded(async()=>{await servers();if(tab==='queue')await queues();if(tab==='report')await renderReport()}),1700)}}finally{b.disabled=false}});
 $('shape').onchange=shapeFields;$('sizeMode').onchange=()=>{updateSizeMode();saveSizeDraft()};
 for(const id of sizeFields)$(id).addEventListener('input',saveSizeDraft);
 restoreSizeDraft();
@@ -395,7 +424,7 @@ $('form').onsubmit=guarded(async e=>{
 });
 let uploadedFile=null,fileGeneration=0,isAdmin=false;
 $('queueLogin').onclick=()=>openLogin();
-function setAdmin(value){isAdmin=value;$('settingsLink').hidden=!value;
+function setAdmin(value){isAdmin=value;if(tab==='history')runLogView.draw();$('settingsLink').hidden=!value;
  if(!value){clearServerSettings();if(location.hash==='#settings')location.replace('#servers')}
  else if(location.hash==='#settings'&&tab!=='settings'){guarded(switchTab)()}$('createViews').hidden=!value;if(!value)setCreateView(false);$('queueAccess').hidden=value;if(tab==='queue')drawQueue();$('account').textContent=value?'Администратор · Выйти':'Гость · Войти';updatePlanActions();$('particleFile').disabled=!value;$('submitQueue').title=value?'':'Для запуска войдите как администратор'}
 function openLogin(){$('loginError').textContent='';$('key').value='';if(!$('auth').open)$('auth').showModal();$('key').focus()}
@@ -426,7 +455,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  guarded(async()=>setAdmin((await api('session')).admin))();guarded(switchTab)();guarded(servers)();guarded(async()=>{schema=await api('schema');initForm()})();
 });
 let pollPending=false;
-setInterval(guarded(async()=>{if(document.hidden||pollPending)return;pollPending=true;try{if(tab==='create'&&resumeView&&isAdmin)await loadStopped();if(tab==='report')await renderReport();else if(tab==='matrix'){const s=await api('sync');if(s.finished&&s.finished!==lastCatalogSync){lastCatalogSync=s.finished;await loadCatalog()}}else if(tab==='servers'||tab==='queue'){await servers();if(tab==='queue')await queues()}}finally{pollPending=false}}),10000);
+setInterval(guarded(async()=>{if(document.hidden||pollPending)return;pollPending=true;try{if(tab==='history'){await runLogView.load();return}if(tab==='create'&&resumeView&&isAdmin)await loadStopped();if(tab==='report')await renderReport();else if(tab==='matrix'){const s=await api('sync');if(s.finished&&s.finished!==lastCatalogSync){lastCatalogSync=s.finished;await loadCatalog()}}else if(tab==='servers'||tab==='queue'){await servers();if(tab==='queue')await queues()}}finally{pollPending=false}}),10000);
 
 let syncTimer,lastCatalogSync;
 function watchSync(){clearTimeout(syncTimer);syncTimer=setTimeout(guarded(async()=>{const s=await api('sync');if(s.busy){watchSync();return}if(tab==='matrix'){await loadCatalog();notice('Сбор завершён. Обновлено матриц: '+s.saved+'. Ошибок чтения: '+s.failed+'.')}else matrixLoaded=false}),3500)}

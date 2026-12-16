@@ -163,7 +163,10 @@ def prepare(body,p,host,sample,geom,output,edited):
             del p['_argv'][i:i+2]
         return shlex.join(final)
     cap=int(sample.get('threads') or node.get('threads') or 1)
-    threads=integer(body.get('threads',1),1,cap,'Потоки на '+host)
+    per_host=body.get('threads_by_host',{})
+    if not isinstance(per_host,dict) or set(per_host)-set(body.get('hosts',[])):
+        raise ValueError('Проверьте серверы для выбора потоков.')
+    threads=integer(per_host.get(host,body.get('threads',max(1,cap//2))),1,cap,'Потоки на '+host)
     run=dict(method=method,threads=threads,symmetry=[beta,gamma])
     if method=='adda':
         import mesh_io
