@@ -1,7 +1,7 @@
 // Kept separate from production sample identities. A parent with a larger N
 // can reuse an earlier fast, balanced, or off child only for the SAME profile.
 // Pointers refer to stable entries of the sampling index. The first matching
-// part owns a direction. Parts share an orientation interval, never weight.
+// part owns a direction. Only complete dyadic intervals can be combined.
 struct CutoffWindow {
     std::vector<const Job*> parts;
     explicit operator bool()const{return !parts.empty();}
@@ -46,6 +46,9 @@ CutoffWeights CutoffWindowWeights(const std::vector<std::string>& cmd,const std:
         out[row++]={{a,b}};
     }
     Require(row==angles.size(),"missing signed control weights");return out;
+}
+static std::string MixedNativeHalf(const Job& j){
+    return Hash(j.identity+" exact mixed native first half v1");
 }
 CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<std::string>& cmd){
     const auto original=CutoffWindowPhysics(cmd);
@@ -147,7 +150,9 @@ CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<st
         target.inputAngles.size()>256||candidates.empty())return {};
     const bool allowComplete=2LL*count==target.count&&count>=64&&coherent&&!go&&
         !depthSharing&&(!target.hasControls||sharedMeans)&&CanGrowCutoffQuarter(target,cmd);
-    if(candidates.size()<2&&!allowComplete)return {};
+    const bool allowHalf=4LL*count==target.count&&count>=128&&ShareCutoffSlices()&&
+        CanGrowCutoffQuarter(target,cmd);
+    if(candidates.size()<2&&!allowComplete&&!allowHalf)return {};
     CutoffWindow covered;
     const size_t maxParts=automaticJoinedRosette&&StagedCutoff()&&target.inputAngles.size()<=128?128:32;
     auto remaining=target.inputAngles;
@@ -170,11 +175,20 @@ CutoffWindow CutoffWindowSource(const Job& target,int count,const std::vector<st
         return false;
     };
     if(append(candidates))return covered;
-    // A verified half is always first. Do not mix a quarter with a half:
-    // their integral source windows would overlap. A complete source, on
-    // the other hand, is already one exact representative of the integral.
+    // A verified half is always first in a twofold growth. A complete
+    // source already represents the integral over the whole interval.
     if(allowComplete&&!covered.parts.empty()&&
        append(SamplingCandidates(target.count,target.seed,target.depth,target.offset)))return covered;
+    // Some rows grew directly to N/2, others only have N/4. The nested
+    // commit below builds a common first half before adding the last half.
+    // A flat provenance list here would count the second quarter twice.
+    if(allowHalf&&!covered.parts.empty()){
+        // A usable completed half would have matched the preceding N/2
+        // lookup. Never overwrite an incompatible or unindexed receipt.
+        const auto half=MixedNativeHalf(target);
+        if(!cache.count(half)&&!Exists(root+"/jobs/c"+half+"/complete.txt")&&
+           append(SamplingCandidates(target.count/2,target.seed,target.depth,target.offset)))return covered;
+    }
     return {};
 }
 Job CutoffWindowRows(const Job& source,const std::vector<double>& x){
@@ -301,8 +315,9 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
     for(const Job* p:parts)
         Require(p->hasControls==j.hasControls&&p->pairedDepth==j.pairedDepth&&p->offset==j.offset&&
                 p->seed==j.seed&&p->depth==j.depth&&p->executionHash==j.executionHash&&
-                (p->count==(extend?prefix.count:j.count)||(extend&&!quarter&&!j.pairedDepth&&
-                    p->count==j.count&&CanGrowCutoffQuarter(j,g.command))),"incompatible native cutoff prefix");
+                (p->count==(extend?prefix.count:j.count)||(extend&&!j.pairedDepth&&
+                    p->count==(quarter?j.count/2:j.count)&&CanGrowCutoffQuarter(j,g.command))),
+                "incompatible native cutoff prefix");
     auto checkWindow=[&](const Job& part,int n){
         Require(n>0&&part.count==n&&part.offset==j.offset+n&&part.depth==j.depth&&
                 part.pairedDepth==j.pairedDepth&&part.seed==j.seed&&part.executionHash==j.executionHash&&
@@ -320,6 +335,35 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
         checkWindow(*quarter,prefix.count);
     }else if(extend)Require(prefix.count*2LL==j.count,"invalid twofold cutoff growth");
     if(extend)checkWindow(*suffix,j.count/2);
+    if(quarter&&parts.back()->count==j.count/2){
+        // A first-half estimate is a normal two-window union: retain the
+        // existing N/2 rows and add [N/4,N/2) only to the shorter estimates.
+        // Its own complete marker lets recovery reuse it even between the
+        // two commits. IntegralReader always sees a disjoint cover at each
+        // level of the dependency graph, including on older controllers.
+        Require(ShareCutoffSlices()&&j.count>=512&&parts.size()>1&&
+                std::all_of(parts.begin(),parts.end(),[&](const Job* p){
+                    return p->count==prefix.count||p->count==j.count/2;}),
+                "invalid mixed native cutoff prefixes");
+        Job half=j;half.count/=2;
+        half.identity=MixedNativeHalf(j);
+        half.folder=root+"/jobs/c"+half.identity;
+        half.data=half.folder+"/result/result.dat";
+        half.summary=half.folder+"/result/result_analytic_facets.tsv";
+        auto cmd=g.command;
+        const auto n=std::find(cmd.begin(),cmd.end(),"--sobol-seed");
+        const auto out=std::find(cmd.begin(),cmd.end(),"--output");
+        Require(n!=cmd.end()&&cmd.end()-n>=3&&out!=cmd.end()&&cmd.end()-out>=2&&
+                n[1]==Number(j.count)&&out[1]==j.folder+"/result","invalid mixed prefix replay command");
+        n[1]=Number(half.count);out[1]=half.folder+"/result";
+        Require(!cache.count(half.identity)&&!Exists(half.folder+"/complete.txt"),
+                "mixed native half already present outside the validated sampling index");
+        const auto joined=CommitCutoffGrowth({half,g.prefix,cmd,0},quarter);
+        Log("cutoff_mixed_prefix","{\"depth\":"+Number(j.depth)+",\"seed\":"+Number(j.seed)+
+            ",\"count\":"+Number(j.count)+",\"rows\":"+Number(j.inputAngles.size())+
+            ",\"saved_native_orientations\":"+Number(prefix.count)+"}");
+        return CommitCutoffGrowth({j,{{&joined}},g.command,0},suffix);
+    }
     auto meanAt=[&](int depth){
         const auto view=[&](const Job& src){return CutoffWindowRows(depth==j.depth?src:LowerView(src,depth),j.inputAngles);};
         std::vector<bool> complete(j.inputAngles.size(),false);

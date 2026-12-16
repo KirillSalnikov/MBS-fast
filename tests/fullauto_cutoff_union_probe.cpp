@@ -153,6 +153,65 @@ static std::string StopAfterSecondQuarter(Engine& e,const std::vector<double>& x
     }
     throw std::runtime_error("missing durable second quarter");
 }
+// One target crosses an N/4 grid and a different N/2 grid. A second
+// quarter must never be added to a row which already contains it.
+static void CheckMixedPrefixes(const std::string& path,const std::string& binary,bool cv,bool stop){
+    ArgPP args;RunConfig config;
+    auto init=[&](Engine& e,const std::string& location){
+        ConfigureUnion(e,location,binary,cv);e.depthSharing=false;
+    };
+    const std::vector<double> x{12.5,90,170};
+    Engine e(args,config),direct(args,config);
+    init(e,path+"/cached");init(direct,path+"/fresh");
+    const auto quarter=e.DirectStage(512,e.seeds.data(),1,8,{0,12.5,90}).front();
+    const auto half=e.DirectStage(1024,e.seeds.data(),1,8,{170,175}).front();
+    std::string durable,marker;
+    if(stop){
+        Engine partial(args,config);init(partial,e.root);partial.WarmCache();
+        durable=StopAfterSecondQuarter(partial,x);marker=Read(durable+"/complete.txt");
+    }
+    Engine resume(args,config);init(resume,e.root);resume.WarmCache();
+    resume.dispatchThreads=direct.dispatchThreads=2;
+    const auto joined=resume.DirectStage(2048,resume.seeds.data(),1,8,x).front();
+    const auto reference=direct.DirectStage(2048,direct.seeds.data(),1,8,x).front();
+    CompareWindow(joined,reference);
+    const auto parts=Parts(joined);
+    Require(parts.size()==2,"mixed growth lacks two disjoint halves");
+    IntegralReader ir;
+    const auto a=ir.Sampling(parts[0]),b=ir.Sampling(parts[1]);
+    Require(a.count==1024&&a.offset==0&&b.count==1024&&b.offset==1024,"wrong half coverage");
+    std::istringstream first(Read(parts[0]+"/angular_sources.tsv"));
+    std::vector<std::string> folders;std::string folder,hash;
+    while(first>>folder>>hash){
+        Require(hash==FileHash(folder+"/complete.txt"),"wrong nested source receipt");
+        folders.push_back(folder);
+    }
+    Require(folders.size()==3&&folders[0]==FastChild(quarter)&&folders[1]==FastChild(half)&&
+            ir.Sampling(folders[2]).offset==512&&ir.Sampling(folders[2]).count==512,
+            "mixed prefix did not reuse both grids");
+    if(stop)Require(folders[2]==durable&&Read(durable+"/complete.txt")==marker,
+                    "lost durable second quarter");
+    if(stop){
+        // Simulate exit after the half is durable but before publishing
+        // the growth and the corrected parent. An indexed missing marker
+        // is corruption, so drop the two uncommitted journal entries too.
+        const auto fast=FastChild(joined);
+        for(const auto& parent:{joined.folder,fast})
+            Require(!std::remove((parent+"/complete.txt").c_str()),"remove test completion");
+        DropUncommittedJournalJobs(e.root,{joined.folder,fast});
+    }
+    Engine check(args,config);init(check,e.root);check.WarmCache();check.forbidNativeWork=true;
+    const auto repeated=check.DirectStage(2048,check.seeds.data(),1,8,x).front();
+    Require(repeated.matrix==joined.matrix,"mixed native result changed after resume");
+    CompareWindow(repeated,reference);
+    const auto file=folders[1]+"/complete.txt";
+    Atomic(file,Read(file)+"changed");
+    bool rejected=false;
+    try{std::set<std::string> seen;ValidateStoredJob(joined.folder,seen);}
+    catch(const std::exception&){rejected=true;}
+    Require(rejected,"changed half accepted in nested prefix");
+    std::cout<<"mixed prefixes controls="<<cv<<" interrupted="<<stop<<" verified\n";
+}
 // Only paths rebuilt for the joint grid may vary on the worker command.
 static void CheckSliceGuards(const std::string& path,const std::string& binary){
     ArgPP args;RunConfig config;Engine e(args,config);
@@ -523,6 +582,11 @@ static void CheckPrefixCompanion(const std::string& path,const std::string& bina
 }
 int main(int argc,char** argv){
     try{
+        if(argc==4&&std::string(argv[1])=="--mixed-prefixes"){
+            for(bool cv:{false,true})for(bool stop:{false,true})
+                CheckMixedPrefixes(std::string(argv[2])+"/"+Number(cv)+Number(stop),argv[3],cv,stop);
+            return 0;
+        }
         if(argc==4&&std::string(argv[1])=="--prefix-companion"){
             for(bool cv:{false,true})CheckPrefixCompanion(std::string(argv[2])+"/"+Number(cv),argv[3],cv);
             return 0;
@@ -543,6 +607,8 @@ int main(int argc,char** argv){
         }
         Require(argc==3,"OUTPUT BINARY");
         CheckWindowReceipt(std::string(argv[1])+"/receipts");
+        for(bool cv:{false,true})
+            CheckMixedPrefixes(std::string(argv[1])+"/mixed"+Number(cv),argv[2],cv,true);
         CheckPrefixCompanion(std::string(argv[1])+"/companion",argv[2],true);
         CheckSliceGuards(std::string(argv[1])+"/guards",argv[2]);
         for(bool cv:{false,true})
