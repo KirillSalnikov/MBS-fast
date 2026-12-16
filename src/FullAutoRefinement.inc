@@ -89,8 +89,18 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
     auto values=WeightedLevels(data,evaluated,weights);
     const auto slope=data.slopeDelta.find(query);
     const bool pairedSlope=slope!=data.slopeDelta.end()&&reason=="interpolated_output"&&observedCounts.empty();
-    if(pairedSlope)for(size_t s=0;s<8;++s)for(int j=0;j<16;++j)
-        values[0][s][0][j]+=slope->second[s][j];
+    if(pairedSlope){
+        if(data.slopeLevels.empty()){
+            for(size_t s=0;s<8;++s)for(int j=0;j<16;++j)values[0][s][0][j]+=slope->second[s][j];
+        }else{
+            Require(data.slopeLevels.size()==values.size(),"curve correction depth mismatch");
+            for(size_t l=0;l<values.size();++l){
+                const auto at=data.slopeLevels[l].find(query);
+                if(at==data.slopeLevels[l].end())continue;
+                for(size_t s=0;s<8;++s)for(int j=0;j<16;++j)values[l][s][0][j]+=at->second[s][j];
+            }
+        }
+    }
     if(!observedCounts.empty()){
         Require(observedCounts.size()==depths.size(),"audit refinement budget level mismatch");
         for(auto& level:values)for(auto& seed:level)seed[0].fill(0);

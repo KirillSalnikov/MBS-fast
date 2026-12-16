@@ -6,12 +6,20 @@ bool MatchedSlopePolicy(const Engine& e){
            e.incremental&&e.balancedCorrection&&e.cutoffPolicy=="staged-trace"&&
            !e.finalAudit&&e.seeds.size()==8;
 }
+bool UniformSlopePolicy(const Engine& e){
+    return !e.go&&e.coherent&&e.config.useGpu&&!e.nonconvexGeometry&&
+           !e.controls&&e.local&&e.incremental&&e.angularCache&&!e.finalAudit&&
+           e.thetaPhi.empty()&&e.seeds.size()==8&&e.selectedCutoff=="off"&&
+           e.balancedCorrection&&(e.cutoffPolicy=="staged"||e.cutoffPolicy=="staged-trace");
+}
 std::string SlopeSamplingField(const Engine& e){
+    if(UniformSlopePolicy(e))return ",\"slope_sampling\":\"paired-curvature-v1\"";
     return MatchedSlopePolicy(e)?",\"slope_sampling\":\"paired-base-prefix-v1\"":"";
 }
 bool SameSlopeSampling(const Engine& e,const std::string& json){
     const bool paired=json.find("\"slope_sampling\":\"paired-base-prefix-v1\"")!=std::string::npos;
-    return paired==MatchedSlopePolicy(e);
+    const bool uniform=json.find("\"slope_sampling\":\"paired-curvature-v1\"")!=std::string::npos;
+    return paired==MatchedSlopePolicy(e)&&uniform==UniformSlopePolicy(e);
 }
 
 struct MatchedSlopePlan {

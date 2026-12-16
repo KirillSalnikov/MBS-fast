@@ -37,15 +37,21 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
     if(separatePhi){ResidualPhiScope scope(e,true);AdditionalWork residualWork(e,e.seeds.data());
         residualForecast=residualWork.Forecast(AuditRequests(e,depths,*residualCounts,ids,knots));}
     auto computePrice=[&](const Budgets& counts,bool packets){
-        if(separatePhi){auto result=work.Forecast(BudgetRequests(e,depths,counts,ids));
+        if(!knots.empty()&&!residualCounts)
+            return work.Forecast(AuditRequests(e,depths,counts,ids,knots),packets);
+        auto requests=BudgetRequests(e,depths,counts,ids);
+        const auto reused=work.RemoveCachedProductionPairs(requests);
+        if(separatePhi){auto result=work.Forecast(requests);
+            result.reusedDepthPairs=reused;
             result.seconds+=residualForecast.seconds;result.jobs+=residualForecast.jobs;result.measuredWidthJobs+=residualForecast.measuredWidthJobs;
             result.coveredScrambles+=residualForecast.coveredScrambles;
             result.profiled=result.profiled&&residualForecast.profiled;return result;}
         if(residualCounts&&!knots.empty()){
-            auto requests=BudgetRequests(e,depths,counts,ids);
             const auto residual=AuditRequests(e,depths,*residualCounts,ids,knots);
-            requests.insert(requests.end(),residual.begin(),residual.end());return work.Forecast(requests,packets,matchTeam);}
-        return work.Forecast(knots.empty()?BudgetRequests(e,depths,counts,ids):AuditRequests(e,depths,counts,ids,knots),packets);};
+            requests.insert(requests.end(),residual.begin(),residual.end());}
+        auto result=work.Forecast(requests,packets,!knots.empty()&&matchTeam);
+        result.reusedDepthPairs=reused;
+        return result;};
     auto estimate=[&](const Budgets& counts){return computePrice(counts,false);};
     const bool observe=e.unknownRoundFeedback&&!e.go&&e.executionRound>=0&&RoundPhysicalGpus(e)==1;
     if(observe)e.FinishTimedCohort(Seconds());
@@ -71,9 +77,10 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         for(size_t id:ids){
             for(size_t l=0;l<current.size();++l)if(proposed[l][id]>current[l][id]){++growing;break;}
         }
-        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v16\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
+        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v17\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
             +",\"producer_team_jobs\":"+Number(original.teamJobs)
+            +",\"production_depth_pairs_cached\":"+Number(original.reusedDepthPairs)
             +",\"producer_team_discount_seconds\":"+Number(original.teamSaving)
             +",\"physical_gpus\":"+Number(RoundPhysicalGpus(e))+",\"selected_growing_rows\":"+Number(growing)
             +",\"covered_base_scrambles\":"+Number(original.coveredScrambles)
@@ -562,7 +569,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             e.unknownRound.workerSeconds=e.nativeWorkerSeconds;e.unknownRound.nativeBlocks=e.nativeCommitted;
         }
     }
-    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v16\",\"applied\":"+std::string(accepted?"true":"false")
+    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v17\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
@@ -573,6 +580,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"native_jobs_priced_from_measured_widths\":"+Number(accepted?forecast.measuredWidthJobs:original.measuredWidthJobs)
         +",\"native_jobs_priced_from_packet_rates\":"+Number(accepted?forecast.packetRateJobs:0)
         +",\"producer_team_jobs\":"+Number(accepted?forecast.teamJobs:original.teamJobs)
+        +",\"production_depth_pairs_cached\":"+Number(accepted?forecast.reusedDepthPairs:original.reusedDepthPairs)
         +",\"producer_team_discount_seconds\":"+Number(accepted?forecast.teamSaving:original.teamSaving)
         +",\"covered_base_scrambles\":"+Number(accepted?forecast.coveredScrambles:original.coveredScrambles)
         +",\"trace_pack_required_only\":"+(tracePack.requiredOnly?"true":"false")

@@ -3,7 +3,7 @@
 struct WorkForecast {
     double seconds=0,packetSaving=0;
     double teamSaving=0,teamAfterPacket=0;
-    size_t teamJobs=0,teamPacketJobs=0;
+    size_t teamJobs=0,teamPacketJobs=0,reusedDepthPairs=0;
     size_t jobs=0,measuredWidthJobs=0,packetRateJobs=0,coveredScrambles=0;
     bool profiled=true,packetRates=false;
     // Unknown work still prevents a whole-round time estimate. Retain
@@ -732,6 +732,26 @@ public:
         // Phi-specific planners are created during the original quote.
         for(const auto& work:phiWork)if(work.second&&work.second->HasPacketRates())return true;
         return false;
+    }
+    // EvaluateUniformBudget skips a whole paired production group when
+    // CompleteCachedPrefix succeeds for both depths. For a cached upper
+    // and lower result the original jobs need not have run as a pair.
+    // Use the same exact lookup via Covered's bounded index. Never remove
+    // individual rows of a partially covered request: SharedStage still
+    // runs the original pair in that case. Two rows can include padding.
+    size_t RemoveCachedProductionPairs(std::vector<Engine::WorkRequest>& requests){
+        if(ignoreCoverage||!e.config.useGpu||!e.local||!e.QueueEnabled()||
+           !e.depthSharing||!e.angularCache||(e.controls&&!e.sharedMeans)||
+           !e.thetaPhi.empty()||e.go||!e.coherent)return 0;
+        const auto before=requests.size();
+        requests.erase(std::remove_if(requests.begin(),requests.end(),[&](const Engine::WorkRequest& r){
+            if(!r.pairedDepth||r.offset||r.count<=0||r.angles.size()<=2)return false;
+            for(unsigned seed:seeds)for(double q:r.angles)
+                if(!Covered(r.count,0,r.depth,0,seed,q)||
+                   !Covered(r.count,0,r.pairedDepth,0,seed,q))return false;
+            return true;
+        }),requests.end());
+        return before-requests.size();
     }
     int CompletePrefix(int maximum,int depth,int paired,double angle){
         if(!uniformPhi&&!e.thetaPhi.empty()){

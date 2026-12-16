@@ -9,9 +9,12 @@ using SlopeSamples=std::array<Mueller,8>;
 struct AdaptiveData {
     std::vector<Samples> levels;std::vector<std::vector<double>> costs;std::vector<double> analytic;std::string sources;
     std::map<double,SlopeSamples> slopeDelta;
+    // Paired curvature can act on more than one depth difference.
+    std::vector<std::map<double,SlopeSamples>> slopeLevels;
     std::string slopeReceipt,probeReceipt;
 };
 #include "FullAutoMatchedSlopes.inc"
+#include "FullAutoUniformSlopes.inc"
 std::vector<int> AdaptiveDepths(const Engine& e){
     std::vector<int> depths;for(int d:{std::max(1,e.target-4),std::max(1,e.target-2),e.target})if(depths.empty()||depths.back()!=d)depths.push_back(d);return depths;
 }
@@ -217,7 +220,8 @@ std::string ProductionOutputIdentity(const Engine& e,const AdaptiveState& state)
 }
 std::string SlopeSourceIdentity(const AdaptiveData& data){
     std::string key;
-    if(!data.slopeReceipt.empty())key+="\npaired-base-slopes-v1 "+Hash(data.slopeReceipt);
+    if(!data.slopeReceipt.empty())
+        key+=(data.slopeLevels.empty()?"\npaired-base-slopes-v1 ":"\npaired-curvature-v1 ")+Hash(data.slopeReceipt);
     if(!data.probeReceipt.empty())key+="\npaired-output-checks-v1 "+Hash(data.probeReceipt);
     return key;
 }
@@ -409,7 +413,7 @@ InterpolationResult InterpolateBudget(const Engine& e,const std::vector<size_t>&
     return result;
 }
 #include "FullAutoAngleBatch.inc"
-InterpolationResult CommonPrefixInterpolationImpl(Engine& e,const AdaptiveState& state,const std::vector<int>& depths,const std::vector<size_t>& evaluated,const unsigned* seeds,bool mergeWork=false,size_t angleCap=0){
+InterpolationResult CommonPrefixInterpolationImpl(Engine& e,const AdaptiveState& state,const std::vector<int>& depths,const std::vector<size_t>& evaluated,const unsigned* seeds,bool mergeWork=false,size_t angleCap=0,UniformSlopePrefix* prefix=nullptr){
     InterpolationResult result;result.errors.assign(evaluated.size(),0);result.matrixErrors.resize(evaluated.size());result.ratioErrors.resize(evaluated.size());const size_t width=std::min(size_t(4),state.knots.size());
     InitInterpolationNoise(result,evaluated.size());
     const auto groups=FullAutoAuditPlan::Stencils(state.knots,state.counts,evaluated);
@@ -489,6 +493,10 @@ InterpolationResult CommonPrefixInterpolationImpl(Engine& e,const AdaptiveState&
                 result.errors[positions[r]]=std::max(result.errors[positions[r]],error);}
         }
         std::istringstream records(stage.sources);std::string line;while(std::getline(records,line))sources<<groupNumber<<' '<<line<<'\n';
+        if(prefix&&groups.size()==1&&ids==evaluated){
+            prefix->sources=Hash(stage.sources);
+            prefix->levels=std::move(stage.levels);
+        }
         for(size_t id:ids){budgets<<groupNumber<<','<<Number(e.theta[id]);for(const auto& level:ns)budgets<<','<<level[id];budgets<<'\n';}++groupNumber;
     }
     for(size_t r=0;r<evaluated.size();++r){result.maximum=std::max(result.maximum,result.errors[r]);if(result.errors[r]>e.interpolation)result.bad.push_back(evaluated[r]);}
@@ -496,7 +504,7 @@ InterpolationResult CommonPrefixInterpolationImpl(Engine& e,const AdaptiveState&
     Atomic(e.root+"/interpolation_"+label+"_sources.tsv",sources.str());Atomic(e.root+"/interpolation_"+label+"_budgets.csv",budgets.str());return result;
 }
 
-InterpolationResult CommonPrefixInterpolation(Engine& e,const AdaptiveState& state,const std::vector<int>& depths,const std::vector<size_t>& evaluated,const unsigned* seeds){
+InterpolationResult CommonPrefixInterpolation(Engine& e,const AdaptiveState& state,const std::vector<int>& depths,const std::vector<size_t>& evaluated,const unsigned* seeds,UniformSlopePrefix* prefix=nullptr){
     const bool ownResidual=!state.interpolationCounts.empty();
     const size_t productionRules=e.thetaPhi.size();ResidualPhiScope phiScope(e,ownResidual);
     if(ownResidual){
@@ -520,7 +528,7 @@ InterpolationResult CommonPrefixInterpolation(Engine& e,const AdaptiveState& sta
     e.Log("interpolation_batch_plan","{\"merge_native_stencils\":"+std::string(merge?"true":"false")
         +",\"angle_batch_cap\":"+Number(angleCap)+",\"evaluated_theta\":"+Number(evaluated.size())
         +",\"stencil_prefixes_unchanged\":true,\"production_counts_unchanged\":true}");
-    auto result=CommonPrefixInterpolationImpl(e,state,depths,evaluated,seeds,merge,angleCap);
+    auto result=CommonPrefixInterpolationImpl(e,state,depths,evaluated,seeds,merge,angleCap,prefix);
     e.Log("interpolation_source_validation","{\"checked_nodes\":"+Number(shared.checked-checked)
         +",\"reused_compound_graphs\":"+Number(shared.reused-reused)+",\"graph_cache_bytes\":"+Number(shared.compounds.Bytes())
         +",\"graph_cache_limit_bytes\":"+Number(shared.compounds.Limit())+",\"verification_seconds\":"+Number(Seconds()-start)
@@ -921,9 +929,11 @@ int RunAdaptive(Engine& e){
         bool common=!allDirect&&(!state.interpolationCounts.empty()||(e.local&&VaryingBudgets(state.counts,ids)));
         const std::string mode="{\"all_theta_direct\":"+std::string(allDirect?"true":"false")+",\"common_prefix\":"+std::string(common?"true":"false");
         e.Record(e.root+"/interpolation_production_mode.json",mode+"}");
+        UniformSlopePrefix curvature;
         if(common){AdaptiveState residualState=state;
+            const bool pair=curvature.Prepare(e,ids,state.counts,state.interpolationCounts,state.interpolationPhi);
             if(!state.interpolationCounts.empty())residualState.counts=state.interpolationCounts;
-            auto checked=CommonPrefixInterpolation(e,residualState,depths,ids,e.seeds.data());CopyInterpolationCheck(interp,checked);}
+            auto checked=CommonPrefixInterpolation(e,residualState,depths,ids,e.seeds.data(),pair?&curvature:nullptr);CopyInterpolationCheck(interp,checked);}
         e.SetExecutionPhase("cached_prefix_validation",state.round);
         const auto geometryCounts=state.counts;const auto geometrySources=stage.sources;
         if(CheckCachedLevelPrefixes(e,depths,state,stage,ids,true)){
@@ -953,6 +963,8 @@ int RunAdaptive(Engine& e){
         // and its own eight-replica intervals, never the paired residual.
         if(common&&!allDirect)
             MatchProductionSlopes(e,state.knots,ids,state.counts.front(),depths.front(),stage,interp.output);
+        if(common&&!allDirect&&!curvature.levels.empty())
+            curvature.Apply(e,state.knots,ids,state.counts,depths,stage,interp.output);
         bool positive=true;for(const auto& m:Mean(interp.output))positive=positive&&m[0]>0;
 
         Statistics output;if(positive)output=Estimate(interp.output);double outputCI=positive?StatisticalError(e,output):1e100;

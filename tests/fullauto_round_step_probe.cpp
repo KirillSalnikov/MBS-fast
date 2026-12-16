@@ -1616,10 +1616,55 @@ void MeasuredCutoffPartition(const std::string& root,const std::string& path){
 
 }
 #include "fullauto_matched_slopes_probe.inc"
+#include "fullauto_uniform_slopes_probe.inc"
 #include "fullauto_output_checks_probe.inc"
+static void CachedProductionPairs(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.go=false;e.coherent=true;e.depthSharing=true;e.forbidNativeWork=true;
+    const std::vector<size_t> ids{0,1,2,3,4,5};
+    const auto x=Angles(e.theta,ids);
+    const Budgets b(2,std::vector<int>(e.theta.size(),256));
+    int serial=0;
+    auto add=[&](int depth,unsigned seed,const std::vector<double>& rows,int offset){
+        Job j;e.SetSampling(j,256,seed,depth,rows,false);j.offset=offset;
+        j.identity="index"+Number(++serial);j.folder=root+"/"+j.identity;
+        e.CacheJob(j);
+    };
+    for(unsigned seed:e.seeds)for(int depth:{12,14}){
+        add(depth,seed,{x[0],x[1],x[2]},0);
+        add(depth,seed,{x[3],x[4],x[5]},depth==12&&seed==e.seeds.back()?256:0);
+    }
+    auto test=[&](bool ready,bool ignore=false){
+        auto requests=BudgetRequests(e,{12,14},b,ids);
+        Require(requests.size()==2&&requests.back().pairedDepth==12,"bad paired fixture");
+        for(size_t budget:{size_t(0),size_t(8192)}){
+            auto copy=requests;AdditionalWork work(e,e.seeds.data(),ignore,false,false,budget);
+            Require(work.RemoveCachedProductionPairs(copy)==size_t(ready)&&
+                    copy.size()==2-size_t(ready)&&!copy.front().pairedDepth,"wrong depth reuse");
+            auto pair=requests.back();
+            if(ready){
+                auto tail=pair;tail.offset=256;auto shortPair=pair;shortPair.angles.resize(2);
+                std::vector<Engine::WorkRequest> defer{tail,shortPair};
+                Require(!work.RemoveCachedProductionPairs(defer),"offset or padded pair erased");
+                Require(work.Forecast(copy).jobs==0,"cached levels priced twice");
+            }
+        }
+    };
+    test(false);
+    add(12,e.seeds.back(),{x[3],x[4]},0);
+    test(false);
+    add(12,e.seeds.back(),{x[4],x[5]},0);
+    test(true);test(false,true);
+    e.thetaPhi[3]=16;test(false);e.thetaPhi.clear();
+    e.controls=true;e.sharedMeans=false;test(false);e.controls=false;
+    e.phi=2;test(false);e.phi=1;
+    e.workQueuePolicy="off";test(false);
+}
 int main(int argc,char** argv){try{
     Require(argc==2||argc==3,"OUTPUT [rosette timings]");const std::string root=argv[1];
     CheckMatchedSlopes(root+"/paired_slopes");
+    CheckUniformSlopes(root+"/uniform_slopes");
+    CachedProductionPairs(root+"/cached_production_pairs");
     QuarterBaseTraces(root+"/quarter_base");
     CheckOutputAngles(root+"/output_checks");
     Run(root+"/wide",280,false,true);Run(root+"/paired",280,true,true);
