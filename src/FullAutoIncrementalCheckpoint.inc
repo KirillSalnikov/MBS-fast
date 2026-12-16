@@ -14,6 +14,7 @@ private:
         else for(const auto& item:entries)visit(item.first,Row(item.second));
     }
 #include "FullAutoCheckpointClone.inc"
+#include "FullAutoCheckpointBacking.inc"
 public:
     struct CheckpointBytes {uint64_t written=0,reused=0,cloned=0;bool compacted=false;const char* deferredReason=nullptr;};
     CheckpointBytes SnapshotIncremental(const std::string& path,const std::string& metadata){
@@ -103,6 +104,7 @@ public:
             // hot, dirty working set. Cloning it can serialize writeback and
             // cold destination reads before the first generation is durable.
             const auto clones=append||!previous.serial?ClonePlan():CloneLiveRanges(fd,temp.data());
+            PendingBacking pending(*this,fd,append?path.c_str():temp.data(),append,st);
             const uint64_t begin=append?previous.end:clones.end;
             cost.cloned=clones.shared;
             // Overwrite any abandoned tail from the last committed boundary; trim it once the
@@ -149,7 +151,9 @@ public:
                 }
                 manifest.Text(relative);manifest.Number(r.directory?1:0);manifest.Number(r.generation);
                 manifest.Number(r.size);manifest.Number(r.digest);manifest.Number(where);
+                pending.Stage(key,r,where);
             });
+            pending.Check();
             if(append){while(left)advance();prior.Finish();}
             Require(next==uint64_t(index),"checkpoint payload length changed");
             manifest.Finish();
@@ -165,6 +169,7 @@ public:
                 Require(ftruncate(fd,end)==0,"cannot trim interrupted checkpoint tail");
             }
             Require(fstat(fd,&st)==0,"cannot identify new checkpoint");RememberCheckpoint(st,h);
+            pending.Commit(h);
             ++snapshots;cost.written=h.end-(append?previous.end:start)-cost.cloned+48;return cost;
         }catch(...){if(!append)::unlink(temp.data());throw;}
     }

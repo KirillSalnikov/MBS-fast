@@ -36,7 +36,7 @@ struct ClonePlan {
 ClonePlan CloneLiveRanges(int fd,const char* path){
     ClonePlan plan;
 #if defined(__linux__) && defined(BTRFS_IOC_CLONE_RANGE)
-    if(spill<0||liveSpill<(64ULL<<20)||!fileCount||
+    if(backing.fd>=0||spill<0||liveSpill<(64ULL<<20)||!fileCount||
        fileCount>std::min<size_t>(limit/32,32ULL<<20)/sizeof(ClonePlan::Range)||
        !BtrfsOutput(path)||BtrfsMetadataTight(fd))return plan;
     auto& ranges=plan.ranges;

@@ -25,7 +25,10 @@ void ConfigureMemoryStorage(){
     const size_t storeBytes=size_t(mib)*1024*1024;
     // Move a large path catalogue out before it crowds hot matrix payloads out.
     // This is a split of the existing limit, not additional RAM.
-    memoryStore.reset(new FullAutoMemoryStore::Store(root,storeBytes,root,storeBytes>=16*1024*1024?storeBytes/4:0));
+    // controller.lock is held for this engine's entire lifetime. Only the
+    // append-only V2 snapshot can back the working set on local ext filesystems.
+    memoryStore.reset(new FullAutoMemoryStore::Store(root,storeBytes,root,storeBytes>=16*1024*1024?storeBytes/4:0,
+                       checkpointInterval>0&&FullAutoMemoryStore::ExtOutput(root)));
     std::vector<std::pair<std::string,std::string>> ownedInputs;
     if(!marked){for(const auto& arg:base)if(memoryStore->Owns(arg)){
         struct stat st{};if(stat(arg.c_str(),&st)==0&&S_ISREG(st.st_mode)){
@@ -56,6 +59,8 @@ std::string MemoryStorageReport()const{
         +",\"metadata_catalog_trigger_bytes\":"+Number(s.metadataLimitBytes)
         +",\"resident_bytes\":"+Number(s.residentBytes)+",\"metadata_bytes\":"+Number(s.metadataBytes)
         +",\"spill_bytes\":"+Number(s.spillBytes)+",\"spill_read_bytes\":"+Number(s.spillReadBytes)
+        +",\"checkpoint_backed_bytes\":"+Number(s.checkpointBackedBytes)
+        +",\"restore_backed_bytes\":"+Number(s.restoreBackedBytes)+",\"checkpoint_backing_changes\":"+Number(s.backingChanges)
         +",\"snapshot_spill_read_bytes\":"+Number(s.snapshotReadBytes)
         +",\"working_spill_read_bytes\":"+Number(s.spillReadBytes-s.snapshotReadBytes)
         +",\"spill_write_bytes\":"+Number(s.spillWriteBytes)+",\"restore_reflink_payload_bytes\":"+Number(s.restoreClonedBytes)+",\"virtual_files\":"+Number(s.files)
