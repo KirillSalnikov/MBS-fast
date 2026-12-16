@@ -34,6 +34,7 @@ def test_direct_guard_is_computed_but_interpolated_in_output():
     assert (d['total'],d['computed'],d['without_direct']) == (3,2,1)
     assert (d['direct'],d['interpolated'],d['controls']) == (1,2,1)
     assert d['levels']==[[32,64],[8,8]] and d['seeds']==2 and d['phi']==[4,8]
+    assert d['medians_per_seed']==[48,8] and d['budget_rows']==2
     assert d['worst']=={'theta':90,'error':.04}
     assert d['integrals']=={'Cext':1,'full_angular_coverage':0}
     assert (d['round'],d['n'],d['error'])==(8,10,.04)
@@ -64,6 +65,7 @@ def test_go_separate_poles_are_not_extra_angles():
                    ''.join(f'finite_bin,{a},512,8,4096,12\n' for a in [0,90,180])+
                    'forward_delta,0,512,8,4096,12\nbackward_delta,180,512,8,4096,12\n'})
     assert d['computed']==d['direct']==d['budget_rows']==3 and d['interpolated']==0
+    assert d['medians_per_seed']==[512]
     assert d['n']==12
     assert d['go_control']==[5,175] and d['seeds']==8 and d['levels']==[[512,512]]
 
@@ -75,3 +77,11 @@ def test_adda_counts_integrand_evaluations_separately():
     assert d['computed']==2 and d['direct']==2 and d['interpolated']==0
     assert d['average_converged'] and d['evaluations']==30 and d['integrals']=={'Cext':3.2}
     assert d['dpl']==20.25 and d['dipoles']==2176 and d['alpha_steps']==32
+
+
+def test_median_uses_actual_angles_not_midrange_or_uncomputed_zeroes():
+    data='theta_deg,N_level0,N_level1\n180,128,64\n0,16,8\n90,32,8\n'
+    d=summary({'result/mueller_fullauto.dat':MATRIX,'result/orientation_budget.csv':data})
+    assert d['levels']==[[16,128],[8,64]] and d['medians_per_seed']==[32,8]
+    d=summary({**NATIVE,'result/orientation_budget.csv':data})
+    assert 'medians_per_seed' not in d and 'levels' not in d

@@ -104,23 +104,28 @@ const runLogView=(()=>{
    return '<div class="integralgrid runMetrics">'+items.filter(([,v])=>v!=null&&v!=='—').map(([k,v])=>
      '<div><small>'+esc(k)+'</small><strong>'+esc(v)+'</strong></div>').join('')+'</div>';
  }
- function orientationTable(d,row){
-   if(row.method==='adda')return '<h3>Диполи и ориентации ADDA</h3>'+factsList({
-     'Вычислений частицы (β, γ)':d.evaluations,'Число шагов α':d.alpha_steps,'Усреднение сошлось':yesNo(d.average_converged),
-     'Диполей на длину волны (DPL)':d.dpl,'Всего диполей':d.dipoles,'Итераций решателя':d.iterations});
+ function orientations(row,d){
+   if(row.method==='adda')return {tile:d.evaluations==null?'':metrics([['Ориентации β, γ',fmt(d.evaluations,0)]]),
+     details:'<h3>Диполи и ориентации ADDA</h3>'+factsList({
+       'Вычислений частицы (β, γ)':d.evaluations,'Число шагов α':d.alpha_steps,'Усреднение сошлось':yesNo(d.average_converged),
+       'Диполей на длину волны (DPL)':d.dpl,'Всего диполей':d.dipoles,'Итераций решателя':d.iterations})};
    const peaks=d.peak_counts??(d.accepted?null:row.counts);
-   const levels=d.levels||peaks?.map(x=>[x,x]);
-   if(!levels?.length)return '<p class="hint">Число ориентаций не сохранено.</p>';
-   const seeds=d.seeds;
-   const body=levels.map((limits,i)=>{
-     const label=i?'Поправка '+i:'Базовый';
-     return '<tr><td>'+label+'</td><td>'+range(limits)+'</td>'+
-       (seeds?'<td>'+range(limits.map(n=>n*seeds))+'</td>':'')+'</tr>';
-   }).join('');
-   return '<h3>Ориентации N на один угол θ</h3><div class="scrolltable"><table class="runLevels"><thead><tr><th>Уровень</th><th>'+
-     (d.levels?'На набор':'Максимум на набор')+'</th>'+(seeds?'<th>За '+fmt(seeds,0)+' наборов</th>':'')+
-     '</tr></thead><tbody>'+body+'</tbody></table></div>'+
-     (d.levels?.some(([lo,hi])=>lo!==hi)?'<small>Показаны минимум и максимум по рассчитанным углам. На разных углах число ориентаций различается.</small>':'');
+   const levels=d.levels||peaks?.map(x=>[null,x]);
+   if(!levels?.length)return {tile:'',details:'<p class="hint">Число ориентаций не сохранено.</p>'};
+   const factor=d.seeds||1;
+   const scope=d.seeds?'за '+fmt(d.seeds,0)+' наборов':'на один набор';
+   const stats=levels.map(([lo,hi],i)=>[lo,d.medians_per_seed?.[i],hi]);
+   const total=x=>x==null?'—':fmt(x*factor,1);
+   const labels=['Минимум','Медиана','Максимум'];
+   const tile='<div class="orientationTile"><b>Ориентации N на угол</b><small>Базовый уровень · '+scope+'</small>'+
+      '<div>'+stats[0].map((x,i)=>'<div><small>'+labels[i]+'</small><strong>'+total(x)+'</strong></div>').join('')+'</div></div>';
+   const body=stats.map((values,i)=>'<tr><td>'+(i?'Поправка '+i:'Базовый')+'</td>'+
+     values.map(x=>'<td>'+total(x)+(d.seeds&&x!=null?'<small>'+fmt(x,1)+'</small>':'')+'</td>').join('')+'</tr>').join('');
+   const details='<h3>Ориентации N по уровням</h3><div class="scrolltable"><table class="runLevels"><thead><tr><th>Уровень</th>'+
+     labels.map(k=>'<th>'+k+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table></div>'+
+     '<small>'+(d.seeds?'Верхнее число в каждой ячейке — '+scope+', нижнее — на один набор. ':'Значения на один набор. ')+
+     (d.budget_rows?'Статистика по рассчитанным углам ('+fmt(d.budget_rows,0)+'), включая контрольные.':'Сохранены только максимумы по уровням.')+'</small>';
+   return {tile,details};
  }
  function renderSummary(row,d){
    const saved=hasMatrix(row),done=row.state==='converged';
@@ -130,21 +135,23 @@ const runLogView=(()=>{
    const n=d.n??(d.accepted?null:row.n);
    let html='<div class="sectionline"><h3>'+title+'</h3>'+
      (saved&&d.total?'<a class="historyGet" href="/api/history/'+row.key+'/final" download="parameters_'+row.key+'.json">↓ Параметры JSON</a>':'')+'</div>';
-   html+=metrics([['Ошибка',percent(d.error??row.error)],['Допуск',target],['Глубина n',row.method==='adda'?null:n],
-     [d.phi?'Азимуты φ':'Максимум φ',phi],['Раунд',d.round??row.round],['Время',duration(row.elapsed_seconds)]]);
+   const orientation=orientations(row,d);
+   html+='<div class="runHeadline">'+orientation.tile+metrics([['Ошибка',percent(d.error??row.error)],['Допуск',target],['Глубина n',row.method==='adda'?null:n],
+     [d.phi?'Азимуты φ':'Максимум φ',phi],['Время',duration(row.elapsed_seconds)]])+'</div>';
    if(d.depth_selection_fallback)html+='<p class="warn">Достигнут предел глубины. Точность по глубине не подтверждена.</p>';
    if(d.total){
      html+='<h3>Углы θ · '+range(d.theta,7)+'°</h3>'+
-       metrics([['Всего в матрице',fmt(d.total,0)],['Рассчитано напрямую',fmt(d.computed,0)],['Без прямого расчёта',fmt(d.without_direct,0)]]);
+       metrics([['Всего углов',fmt(d.total,0)],['Рассчитано, включая контроль',fmt(d.computed,0)],['Без прямого расчёта',fmt(d.without_direct,0)]]);
      if(d.direct!=null){
+       if(d.controls)html+='<p class="hint">Рассчитано <b>'+fmt(d.computed,0)+'</b> = <b>'+fmt(d.direct,0)+'</b> опорных + <b>'+fmt(d.controls,0)+'</b> контрольных. На контрольных углах решатель проверяет точность интерполяции и записывает в матрицу интерполированные значения.</p>';
        html+='<div class="angleSources"><div aria-hidden="true"><span style="width:'+100*d.direct/d.total+'%"></span></div>'+
-         '<span>Прямых значений в матрице <b>'+fmt(d.direct,0)+'</b></span><span>Интерполировано <b>'+fmt(d.interpolated,0)+'</b></span></div>';
-       if(d.controls)html+='<p class="hint">Из рассчитанных углов <b>'+fmt(d.controls,0)+'</b> использованы для контроля. В этих строках матрицы записаны интерполированные значения.</p>';
+         '<span>В матрице напрямую <b>'+fmt(d.direct,0)+'</b></span><span>Интерполировано <b>'+fmt(d.interpolated,0)+'</b>'+
+         (d.controls?' = '+fmt(d.without_direct,0)+' + '+fmt(d.controls,0)+' контрольных':'')+'</span></div>';
      }else html+='<p class="hint">В архиве нет полной разметки строк. Точное число интерполированных значений в матрице неизвестно.</p>';
    }else if(!saved&&row.rows!=null)html+=factsList({'Рассчитано углов θ':row.rows});
-   if(saved||row.counts)html+=orientationTable(d,row);
+   if(saved||row.counts)html+=orientation.details;
    const control=d.go_control||row.go_control;
-   const extra=factsList({'Максимум ошибки в матрице':d.worst?percent(d.worst.error)+' при θ = '+fmt(d.worst.theta,7)+'°':null,
+   const extra=factsList({'Раунд':d.round??row.round,'Максимум ошибки в матрице':d.worst?percent(d.worst.error)+' при θ = '+fmt(d.worst.theta,7)+'°':null,
      'Статистическая ошибка 95 % относительно M11':percent(d.max_pointwise95_scaled_M11),
      'Невязка на контрольных углах 95 %':percent(d.max_guard_residual95_scaled_M11),
      'Подбор глубины':d.automatic_depth==null?null:d.automatic_depth?'Автоматический':'Задана вручную',

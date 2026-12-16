@@ -6,6 +6,7 @@ import json
 import math
 import re
 import zipfile
+from statistics import median
 
 from run_history import result_equal, result_members
 
@@ -86,7 +87,8 @@ def budget(z, angles):
     if not keys:
         return {}
     seen, grid_set = set(), set(angles)
-    limits = {}
+    samples = {k:[] for k in keys}
+    phi = []
     seeds, depths = set(), set()
     for row in reader:
         if row.get('kind') in ('forward_delta', 'backward_delta'):
@@ -99,19 +101,20 @@ def budget(z, angles):
             depths.add(count(row.get('depth')))
         if 'seeds' in fields:
             seeds.add(count(row.get('seeds')))
-        for k in keys + ['phi_points']:
+        for k in keys:
             n = count(row.get(k))
             if n is None:
-                if k in keys:
-                    return {}
-                continue
-            low, high = limits.get(k, (n,n))
-            limits[k] = [min(n,low), max(n,high)]
+                return {}
+            samples[k].append(n)
+        if (points := count(row.get('phi_points'))) is not None:
+            phi.append(points)
     if not seen:
         return {}
-    result = dict(levels=[limits[k] for k in keys], budget_rows=len(seen))
-    if 'phi_points' in limits:
-        result['phi'] = limits['phi_points']
+    result = dict(levels=[[min(ns),max(ns)] for ns in samples.values()],
+                  medians_per_seed=[median(ns) for ns in samples.values()],
+                  budget_rows=len(seen))
+    if phi:
+        result['phi'] = [min(phi),max(phi)]
     if len(depths) == 1:
         result['n'] = depths.pop()
     if len(seeds) == 1:

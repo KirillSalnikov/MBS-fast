@@ -132,6 +132,17 @@ aside{overflow-y:auto}
 #runSummary .paramsList{max-height:none;grid-template-columns:minmax(120px,42%) 1fr}
 .runMetrics{grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr));margin:.4rem 0 .65rem}
 .runMetrics strong{display:block;color:#193859;margin-top:.18rem}
+.runHeadline{display:flex;gap:8px;flex-wrap:wrap;margin:.4rem 0 .65rem}
+.runHeadline .runMetrics{flex:1 1 540px;margin:0;grid-template-columns:repeat(auto-fit,minmax(min(99px,100%),1fr))}
+.runHeadline .runMetrics>div{display:flex;flex-direction:column;justify-content:center;padding-inline:7px}
+.runHeadline .runMetrics strong{font-size:.9rem}
+.orientationTile{flex:1 1 345px;min-width:0;background:#eef7f6;color:#105d5b;border:1px solid #bddcd6;border-radius:7px;padding:9px 12px;font-variant-numeric:tabular-nums}
+.orientationTile>b{display:block;font-size:.95rem}
+.orientationTile small{color:#356866;font-size:.78rem}
+.orientationTile>div{display:flex;justify-content:space-between;gap:5px;margin-top:8px}
+.orientationTile strong{display:block;margin-top:2px;color:#114844}
+#runSummary .runLevels small{display:block;margin-top:.18rem}
+@media(max-width:600px){.orientationTile strong{font-size:.85rem}.orientationTile small{font-size:.72rem}.runHeadline .runMetrics{grid-template-columns:repeat(3,1fr)}.runHeadline .runMetrics>div{padding:7px 4px;min-width:0}.runHeadline .runMetrics strong{font-size:.85rem}}
 .angleSources{display:flex;flex-wrap:wrap;gap:.45rem 1.4rem;font-size:.88rem}
 .angleSources>div{flex-basis:100%;height:7px;background:#d3d9ee;border-radius:4px;overflow:hidden}
 .angleSources>div>span{display:block;height:100%;background:#167f79}
