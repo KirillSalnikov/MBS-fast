@@ -121,8 +121,28 @@ for name, rec in s.get('jobs', {}).items():
                 row.update(planned_revision=config['commit'],planned_binary=config['binary'])
     if rec.get('state') == 'queued':
         row['output'] = rec.get('next_output') or str(Path(meta.get('lan_parent') or r/'results') / name)
+    if rec.get('state') in ('running','stopped') and rec.get('output'):
+        # The scheduler can launch a refinement wrapper. Read the actual solver
+        # vector, excluding environment variables and all other controller data.
+        root = Path(rec['output'])
+        if (root/'work'/'controller_command.json').is_file():
+            root = root/'work'
+        launch = read(root/'controller_resume_command.json') or read(root/'controller_command.json')
+        if isinstance(launch,dict) and launch.get('executable') and isinstance(launch.get('argv'),list) and all(isinstance(v,str) for v in launch['argv']):
+            args = launch['argv']
+            row['launch_argv'] = [launch['executable']]+args if args and args[0].startswith('-') else args
     if rec.get('command') and rec.get('state') != 'queued':
+        if rec.get('started') and not row.get('launch_argv'):
+            row['launch_argv'] = rec['command']
         row['binary_path'] = rec['command'][0]
+    leader = s['jobs'].get(rec.get('group_leader'),{})
+    if (rec.get('shared_output') and leader.get('shared_output')==rec['shared_output']
+            and leader.get('started')==rec.get('started') and leader.get('command')):
+        row.setdefault('launch_argv',leader['command'])
+        row['group_leader'] = rec['group_leader']
+    previous = rec.get('previous_attempt') or {}
+    if isinstance(previous,dict) and previous.get('output') and previous.get('command'):
+        row['previous_launch'] = {k:previous.get(k) for k in ('output','command','started')}
     row['transfer_from'] = meta.get('transfer_from')
     row['transfer_to'] = rec.get('transferred_to') or meta.get('transfer_to')
     if meta.get('review_angles'):

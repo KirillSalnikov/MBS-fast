@@ -53,8 +53,15 @@ function pathRow(title,path){
  return path?'<div class="pathline"><small>'+esc(title)+'</small><code>'+esc(path)+'</code><button type="button" class="secondary copyPath" data-value="'+esc(path)+'">Копировать</button></div>':'';
 }
 document.addEventListener('click',e=>{const b=e.target.closest('.copyPath');if(!b)return;const value=b.dataset.value;
- if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(value).then(()=>b.textContent='Скопировано').catch(()=>b.textContent='Выделите путь');return}
- const t=document.createElement('textarea');t.value=value;(b.closest('dialog')||document.body).append(t);t.select();const ok=document.execCommand('copy');t.remove();b.textContent=ok?'Скопировано':'Выделите путь';
+ function fallback(){
+  const t=document.createElement('textarea');t.value=value;t.style.cssText='position:fixed;left:0;top:0;opacity:0';
+  (b.closest('dialog')||document.body).append(t);t.select();
+  let ok=false;
+  try{ok=document.execCommand('copy')}finally{t.remove()}
+  b.textContent=ok?'Скопировано':b.closest('.launchStep')?'Выделите команду':'Выделите путь';
+ }
+ if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(value).then(()=>b.textContent='Скопировано').catch(fallback);
+ else fallback();
 });
 function paths(d){
  const host=d.host&&d.host!=='see_parameters'?d.host:'';

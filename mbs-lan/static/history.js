@@ -55,7 +55,7 @@ const runLogView=(()=>{
      const label=r.method==='adda'?'MPI':'пот.';
      const worker=[r.gpu!=null?'GPU '+r.gpu:'',r.threads!=null?fmt(r.threads,0)+' '+label:''].filter(Boolean).join(' · ');
      return '<tr data-run="'+r.key+'"><td><input type="checkbox" aria-label="Выбрать '+esc(r.id)+'" '+(selected.has(r.key)?'checked':'')+'></td>'+
-       '<td><button class="jobLink" type="button" data-details>'+esc(name(r))+'</button><small>'+esc(dateTime(at))+'</small><small>'+esc(title(r))+'</small>'+matrix+'</td>'+
+       '<td><button class="jobLink" type="button" data-details>'+esc(name(r))+'</button><small>'+esc(dateTime(at))+'</small><small>'+esc(title(r))+'</small>'+matrix+'<button type="button" class="jobLink launchQuick" data-history-command>Команда</button></td>'+
        '<td>'+esc(methods[r.method]||r.method)+'<small>λ '+fmt(r.wave,6)+' мкм</small></td>'+
        '<td>'+esc(r.host)+'<small>'+esc(worker)+'</small></td>'+
        '<td><span class="chip '+state+'">'+esc(status)+'</span>'+(r.error!=null?'<small>Ошибка '+fmt(100*r.error,4)+'%</small>':'')+'</td>'+
@@ -197,9 +197,15 @@ const runLogView=(()=>{
  }
  $('historyRows').onclick=async e=>{
    const tr=e.target.closest('tr[data-run]');
-   if(!tr||e.target.closest('a, input, td:first-child')||(!e.target.closest('[data-details]')&&window.getSelection()?.toString()))return;
+   if(!tr||e.target.closest('a, input, td:first-child')||(!e.target.closest('[data-details],[data-history-command]')&&window.getSelection()?.toString()))return;
    const row=data.find(r=>r.key===tr.dataset.run);
    if(!row)return;
+   if(e.target.closest('[data-history-command]')){
+     openInspect('Команда запуска',name(row)+' · λ '+fmt(row.wave,6)+' мкм · '+row.host+' · '+row.id);
+     dialog.scrollTop=0;
+     $('inspectBody').innerHTML=launchUI.historyBlock(row);
+     return;
+   }
    const seq=openInspect(name(row),row.host+' · '+row.id);
    dialog.scrollTop=0;
    const facts={'Серия':row.batch,'Метод':methods[row.method],'Состояние':states[displayState(row)],
@@ -209,8 +215,9 @@ const runLogView=(()=>{
    $('inspectBody').innerHTML='<div class="sectionline"><b>'+esc(fileLabel(row))+'</b>'+links(row)+'</div>'+
      '<section id="runSummary">Читаю итоговые параметры…</section>'+
      (row.archive_note?'<p class="hint">'+esc(row.archive_note)+'</p>':'')+
+     '<details class="launchDetails"><summary>Команда запуска</summary>'+launchUI.historyBlock(row)+'</details>'+
      '<h3>Запуск</h3>'+factsList(facts)+
-     pathRow('Каталог результата',row.output)+(row.command?'<pre class="historyDetails">'+esc(row.command)+'</pre>':'')+
+     pathRow('Каталог результата',row.output)+
      '<details><summary>Запись запуска в JSON</summary><pre class="historyDetails">'+esc(JSON.stringify(row,null,2))+'</pre></details>';
    let d={},warning='';
    if(hasMatrix(row)){

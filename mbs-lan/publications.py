@@ -142,7 +142,7 @@ class Publications:
                         ident='server-'+hashlib.sha256((h+'/'+key).encode()).hexdigest()[:28]
                         meta=dict(id=ident,shape=sh,particle_name=j.get('particle_name'),shape_label=matrices.LABELS.get(sh,sh),size=j['size'],wave=float(j['wave']),
                                   angles=f'{lo:g}–{hi:g}°',**g,state='pilot' if m['progress'].get('candidate') and m.get('round') is None else m['kind'],
-                                  job=key,finished=j.get('finished'),native_state=j['state'],round=m['round'],source='Публикация сервера '+h,origin=m['source'],
+                                  job=key,started=j.get('started'),finished=j.get('finished'),native_state=j['state'],round=m['round'],source='Публикация сервера '+h,origin=m['source'],
                                   date=date.today().isoformat(),host=h,mode=j.get('mode','coherent'),
                                   normalization=matrices.NATIVE,error_percent=m['error_percent'],sha256=m['sha256'],
                                   pole_value_source=m.get('pole_value_source'),sample_version=j.get('error_time'),progress=m['progress'],elapsed_seconds=j.get('elapsed_seconds'),

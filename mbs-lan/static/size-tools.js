@@ -19,6 +19,11 @@ function bindSizePoint(){
   const link='/api/matrices/'+encodeURIComponent(r.id)+'/files/matrix?version='+encodeURIComponent(r.sha256||'');
   $('inspectBody').innerHTML=(r.method==='ScIce'?'':'<p><a href="'+esc(link)+'" download>Скачать матрицу</a></p>')+
    '<table>'+Object.entries(facts).filter(([,v])=>v!=null).map(([k,v])=>'<tr><th>'+esc(k)+'</th><td style="overflow-wrap:anywhere;white-space:normal">'+esc(v)+'</td></tr>').join('')+'</table>';
+  if(r.method!=='ScIce'){
+   const root=document.createElement('div');
+   $('inspectBody').prepend(root);
+   void launchUI.load([{row:r,label:'Команда запуска'}],root);
+  }
  });
 }
 

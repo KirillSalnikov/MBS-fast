@@ -16,6 +16,7 @@ import threading
 import time
 import zipfile
 
+import launch_commands
 import settings
 import ssh_transport
 
@@ -87,7 +88,7 @@ def available_results(path, inode, modified):
                                         or depth.get('pilot_passed') is False)
             except (KeyError,ValueError):
                 pass
-        return tuple(results), fallback
+        return tuple(results), fallback, launch_commands.run_commands(z)
 
 
 def result_name(row):
@@ -187,8 +188,10 @@ class RunHistory:
                     path = self.path(key)
                     stat = path.stat()
                     row['archive_bytes'] = stat.st_size
+                    members, fallback, commands = available_results(path,stat.st_ino,stat.st_mtime_ns)
+                    row.update(commands)
                     if row['state'] in ('converged','incomplete'):
-                        row['results'], fallback = available_results(path,stat.st_ino,stat.st_mtime_ns)
+                        row['results'] = members
                         if fallback:
                             row['depth_selection_fallback'] = True
                 except (OSError,zipfile.BadZipFile):

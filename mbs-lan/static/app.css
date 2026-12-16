@@ -185,3 +185,13 @@ aside{overflow-y:auto}
  .historyAngles .angleBar select{width:100%}
  .historyAngles .angleKey{font-size:.74rem;gap:5px 10px}
 }
+.curveChoice,.launchStep>div{display:flex;align-items:center;justify-content:space-between;gap:.8rem}
+.curveChoice label{flex:1;min-width:0;overflow-wrap:anywhere}
+.curveChoice button,.launchQuick{font-size:.82rem;flex:none}
+.launchQuick{display:block;margin-top:.4rem}
+.launchDetails{margin:1rem 0;padding:.75rem 1rem;border:1px solid #dfe3ed;border-radius:.65rem}
+.launchDetails summary{cursor:pointer;color:#4c409a;font-weight:650}
+.launchEntry h3{padding-left:.6rem;overflow-wrap:anywhere;font-size:1rem}
+.launchStep{margin-top:.7rem;min-width:0}
+.launchStep pre{margin:.45rem 0 1.1rem;line-height:1.55;font-size:.86rem;white-space:pre-wrap;overflow-wrap:anywhere}
+.launchStep button{padding:.35rem .65rem}

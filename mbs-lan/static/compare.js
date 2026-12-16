@@ -122,6 +122,7 @@ function updateMatrixLegend(series,plot){
    const next=button.getAttribute('aria-pressed')!=='true';
    await Plotly.restyle(plot,{visible:next},group.indices);
    button.setAttribute('aria-pressed',String(next));
+   launchUI.setSeries(series,plot);
   });
   nodes.append(button);
  }
@@ -133,7 +134,7 @@ function setCurveChoices(list,preserve){
  matchingCurves=[...list].sort((a,b)=>a.size-b.size||a.wave-b.wave);
  if(!preserve)omitted.clear();
  const box=$('curveList');
- box.innerHTML=matchingCurves.map(r=>'<label><input type="checkbox" value="'+esc(r.id)+'" '+(omitted.has(r.id)?'':'checked')+'>'+esc(curveName(r,''))+'</label>').join('');
+ box.innerHTML=matchingCurves.map(r=>'<div class="curveChoice"><label><input type="checkbox" value="'+esc(r.id)+'" '+(omitted.has(r.id)?'':'checked')+'>'+esc(curveName(r,''))+'</label><button type="button" class="jobLink" data-launch="'+esc(r.id)+'">Команда</button></div>').join('');
  updateSelectedCount();
 }
 function updateSelectedCount(){
@@ -174,7 +175,7 @@ async function groupCurves(rows,el,signal){
  return rows.filter(r=>output.has(r.id)).map(r=>({id:r.id,element:el,matrix:output.get(r.id)}));
 }
 async function drawComparison(){
- $('chartPoints').disabled=true;
+ $('chartPoints').disabled=true;launchUI.setSeries([]);
  const seq=++drawGeneration,el=$('element').value||'M11',ratio=$('norm').value==='ratio',scale=$('scale').value;
  if(pendingCurves)pendingCurves.abort();
  const controller=pendingCurves=new AbortController();
@@ -233,6 +234,7 @@ async function drawComparison(){
  grid.replaceChildren();grid.hidden=!separate;plot.hidden=separate||!series.length;
  if(!series.length||separate)Plotly.purge(plot);
  if(!series.length)return;
+ if(separate)launchUI.setSeries(series);
  const cfg={responsive:true,displaylogo:false};
  function chart(list,legend){
   const unique=new Set(list.map(p=>p.item.element));
@@ -243,7 +245,7 @@ async function drawComparison(){
  if(!separate){
   const {traces,layout}=chart(series,false);
   await Plotly.react(plot,traces,layout,cfg);
-  if(seq===drawGeneration){updateMatrixLegend(series,plot);$('chartPoints').disabled=false}
+  if(seq===drawGeneration){updateMatrixLegend(series,plot);launchUI.setSeries(series,plot);launchUI.bindPlot(plot);$('chartPoints').disabled=false}
   return;
  }
  plotObserver=new IntersectionObserver(entries=>{
@@ -251,7 +253,7 @@ async function drawComparison(){
    const div=entry.target;if(!entry.isIntersecting||seq!==drawGeneration)continue;
    plotObserver.unobserve(div);
    const {traces,layout}=chart([series[Number(div.dataset.index)]],false);
-   guarded(()=>Plotly.newPlot(div,traces,layout,cfg))();
+   guarded(async()=>{await Plotly.newPlot(div,traces,layout,cfg);if(seq===drawGeneration)launchUI.bindPlot(div)})();
   }
  },{rootMargin:'300px'});
  series.forEach(({item},i)=>{
@@ -259,6 +261,9 @@ async function drawComparison(){
   heading.textContent=curveName(item.matrix,item.element);div.className='singlePlot';
   const actions=document.createElement('div');
   actions.className='imageActions';addChartImageButtons(actions,div,()=>heading.textContent);
+  const cmd=document.createElement('button');
+  cmd.type='button';cmd.className='secondary';cmd.textContent='Команда запуска';
+  cmd.onclick=()=>launchUI.one(item.matrix,item.element);actions.prepend(cmd);
   card.append(heading,actions,div);grid.append(card);
   div.dataset.index=i;div.exportFigure=()=>chart([series[i]],false);plotObserver.observe(div);
  });

@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import monitor
 import run_history
+import launch_commands
 import history_final
 import calculation
 import direct
@@ -336,6 +337,12 @@ def native_queue_rows(samples, builds):
         for record in sample.get('jobs', []):
             key = record['id']
             row = dict(record, host=host, online=sample.get('online'), seen=sample.get('last_good'))
+            argv = row.pop('launch_argv',None)
+            if argv:
+                row['command'] = launch_commands.command(argv)
+            previous = row.get('previous_launch')
+            if previous:
+                row['previous_launch'] = dict(previous,command=launch_commands.command(previous['command']))
             if row.get('state') == 'queued':
                 row['revision'] = None
                 row.pop('binary_path', None)
@@ -371,6 +378,7 @@ def queue():
                         depth_selection_fallback=progress.get('depth_selection_fallback'),final_checks=progress.get('final_checks'),
                         go_control=spec.get('go_control'),go_intervals=spec.get('go_intervals'),
                         target_percent=None if spec['method']=='adda' else 100*float(spec['argv'][spec['argv'].index('--fullauto')+1]),
+                        pip_command=launch_commands.command(spec.get('pip')),
                         command=shlex.join(spec['argv']),started=progress.get('start'),can_stop=False,
                         elapsed_seconds=progress.get('elapsed'),round=progress.get('round'),seen=r['updated'],
                         online=bool(progress.get('elapsed') is not None and r['next_try']<=time.time()))
@@ -673,6 +681,15 @@ def sync_info():return dict(publications.info)
 def completion(period:str):
     if period not in completion_report.PERIODS:raise HTTPException(404,'Неизвестный период.')
     return completion_report.report(fleet.snapshot(),publications.catalog(),period)
+
+
+@app.post('/api/launch-commands')
+def matrix_commands(body:dict):
+    requested = body.get('matrices')
+    if (not isinstance(requested,dict) or not 1<=len(requested)<=64 or
+            not all(isinstance(k,str) and (v is None or isinstance(v,str)) for k,v in requested.items())):
+        raise HTTPException(422,'Выберите от 1 до 64 матриц.')
+    return launch_commands.for_matrices(requested,publications,history)
 
 
 @app.post('/api/curves')
