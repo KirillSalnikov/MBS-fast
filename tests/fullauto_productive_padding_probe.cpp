@@ -47,6 +47,21 @@ int main(){
         Require(grids.deferred.size()==1&&grids.deferred.begin()->first==std::vector<double>({101,103})&&
                 grids.deferred.begin()->second==std::vector<unsigned>(e.seeds.begin(),e.seeds.begin()+5),
                 "equal missing grids not batched in seed order");
+        {
+            std::vector<std::set<double>> partial(8);
+            partial[0]=partial[1]={100,101,102,103};
+            partial[2]={100,102,103};
+            partial[3]={100,103};
+            Engine::SeedGrids single;single.Select(partial,e.seeds.data(),angles);
+            for(size_t i=0;i<3;++i)
+                Require(single.subsets.at(e.seeds[i])==std::vector<double>({101,104}),
+                        "wrong companion for a single fresh anchor");
+            Require(single.subsets.size()==4&&single.subsets.at(e.seeds[3])==std::vector<double>({101,102,104})&&
+                    !single.Defer(e.seeds[0],"."),"lost an original singleton request");
+            partial.assign(8,{100,101,102,103});
+            Engine::SeedGrids alone;alone.Select(partial,e.seeds.data(),angles);
+            Require(alone.subsets.empty(),"invented a companion with no outstanding work");
+        }
         // Two expensive neighbours of a failing interpolated row. Retaining
         // their observations must never mean dropping them from the estimate.
         e.maxCount=1048576;e.automaticJoinedRosette=true;

@@ -584,7 +584,7 @@ void RequiredBaseTraces(const std::string& root){
         // Two new base rows, an incomplete row with three remaining
         // scrambles and a fully cached row. All use the same second half.
         for(size_t s=0;s<8;++s){
-            Job j;e.SetSampling(j,1024,e.seeds[s],14,{e.theta[17],e.theta[18]},false);
+            Job j;e.SetSampling(j,1024,e.seeds[s],14,{e.theta[3],e.theta[17],e.theta[18]},false);
             j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
             Job p;e.SetSampling(p,2048,e.seeds[s],14,s<5?
                 std::vector<double>{e.theta[17],e.theta[18]}:std::vector<double>{e.theta[18]},false);
@@ -615,6 +615,30 @@ void RequiredBaseTraces(const std::string& root){
             else Require(d.rows==1&&plan[0][17]==2048&&plan[0][18]==1024&&
                 d.windows.find("\"partial_rows_added\":1,\"missing_row_seeds\":3")!=std::string::npos,
                 "failed to pack the three missing seeds only");
+        }
+        // One fresh anchor plus a row with five cached scrambles. The
+        // remaining partial row fits the same eight launches. Do not copy
+        // this rule to a 4x window or to a round already being restored.
+        for(int test=0;test<=4;++test){
+            auto prior=base;prior[0][0]=test==1?512:1024;
+            auto plan=prior;plan[0][0]=plan[0][17]=2048;
+            const auto first=plan;
+            auto cost=[&](const Budgets& b){
+                WorkForecast w;w.profiled=true;w.jobs=40;w.seconds=5000.;
+                if(b[0][3]==2048&&b[0][0]==2048){
+                    if(test==3)++w.jobs;
+                    w.seconds+=test==4?800.:100.;
+                }else if(b[0][3]==2048)w.seconds=1000.;
+                return w;
+            };
+            const std::vector<std::pair<double,std::vector<size_t>>> order2={{1.,{3}}};
+            auto price=cost(plan);
+            const auto d=FillRequiredBaseTraces(e,trial,prior,wanted,required,nullptr,depths,ids,order2,
+                                                  {},plan,price,cost,1800.,test==2);
+            if(test)Require(!d.rows&&plan==first,"unsafe single-anchor extension "+Number(test));
+            else Require(d.rows==1&&plan[0][3]==2048&&price.jobs==40&&
+                d.windows.find("\"single_anchor_partial_rows\":1")!=std::string::npos,
+                "failed to fill the missing rows alongside one fresh anchor");
         }
         e.target=oldTarget;
     }

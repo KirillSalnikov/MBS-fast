@@ -372,6 +372,8 @@ static void CheckSeedGrids(const std::string& path,const std::string& binary,boo
     const std::vector<double> saved={0,90,175},missing={12.5,170,180};
     Require(begin.CanUseSeedGrids(1024,0,8,0,begin.seeds.data()),"seed grids disabled");
     const auto first=begin.DirectStage(1024,begin.seeds.data(),5,8,saved);
+    const std::vector<double> extra={12.5,170},withMate={12.5,180};
+    const auto second=begin.DirectStage(1024,begin.seeds.data()+4,1,8,extra);
     // Retain a parent folder from a dispatch interrupted before the
     // native worker's completion marker. Recovery must keep its grid.
     begin.collecting=true;
@@ -385,8 +387,10 @@ static void CheckSeedGrids(const std::string& path,const std::string& binary,boo
         size_t active=0;
         for(const auto& item:e.SamplingCandidates(1024,e.seeds[i],8,0)){
             const auto& job=*item.second;
-            if(!e.SameSampling(job,1024,e.seeds[i],8,0)||job.inputAngles==saved)continue;
-            Require(job.inputAngles==(i>0&&i<5?missing:e.theta),"repeated rows or changed an original request");
+            if(!e.SameSampling(job,1024,e.seeds[i],8,0)||job.inputAngles==saved||
+               (i==4&&job.inputAngles==extra))continue;
+            Require(job.inputAngles==(i==4?withMate:(i>0&&i<5?missing:e.theta)),
+                    "repeated rows or changed an original request");
             ++active;
         }
         Require(active==1,"unexpected number of native root requests");
@@ -398,7 +402,8 @@ static void CheckSeedGrids(const std::string& path,const std::string& binary,boo
     init(ref,path+"/reference");
     const auto direct=ref.DirectStage(1024,ref.seeds.data(),8,8,ref.theta);
     for(size_t i=0;i<8;++i)CompareWindow(merged[i],direct[i]);
-    Require(Exists(first.front().folder+"/complete.txt"),"saved source removed");
+    Require(Exists(first.front().folder+"/complete.txt")&&Exists(second.front().folder+"/complete.txt"),
+            "saved source removed");
     std::cout<<"cached seed subsets controls="<<cv<<" verified\n";
 }
 // Save the first half of a wide, unpruned initial run. Recovery and the

@@ -171,7 +171,7 @@ BaseTraceFill FillRequiredBaseTraces(
     struct Group {
         size_t width=0,limit=0,attempts=0,pending=0;
         bool fresh=true,anchor=false,keepHalf=false,keepQuarter=false,checkResiduals=false;
-        bool doublingOnly=true,observedSuffix=false,pairedWidth=false;
+        bool doublingOnly=true,observedSuffix=false,pairedWidth=false,allowPartial=false;
         std::set<int> residuals;
         std::vector<size_t> initial,extra;
         size_t nearby=0,partial=0,freshRows=0,missingSeeds=0;
@@ -235,9 +235,7 @@ BaseTraceFill FillRequiredBaseTraces(
             if(at==groups.end()||end!=2LL*current[0][id]||wanted[0][id]<end)continue;
             auto& g=at->second;
             if(g.fresh!=fresh||g.width+g.pending>=g.limit)continue;
-            // Only fill existing launches. Two entirely fresh rows keep
-            // a valid grid for every seed, even after removing cached rows.
-            if(partial&&(g.freshRows<2||!g.keepHalf))continue;
+            if(partial&&!g.allowPartial)continue;
             const bool different=residual&&!g.residuals.count(residual->front()[id]);
             if(different!=mixed){
                 if(different)g.checkResiduals=true;
@@ -320,8 +318,14 @@ BaseTraceFill FillRequiredBaseTraces(
         bool room=false;
         for(auto& step:groups){
             auto& g=step.second;
-            if(g.freshRows<2||!g.keepHalf||g.width+g.pending>=g.limit||g.attempts>=512||
+            // One fresh anchor still guarantees a launch on each scramble.
+            // Only extend an existing multi-row doubling with the same half
+            // for every original row. SeedGrids retains the required mate.
+            const bool single=g.freshRows==1&&g.width>=2&&g.width<24&&g.doublingOnly;
+            if((g.freshRows<2&&!single)||!g.keepHalf||g.width+g.pending>=g.limit||g.attempts>=512||
                !e.CanUseSeedGrids(step.first,0,depth,0,e.seeds.data()))continue;
+            if(single)g.limit=std::max(g.width+g.pending,std::min(g.limit,size_t(48)));
+            g.allowPartial=true;
             g.checkResiduals=false;room=true;
         }
         if(room){
@@ -458,6 +462,7 @@ BaseTraceFill FillRequiredBaseTraces(
            <<",\"measured_suffix_width\":"<<(g.observedSuffix?"true":"false")
            <<",\"paired_trace_width\":"<<(g.pairedWidth?"true":"false")
            <<",\"partial_rows_added\":"<<g.partial<<",\"missing_row_seeds\":"<<g.missingSeeds
+           <<",\"single_anchor_partial_rows\":"<<(g.freshRows==1?g.partial:0)
            <<",\"partial_coverage\":"<<(g.fresh?"false":"true")
            <<",\"different_cached_residual_rows\":"<<mixed
            <<",\"added_theta_ids\":[";

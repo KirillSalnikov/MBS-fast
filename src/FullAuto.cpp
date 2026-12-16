@@ -2028,7 +2028,28 @@ struct Engine {
                 if(covered[i].empty())continue;
                 std::vector<double> needed;
                 for(double angle:angles)if(!covered[i].count(angle))needed.push_back(angle);
-                // Preserve both endpoints of a singleton's native request.
+                // A fixed anchor is needed on every scramble. Some scrambles
+                // may need nothing else after a restart. The worker needs two
+                // angles: retain one deterministic mate from this very grid
+                // instead of replaying every already covered row. Prefer the
+                // mate needed on the most other scrambles, without consulting
+                // its values. Leave unrelated singleton packets untouched.
+                if(needed.size()==1&&angles.size()>2&&covered.size()==8&&
+                   std::none_of(covered.begin(),covered.end(),[&](const std::set<double>& rows){
+                       return rows.count(needed.front())!=0;
+                   })){
+                    size_t least=covered.size();
+                    double mate=needed.front();
+                    for(double angle:angles)if(angle!=needed.front()){
+                        size_t done=0;
+                        for(const auto& rows:covered)done+=rows.count(angle);
+                        if(done<least){least=done;mate=angle;}
+                    }
+                    if(least<covered.size()){
+                        needed.push_back(mate);
+                        if(needed.back()<needed.front())std::swap(needed.front(),needed.back());
+                    }
+                }
                 if(needed.size()>=2&&needed.size()<angles.size())
                     subsets.emplace(seedSet[i],std::move(needed));
             }
