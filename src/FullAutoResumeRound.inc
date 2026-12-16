@@ -187,6 +187,28 @@ void FillResumedBaseTraces(Engine& e,AdditionalWork& work,const AdaptiveState& s
         +",\"unchanged_unpriced_upper_jobs\":"+Number(fill.unchangedUnpricedJobs)
         +",\"started_child_traces_protected\":true,\"accuracy_accepted_from_diagnostics\":false}");
 }
+// Upgrade one in-flight round whose previous output missed the tolerance
+// only with the untested-angle reserve. Schedule the verified complete
+// prefixes first. The ordinary production path reassembles every matrix,
+// estimates all intervals, and requests any outstanding stability checks.
+// The first new publication contains paired_output_rows even if no saved
+// stencil was usable. Do not repeatedly defer legitimate growth on resume.
+bool LegacyOutputProbeHint(const Engine& e,const std::string& text){
+    if(text.find("\"paired_output_rows\":")!=std::string::npos||!SameSlopeSampling(e,text))return false;
+    auto number=[&](const std::string& field,double& value){
+        const auto key=Quoted(field)+":";
+        const auto pos=text.find(key);
+        if(pos==std::string::npos)return false;
+        std::istringstream input(text.substr(pos+key.size()));
+        char end;
+        return bool(input>>value>>end)&&(end==','||end=='}')&&std::isfinite(value)&&value>=0;
+    };
+    double direct,combined,stat,residual;
+    return number("combined_direct95",direct)&&direct<=e.eps&&
+           number("combined_output95",combined)&&combined>e.eps&&combined<=e.eps+e.interpolation&&
+           number("output_statistical95",stat)&&stat<=NumericalBudget(e)&&
+           number("interpolation_residual95",residual)&&residual<=e.interpolation;
+}
 void BoundResumedRound(Engine& e,AdaptiveState& state,const std::vector<int>& depths){
     const auto correction=ReadCorrectionProbe(e,state);
     if(correction.attempt&&!correction.complete){
@@ -204,7 +226,15 @@ void BoundResumedRound(Engine& e,AdaptiveState& state,const std::vector<int>& de
     for(const auto& row:correction.rows)baseline[row.level][row.id]=std::max(baseline[row.level][row.id],row.after);
     auto selected=state.counts;
     const bool residualFirst=residualPending&&!state.interpolationCounts.empty();
-    if(residualFirst)selected=baseline; // Pending residual growth remains in its own saved allocation.
+    bool probeFirst=false;
+    if(!residualFirst&&!correction.attempt&&baseline!=state.counts&&
+       OutputChecks::Eligible(e,state,depths)&&PeakBudgets(baseline).front()>=8*OutputChecks::count&&
+       LegacyOutputProbeHint(e,CompactJson(Read(e.root+"/intermediate_current.json")))){
+        Budgets published;Statistics prior;bool accepted=false;std::string snapshot;
+        probeFirst=PublishedRoundBudget(e,state,published,prior,snapshot,accepted)&&
+            !accepted&&snapshot==folder;
+    }
+    if(residualFirst||probeFirst)selected=baseline; // Preserve pending residual and complete production prefixes.
     else{
         const auto outputs=SavedAngularPriorities(e,state,folder);
         BoundRoundWork(e,work,baseline,selected,depths,ids,priorities,state.knots,{},state.interpolationCounts.empty()?nullptr:&state.interpolationCounts,outputs);
@@ -213,6 +243,7 @@ void BoundResumedRound(Engine& e,AdaptiveState& state,const std::vector<int>& de
     if(selected==state.counts)return;
     state.counts=selected;
     e.Record(e.root+"/resume_round_work.json","{\"policy\":\"bound unfinished round using last published allocation and complete cached prefixes\",\"snapshot\":"+Quoted(folder)
+        +",\"check_output_before_growth\":"+(probeFirst?"true":"false")
         +",\"residual_first\":"+(residualFirst?"true":"false")+",\"native_blocks_deleted\":0,\"complete_prefixes_retained\":true,\"accuracy_accepted_from_diagnostics\":false,\"all_accuracy_gates_recomputed\":true}");
     e.Log("resume_round_bounded","{\"snapshot\":"+Quoted(folder)+",\"saved_blocks_retained\":true,\"convergence_decision_pending\":true}");
 }

@@ -48,20 +48,18 @@ std::vector<MatchedSlopePlan> PlanMatchedSlopes(const std::vector<double>& theta
     return plans;
 }
 
-// Obtain all eight short estimates for the more heavily sampled knot.
-// Only read complete, validated production parents. Never complete a
-// missing prefix or write a weight file just to build a slope.
-bool ReadMatchedSlope(Engine& e,const MatchedSlopePlan& plan,int depth,
-        SlopeSamples& prefix,std::array<std::string,8>& identities,
+// Select compatible production parents without scheduling work. Callers
+// validate each selected source graph through Payload before reading it.
+bool FindMatchedParents(Engine& e,double theta,int count,int depth,
+        std::array<const Job*,8>& chosen,
         std::map<std::string,bool>& validWeights){
-    const double theta=e.theta[plan.more];
-    std::array<const Job*,8> chosen{};
+    chosen.fill(nullptr);
     for(size_t s=0;s<8;++s){
         const auto seed=e.seeds[s];
-        for(const auto& item:e.SamplingCandidates(plan.common,seed,depth,0)){
+        for(const auto& item:e.SamplingCandidates(count,seed,depth,0)){
             const auto& job=*item.second;
             if((chosen[s]&&chosen[s]->inputAngles.size()<=job.inputAngles.size())||
-               job.pairedDepth||!e.SameSampling(job,plan.common,seed,depth)||
+               job.pairedDepth||!e.SameSampling(job,count,seed,depth)||
                !std::binary_search(job.inputAngles.begin(),job.inputAngles.end(),theta))continue;
             auto valid=validWeights.emplace(job.identity,false);
             if(valid.second)valid.first->second=job.weightHash==Hash(e.EncodedWeights(job.inputAngles));
@@ -69,6 +67,17 @@ bool ReadMatchedSlope(Engine& e,const MatchedSlopePlan& plan,int depth,
         }
         if(!chosen[s])return false;
     }
+    return true;
+}
+
+// Obtain all eight short estimates for the more heavily sampled knot.
+// Never complete a missing prefix or write a weight file just to build a slope.
+bool ReadMatchedSlope(Engine& e,const MatchedSlopePlan& plan,int depth,
+        SlopeSamples& prefix,std::array<std::string,8>& identities,
+        std::map<std::string,bool>& validWeights){
+    const double theta=e.theta[plan.more];
+    std::array<const Job*,8> chosen{};
+    if(!FindMatchedParents(e,theta,plan.common,depth,chosen,validWeights))return false;
     for(size_t s=0;s<8;++s){
         const auto p=e.Payload(*chosen[s]);
         const size_t r=std::lower_bound(p->inputAngles.begin(),p->inputAngles.end(),theta)-p->inputAngles.begin();

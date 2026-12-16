@@ -1423,9 +1423,11 @@ void MeasuredCutoffPartition(const std::string& root,const std::string& path){
 
 }
 #include "fullauto_matched_slopes_probe.inc"
+#include "fullauto_output_checks_probe.inc"
 int main(int argc,char** argv){try{
     Require(argc==2||argc==3,"OUTPUT [rosette timings]");const std::string root=argv[1];
     CheckMatchedSlopes(root+"/paired_slopes");
+    CheckOutputAngles(root+"/output_checks");
     Run(root+"/wide",280,false,true);Run(root+"/paired",280,true,true);
     Run(root+"/irreducible",840,false,false);Run(root+"/unknown",0,true,false);
     LastFloorEvaluation(root+"/last_floor");

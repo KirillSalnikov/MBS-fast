@@ -4,11 +4,13 @@
 const char* BudgetPolicy(){return "pointwise-stat-plus-interpolation-v1";}
 double NumericalBudget(const Engine& e){return e.statistical+e.interpolation;}
 double FixedBudgetReserve(const Engine& e){return e.eps-NumericalBudget(e);}
-struct BudgetResidual {Mueller matrix{},ratio{};bool measured=false;};
 BudgetResidual ResidualAt(const Engine& e,const InterpolationResult& interp,const std::vector<size_t>& ids,size_t id){
     BudgetResidual out;out.matrix.fill(e.interpolation);out.ratio.fill(e.interpolation);out.ratio[0]=0;
     const auto at=std::lower_bound(ids.begin(),ids.end(),id);
-    if(at==ids.end()||*at!=id)return out;
+    if(at==ids.end()||*at!=id){
+        const auto check=interp.outputChecks.find(id);
+        return check==interp.outputChecks.end()?out:check->second;
+    }
     const size_t r=at-ids.begin();
     Require(interp.matrixErrors.size()==ids.size()&&interp.ratioErrors.size()==ids.size(),"missing component interpolation estimates");
     out.matrix=interp.matrixErrors[r];out.ratio=interp.ratioErrors[r];out.measured=true;return out;
@@ -52,7 +54,7 @@ PointwiseDecision CheckPointwiseBudget(Engine& e,const Statistics& stats,const S
         const auto outMetric=BudgetMetric(e,output,q,residual);result.outputPass=result.outputPass&&MetricWithinBudget(e,outMetric,residual);
         const double out=MetricTotal(e,outMetric,residual);result.output=std::max(result.output,out);
         rows<<Number(e.theta[q])<<','<<residual.measured<<',';
-        if(residual.measured){const size_t r=std::lower_bound(ids.begin(),ids.end(),q)-ids.begin();
+        if(residual.measured&&!residual.outputOnly){const size_t r=std::lower_bound(ids.begin(),ids.end(),q)-ids.begin();
             const auto rawMetric=BudgetMetric(e,stats,r,residual);result.directPass=result.directPass&&MetricWithinBudget(e,rawMetric,residual);
             const double raw=MetricTotal(e,rawMetric,residual);result.direct=std::max(result.direct,raw);rows<<Number(raw);}
         rows<<','<<Number(out)<<','<<Number(RemainingStatistics(e,residual));

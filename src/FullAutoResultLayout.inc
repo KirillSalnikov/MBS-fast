@@ -48,6 +48,7 @@ void ExportCompactResults(bool force=false){
             {"mueller_fullauto_annotated.csv","angles.csv"},{"parameters_accuracy.csv","accuracy_by_angle.csv"},
             {"orientation_budget.csv","orientation_budget.csv"},{"pole_status.json","pole_status.json"},
             {"matched_slope_sources.tsv","matched_slope_sources.tsv"},
+            {"paired_output_checks.tsv","paired_output_checks.tsv"},
             {"matrix_output_schema.json","matrix_schema.json"}})
             if(Exists(source+"/"+entry.first))members[entry.second]=Read(source+"/"+entry.first);
         std::ostringstream poles;poles<<"# integrated delta cross sections; not densities per steradian\n# theta_deg M11 M12 M13 M14 M21 M22 M23 M24 M31 M32 M33 M34 M41 M42 M43 M44\n";

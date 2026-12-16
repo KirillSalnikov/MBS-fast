@@ -373,7 +373,7 @@ bool TryWorkingPhi(Engine& e,AdaptiveState& state,const std::vector<int>& depths
 void HashSchedulingReceipts(const Engine& e,std::ostringstream& hashes){
     std::vector<std::string> names;
     auto consider=[&](const std::string& name){
-        if(name=="allocation_policy.json"||name=="matched_slope_sources.tsv"||name=="interpolation_production_mode.json"||name=="interpolation_geometry_budget.csv"
+        if(name=="allocation_policy.json"||name=="matched_slope_sources.tsv"||name=="paired_output_checks.tsv"||name=="interpolation_production_mode.json"||name=="interpolation_geometry_budget.csv"
                 ||name=="interpolation_geometry_sources.tsv"||name=="round_work_limit.json"||name=="resume_trace_pack.json"||name=="phi_production_work.json"
                 ||name.compare(0,20,"correction_subround_")==0||name.compare(0,13,"working_phi_n")==0){
             if(name.size()<4||name.compare(name.size()-4,4,".tmp")!=0)names.push_back(name);}};
