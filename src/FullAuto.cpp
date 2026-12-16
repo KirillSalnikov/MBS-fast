@@ -2377,6 +2377,33 @@ struct Engine {
     }
     bool QueueEnabled()const{return (go||angularCache)&&workQueuePolicy!="off"&&(workQueuePolicy=="on"||config.useGpu||gpus.size()>1);}
     struct WorkRequest {int count,offset,depth,pairedDepth;std::vector<double> angles;};
+    // A one-round lookahead is a cache opportunity only. Never serialize it
+    // as a completed prefix, or let it alter a holdout or a validation pass.
+    struct TraceLookahead {
+        int round=-1,phi=0,depth=0,count=0;
+        std::vector<double> anchors,extra;
+        bool Attach(std::vector<WorkRequest>& requests)const{
+            for(auto& q:requests){
+                if(q.count!=count||q.depth!=depth||q.offset||q.pairedDepth||
+                   !std::is_sorted(q.angles.begin(),q.angles.end())||
+                   !std::includes(q.angles.begin(),q.angles.end(),anchors.begin(),anchors.end()))continue;
+                for(double x:extra)if(std::binary_search(q.angles.begin(),q.angles.end(),x))return false;
+                q.angles.insert(q.angles.end(),extra.begin(),extra.end());
+                std::inplace_merge(q.angles.begin(),q.angles.end()-extra.size(),q.angles.end());
+                return true;
+            }
+            return false;
+        }
+    } traceLookahead;
+    void AttachLookahead(std::vector<WorkRequest>& requests,const unsigned* population){
+        if(traceLookahead.round<0||population!=seeds.data()||executionPhase!="evaluating")return;
+        TraceLookahead plan;std::swap(plan,traceLookahead);
+        const bool ok=plan.round==executionRound && phi==plan.phi && plan.Attach(requests);
+        Log("trace_lookahead","{\"round\":"+Number(executionRound)+",\"depth\":"+Number(plan.depth)
+            +",\"count\":"+Number(plan.count)+",\"base_rows\":"+Number(plan.anchors.size())
+            +",\"additional_rows\":"+Number(plan.extra.size())+",\"production_prefixes_unchanged\":true"
+            +",\"attached\":"+(ok?"true":"false")+"}");
+    }
     // Rebuilt from required prefix work after each publication.
     struct PaddingDemand {
         std::map<double,int> counts;

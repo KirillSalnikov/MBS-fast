@@ -495,6 +495,86 @@ void PartialSeedTraces(const std::string& root){
             "missing matched seed packet or changed shared tail");
     }
 }
+void LookaheadTraces(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
+    e.controls=e.sharedMeans=e.balancedCorrection=e.kernel.pipeline=e.extendCutoffChild=true;
+    e.cutoffPolicy="staged-trace";e.selectedCutoff="off";e.gpus={"0"};e.dispatchThreads=8;
+    e.phi=64;e.orientationBlock=65536;e.executionRound=40;e.roundLimit=512;e.executionPhase="active";
+    e.nativeProfiledBlocks=80;e.nativeProcessingSeconds=1000;e.nativePreparedWaitSeconds=900;
+    const std::vector<int> depths={14,16}; const auto recipe=e.ExecutionHash();
+    std::vector<size_t> ids;for(size_t i=0;i<32;++i)ids.push_back(i);
+    Budgets base(2,std::vector<int>(ids.size(),256));base[0].assign(ids.size(),2048);
+    auto selected=base;selected[0][12]=selected[0][13]=4096;
+    auto requested=selected;requested[0][3]=requested[0][4]=requested[0][5]=4096;
+    requested[0][6]=8192;
+    size_t serial=0;
+    auto add=[&](Job j,bool child=false){
+        j.identity="future"+Number(++serial);j.folder=e.root+"/jobs/"+(child?"c":"j")+j.identity;
+        e.CacheJob(j);
+    };
+    for(unsigned seed:e.seeds){
+        Job j;e.SetSampling(j,2048,seed,14,e.theta,false);j.assembled=true;add(j);
+        j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,true);
+        for(bool fast:{true,false}){
+            Job t;e.SetSampling(t,fast?2048:256,seed,14,{e.theta[0],e.theta[1]},false);
+            t.executionHash=Hash(recipe+(fast?" staged-fast-child-v1":" staged-balanced-child-v1"));
+            t.offset=t.count;t.seconds=t.traceSeconds=t.processingSeconds=.12*t.count;
+            t.preparedWaitSeconds=.9*t.seconds;t.diffractionSeconds=.1*t.seconds;
+            t.preparationThreads=8;t.pipelineChunks=8;add(t,true);
+        }
+    }
+    const auto prior=selected;
+    for(int test=0;test<=11;++test){
+        e.executionPhase=test==2?"validating":"active";
+        e.traceLookahead=Engine::TraceLookahead{};e.executionRound=40;
+        if(test==11){
+            Job t;e.SetSampling(t,2048,e.seeds.front(),14,{e.theta[12],e.theta[13]},false);
+            t.executionHash=Hash(recipe+" staged-fast-child-v1");t.offset=2048;add(t,true);
+        }
+        AdditionalWork timing(e,e.seeds.data());
+        auto cost=[&](const Budgets& b){
+            WorkForecast f;f.profiled=true;f.jobs=40;f.seconds=5000.;
+            if(b[0][12]==2048)f.seconds=b[0][4]==4096?2600.:200.;
+            else if(b[0][3]==4096){
+                f.seconds=b[0][4]==4096?5190.:5250.;
+                if(test==3)++f.jobs;
+                if(test==4)f.profiled=false;
+                if(test==5)f.seconds=5600.;
+            }
+            return f;
+        };
+        // One complete group fails pricing. Its tentative width should
+        // not block the cheaper, mixed-stencil option.
+        auto failed=std::vector<RoundOutputPriority>{{.074,{3,13}},{.070,{4,5,6}}};
+        if(test==1)failed.erase(failed.begin());
+        std::set<size_t> coupled;
+        if(test==6)coupled={4,5};
+        auto p=cost(selected);
+        const auto result=FillFailedOutputTraces(e,timing,base,requested,&base,depths,ids,
+            failed,coupled,selected,p,cost,1800.,BaseTraceFill{},TracePackDecision{});
+        Require(selected==prior&&result.ids.empty(),"cache-only rows changed production counts");
+        if((test>=2&&test<=6)||test==11){
+            Require(e.traceLookahead.round<0&&result.cached.empty()&&p.seconds==5000.,
+                    "unsafe lookahead accepted "+Number(test));
+            continue;
+        }
+        Require(result.CacheIds()==(test==1?"[4,5]":"[3,4,5]")&&e.traceLookahead.round==41&&
+                p.seconds==(test==1?5000.:5190.),"bad lookahead grid "+Number(test));
+        std::vector<Engine::WorkRequest> requests={{4096,0,14,0,{e.theta[12],e.theta[13]}}};
+        e.executionPhase="evaluating";e.executionRound=41;
+        auto independent=e.seeds;
+        e.AttachLookahead(requests,independent.data());
+        Require(requests.front().angles.size()==2&&e.traceLookahead.round==41,"modified holdout");
+        if(test==7)e.executionRound=42;
+        if(test==8)requests.front().pairedDepth=12;
+        if(test==9)requests.front().offset=4096;
+        if(test==10)requests.front().angles.front()=e.theta[11];
+        e.AttachLookahead(requests,e.seeds.data());const auto& a=requests.front().angles;
+        Require(a.size()==(test>6?2:2+result.cached.size())&&std::is_sorted(a.begin(),a.end())&&
+                e.traceLookahead.round<0,"bad lookahead attachment "+Number(test));
+    }
+}
 void RequiredBaseTraces(const std::string& root){
     ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
     e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
@@ -1438,6 +1518,7 @@ int main(int argc,char** argv){try{
     RequiredPacketRates(root+"/required_packets");
     PricedStencil(root+"/priced_stencil");
     PairedTraceWidths(root+"/paired_trace_widths");
+    LookaheadTraces(root+"/lookahead");
     PartialSeedTraces(root+"/partial_seed_traces");
     RequiredBaseTraces(root+"/required_base");
     ResumeDemand(root+"/restored_demand");

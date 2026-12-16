@@ -150,7 +150,10 @@ AdaptiveData EvaluateUniformBudget(Engine& e,const std::vector<int>& depths,cons
                         &&(!level||CompleteCachedPrefix(e,group.first,depths[level-1],subset,seeds)))continue;
                 requests.push_back({group.first,0,depths[level],level&&e.depthSharing?depths[level-1]:0,subset});
                 if(level&&!e.depthSharing)requests.push_back({group.first,0,depths[level-1],0,subset});}}
-        if(!requests.empty())e.Prefetch(requests,seeds);
+        if(!requests.empty()){
+            e.AttachLookahead(requests,seeds);
+            e.Prefetch(requests,seeds);
+        }
     }
     for(size_t pass=0;pass<depths.size();++pass){
         const size_t level=sharedMiddle?2-pass:(pairedBase&&pass<2?1-pass:pass);

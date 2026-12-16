@@ -26,12 +26,16 @@ struct BaseTraceFill {
 struct OutputTraceFill {
     std::vector<size_t> ids;
     size_t cohorts=0,measuredRows=0;
+    std::vector<size_t> cached;
+    double cachedTogether=0,cachedApart=0;
     double before=0,after=0,apart=0;
-    std::string Ids()const{
+    static std::string FormatIds(const std::vector<size_t>& ids){
         std::ostringstream s;s<<'[';
         for(size_t i=0;i<ids.size();++i){if(i)s<<',';s<<ids[i];}
         s<<']';return s.str();
     }
+    std::string Ids()const{return FormatIds(ids);}
+    std::string CacheIds()const{return FormatIds(cached);}
 };
 template<class Quote>
 OutputTraceFill FillFailedOutputTraces(
@@ -129,7 +133,6 @@ OutputTraceFill FillFailedOutputTraces(
         ends.push_back(extras.size());
     }
     OutputTraceFill out;
-    if(ends.empty())return out;
     auto consider=[&](size_t k){
         auto together=selected,apart=current;
         for(size_t j=0;j<ends[k-1];++j){
@@ -148,7 +151,68 @@ OutputTraceFill FillFailedOutputTraces(
         price=both;selected.swap(together);return true;
     };
     // A smaller complete group can still fit if the union was too expensive.
-    for(size_t k=ends.size();k;k/=2)if(consider(k))break;
+    for(size_t k=ends.size();k;k/=2)if(consider(k))return out;
+    // No whole stencil was accepted. Remove provisional reservations
+    // before sizing a cache-only pass on the original production rows.
+    for(size_t id:extras)--bins.at(wanted[0][id]).width;
+    // A mixed stencil can need, e.g., two rows at 32768 and three at
+    // 16384. If there is no 16384 window in this round we must not publish
+    // a partial stencil. We can still evaluate the 32768 rows on a pending
+    // trace and leave their eight verified native prefixes in the cache.
+    // Any later admission still has to go through the ordinary estimator.
+    if(e.executionRound>=0 && e.executionRound<e.roundLimit-2 &&
+       e.traceLookahead.round<0 && e.executionPhase=="active" && e.thetaPhi.empty()){
+        for(auto it=bins.rbegin();it!=bins.rend();++it){
+            const int end=it->first;const auto& bin=it->second;
+            if(end<4096||bin.width<2||bin.width>8||bin.limit<bin.width+2||bin.measured)continue;
+            Engine::TraceLookahead plan;
+            plan.round=e.executionRound+1;plan.depth=depth;plan.count=end;plan.phi=e.phi;
+            for(size_t id:ids)if(selected[0][id]==end&&current[0][id]<end){
+                const double angle=e.theta[id];
+                if(!work.FreshTraceRow(depth,end,angle)||work.HasStartedTrace(depth,end,angle)||
+                   !work.HasBasePrefix(depth,end/2,angle,true))break;
+                plan.anchors.push_back(angle);
+            }
+            if(plan.anchors.size()!=bin.width)continue;
+            const size_t cap=std::min({size_t(8),bin.limit-bin.width,128-occupied});
+            std::vector<size_t> rows;
+            std::set<size_t> seen;
+            for(const auto* item:order){
+                if(rows.size()>=cap||seen.size()>=512)break;
+                if(item->nodes.size()<2)continue;
+                for(size_t id:item->nodes){
+                    if(!std::binary_search(ids.begin(),ids.end(),id)||!seen.insert(id).second||
+                       coupled.count(id)||wanted[0][id]!=end||2LL*current[0][id]!=end||
+                       selected[0][id]!=current[0][id])continue;
+                    bool single=true;
+                    for(size_t l=1;l<current.size();++l)
+                        if(selected[l][id]!=current[l][id]||wanted[l][id]!=current[l][id])single=false;
+                    const int guard=residual->front()[id];const double x=e.theta[id];
+                    if(!single||guard<=0||guard>current[0][id]||
+                       !work.FreshTraceRow(depth,end,x)||work.HasStartedTrace(depth,end,x)||
+                       !work.HasBasePrefix(depth,end/2,x,true)||!work.HasBasePrefix(depth,guard,x,false))continue;
+                    rows.push_back(id);
+                    if(rows.size()==cap)break;
+                }
+            }
+            if(rows.size()<2)continue;
+            auto joint=selected,separate=current;
+            for(size_t id:rows)joint[0][id]=separate[0][id]=end;
+            const auto both=quote(joint);
+            if(!both.profiled||both.jobs!=price.jobs||!(both.seconds>0.)||
+               !(both.seconds<=std::min(limit,1.08*price.seconds)))continue;
+            const auto apart=quote(separate);
+            if(!apart.profiled||!apart.jobs||!(apart.seconds>0.)||!std::isfinite(apart.seconds)
+               ||both.seconds>price.seconds+.20*apart.seconds||
+               both.seconds>.85*(price.seconds+apart.seconds))continue;
+            for(size_t id:rows)plan.extra.push_back(e.theta[id]);
+            std::sort(plan.extra.begin(),plan.extra.end());
+            e.traceLookahead=std::move(plan);
+            out.cached=rows;out.cachedTogether=both.seconds;out.cachedApart=apart.seconds;
+            price=both;
+            break;
+        }
+    }
     return out;
 }
 template<class Quote>
