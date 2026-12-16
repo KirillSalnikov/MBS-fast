@@ -120,6 +120,27 @@ int main(int argc,char** argv){try{
 
         auto raw=[](const std::string& path){std::ifstream file(path,std::ios::binary);Require(bool(file),"missing physical publication "+path);
             return std::string((std::istreambuf_iterator<char>(file)),{});};
+        for(const auto& name:{"fullauto_checkpoint.bin","intermediate_current.json","fullauto_status.json",
+                              "final_parameters.json","mueller_fullauto.dat","requested_theta.csv"})
+            Reject([&]{e.ExportMemoryObservation(e.root+"/"+name,"{}");},"non-observation treated as a heartbeat");
+        e.WriteExecutionProgress(true);
+        Require(e.progressPublications>=2&&e.progressPublicationWall>=e.progressPublicationPeak
+                &&raw(e.root+"/execution_progress.json").find("\"prior_progress_publish_wall_seconds\":")!=std::string::npos,
+                "missing publication latency counters");
+        const auto first=e.root+"/cached_prefix_consistency.csv",second=e.root+"/cached_prefix_consistency_sources.tsv";
+        const auto heartbeat=e.root+"/orientation_progress.json";
+        Atomic(first,"a");Atomic(second,"b");Atomic(heartbeat,"{\"done\":1}");
+        e.memoryPublicAt=-1;e.ExportMemoryPublic();
+        Require(raw(first)=="a"&&raw(second)=="b"&&raw(heartbeat)=="{\"done\":1}","missing live public reports");
+        Atomic(first,"a2");Atomic(second,"b2");
+        Require(mkdir((second+".tmp").c_str(),0700)==0,"cannot simulate a blocked public table");
+        Reject([&]{e.ExportMemoryPublic(true);},"public batch permission failure ignored");
+        Require(!activeAtomicFileBatch&&e.memoryExportedGenerations.at(first)!=e.memoryStore->Generation(first),
+                "partial publication was marked complete");
+        Require(rmdir((second+".tmp").c_str())==0,"cannot remove simulated failure");
+        e.ExportMemoryPublic(true);
+        Require(raw(first)=="a2"&&raw(second)=="b2","publication retry lost a table");
+        Require(stat((e.root+"/fullauto_checkpoint.bin").c_str(),&st)!=0,"live reporting created a checkpoint");
         auto stage=[&](const std::string& tag){const auto source=e.root+"/round_snapshots/"+tag;
             Directory(source);Atomic(source+"/matrix.dat",tag+" matrix");Atomic(source+"/parameters.csv",tag+" parameters");
             Atomic(e.root+"/intermediate_current.json","{\"snapshot_folder\":"+Quoted(source)+",\"matrix\":"+Quoted(source+"/matrix.dat")

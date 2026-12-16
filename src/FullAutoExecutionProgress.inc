@@ -63,6 +63,8 @@ std::vector<DispatchProgress> dispatchProgress;
 struct CompletedNativeBlock {std::string folder;unsigned seed;int offset,count,depth,phi;size_t rows;double lo,hi,completed;};
 std::vector<CompletedNativeBlock> recentNativeBlocks;
 uint64_t phaseNativeCommitted=0,phaseAngleOrientationSamples=0;
+uint64_t progressPublications=0;
+double progressPublicationWall=0,progressPublicationPeak=0;
 
 void WriteExecutionProgress(bool force=false){
     const double now=Seconds();
@@ -70,6 +72,9 @@ void WriteExecutionProgress(bool force=false){
     const double utc=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     std::ostringstream out;out<<std::setprecision(17)
         <<"{\"schema\":1,\"controller_pid\":"<<getpid()<<",\"unix_seconds\":"<<utc
+        <<",\"prior_progress_publications\":"<<progressPublications
+        <<",\"prior_progress_publish_wall_seconds\":"<<progressPublicationWall
+        <<",\"longest_prior_progress_publish_seconds\":"<<progressPublicationPeak
         <<",\"round\":"<<executionRound<<",\"phase\":"<<Quoted(executionPhase)
         <<",\"phase_elapsed_seconds\":"<<now-executionPhaseStarted
         <<",\"phase_native_blocks_committed\":"<<phaseNativeCommitted
@@ -126,7 +131,13 @@ void WriteExecutionProgress(bool force=false){
     out<<"],\"completed_block_scope\":"<<Quoted(memoryMode
         ?"verified working values; recovery requires a published periodic snapshot; angular bounds may contain gaps; not a new accuracy estimate"
         :"durably saved native blocks; folder is a logical path when packed; angular bounds may contain gaps; not a new accuracy estimate")<<"}";
-    Record(root+"/execution_progress.json",out.str());executionProgressWritten=now;
+    Record(root+"/execution_progress.json",out.str());
+    // On a slow virtual disk one publication can take longer than the
+    // sampling period. Start the next interval once this update is visible.
+    executionProgressWritten=Seconds();
+    const double elapsed=executionProgressWritten-now;
+    ++progressPublications;progressPublicationWall+=elapsed;
+    progressPublicationPeak=std::max(progressPublicationPeak,elapsed);
 }
 void SetExecutionPhase(const std::string& phase,int round=-1){
     executionPhase=phase;if(round>=0)executionRound=round;executionPhaseStarted=Seconds();

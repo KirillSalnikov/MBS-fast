@@ -113,6 +113,9 @@ void ExportCompactResults(bool force=false){
     const auto utc=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     PhysicalStorageScope disk;
     Atomic(publicRoot+"/config.json","{\"schema\":1,\"method\":"+Quoted(go?"go":"po")+",\"parameters\":"+parameters+",\"selected_state\":"+state+"}\n");
-    Atomic(publicRoot+"/status.json","{\"schema\":1,\"updated_unix\":"+Number(utc)+",\"controller\":"+state+",\"execution\":"+observation
-        +",\"recovery\":"+MemoryStorageReport()+",\"latest\":"+(lastCompactGeneration.empty()?"null":Quoted("results/"+lastCompactGeneration))+"}\n");
+    const auto status="{\"schema\":1,\"updated_unix\":"+Number(utc)+",\"controller\":"+state+",\"execution\":"+observation
+        +",\"recovery\":"+MemoryStorageReport()+",\"latest\":"+(lastCompactGeneration.empty()?"null":Quoted("results/"+lastCompactGeneration))+"}\n";
+    if(memoryMode&&!force&&!completed)ExportMemoryObservation(publicRoot+"/status.json",status);
+    else Atomic(publicRoot+"/status.json",status);
+    compactPublishedAt=Seconds();
 }

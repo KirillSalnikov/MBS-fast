@@ -235,13 +235,13 @@ struct AtomicFileBatch {
         do{rc=fsync(fd);}while(rc<0&&errno==EINTR);close(fd);
         Require(rc==0,"checkpoint flush failed "+path);
     }
-    void Commit(){
+    void Commit(bool newDirectory=true){
         Require(activeAtomicFileBatch==this,"inactive derived-file transaction");
         for(const auto& path:files)if(!durableLinks.count(path))FlushPath(path,false);
         directories.insert(folder);
         for(const auto& path:directories)FlushPath(path,true);
         // Persist the new job directory itself as well as its contents.
-        FlushPath(folder.substr(0,folder.find_last_of('/')),true);
+        if(newDirectory)FlushPath(folder.substr(0,folder.find_last_of('/')),true);
         activeAtomicFileBatch=nullptr;
     }
 };

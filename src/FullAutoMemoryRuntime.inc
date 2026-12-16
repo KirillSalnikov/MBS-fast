@@ -83,16 +83,21 @@ bool MemoryPublicFile(const std::string& name)const{
         if(name.compare(0,std::strlen(prefix),prefix)==0)return false;
     return name.size()<4||name.compare(name.size()-4,4,".tmp")!=0;
 }
+bool IsMemoryObservation(const std::string& path)const{
+    return path==root+"/execution_progress.json"||path==root+"/fullauto_storage.json"
+        ||path==root+"/orientation_progress.json"||path==root+"/cache_restore_status.json"
+        ||(!publicRoot.empty()&&path==publicRoot+"/status.json");
+}
 void ExportMemoryObservation(const std::string& path,const std::string& bytes){
-    // A live observation is replaceable, not a recovery transaction. Publish
-    // one small, complete JSON without forcing SSD/metadata durability every
-    // two seconds. Recovery still depends only on the explicit snapshot.
-    Require(path==root+"/execution_progress.json","invalid memory observation path");
+    // Readers see one complete JSON. A heartbeat may be lost on power failure.
+    // Only the explicit checkpoint is used for recovery in this mode.
+    Require(memoryMode&&IsMemoryObservation(path),"invalid memory observation path");
     const auto temporary=path+".observation.tmp";
     std::ofstream file(temporary,std::ios::binary);Require(bool(file),"cannot write live execution progress");
     file<<bytes;file.close();Require(bool(file),"cannot finish live execution progress");
     Require(rename(temporary.c_str(),path.c_str())==0,"cannot publish live execution progress");
-    if(memoryStore&&memoryStore->Exists(path))memoryExportedGenerations[path]=memoryStore->Generation(path);
+    if(memoryStore&&memoryStore->Owns(path)&&memoryStore->Exists(path))
+        memoryExportedGenerations[path]=memoryStore->Generation(path);
 }
 std::vector<std::string> MemorySavedGeometryPaths()const{
     if(!args.IsCatched("save_geometry"))return {};
@@ -207,10 +212,39 @@ void PruneMemoryMatrixGenerations(const std::string& current,const std::string& 
     }closedir(directory);
     for(const auto& path:obsolete){WorkerMemoryStage::RemoveTree(path);memoryPublishedGenerations.erase(path);}
 }
+// Group flat diagnostic tables in a single durability transaction. Each
+// complete file is renamed atomically, then all files and the directory are
+// flushed before publishing the result pointer. Keep manifests, geometry,
+// matrices and completion markers on their existing dedicated paths.
+void ExportMemoryTables(const std::vector<std::pair<std::string,std::string>>& exports){
+    if(activeAtomicFileBatch||exports.size()<2)return;
+    const auto geometry=MemorySavedGeometryPaths();
+    std::vector<std::string> files;
+    for(const auto& item:exports){
+        const auto& path=item.first;
+        if(path!=item.second||path.find_last_of('/')!=root.size()||path==root+"/requested_theta.csv"
+           ||std::find(geometry.begin(),geometry.end(),path)!=geometry.end())continue;
+        const auto name=path.substr(root.size()+1);
+        const auto suffix=[&](const std::string& end){
+            return name.size()>end.size()&&name.compare(name.size()-end.size(),end.size(),end)==0;
+        };
+        if(suffix(".csv")||suffix(".tsv")||suffix(".tsv.sources"))files.push_back(path);
+    }
+    if(files.size()<2)return;
+    AtomicFileBatch batch(root);
+    for(const auto& path:files){
+        const auto bytes=Read(path);
+        PhysicalStorageScope disk;
+        Atomic(path,bytes);
+    }
+    // The controller already published its output directory on startup.
+    {PhysicalStorageScope disk;batch.Commit(false);}
+    for(const auto& path:files)memoryExportedGenerations[path]=memoryStore->Generation(path);
+}
 void ExportMemoryPublic(bool force=false){
     if(!memoryMode)return;
     const double now=Seconds();if(!force&&memoryPublicAt>=0&&now-memoryPublicAt<10)return;memoryPublicAt=now;
-    memoryStore->Write(root+"/fullauto_storage.json",MemoryStorageReport());
+    Atomic(root+"/fullauto_storage.json",MemoryStorageReport());
     std::vector<std::pair<std::string,std::string>> exports;
     std::string intermediate,sourceFolder,publishedFolder,previousFolder;
     if(Exists(root+"/intermediate_current.json")){
@@ -232,6 +266,7 @@ void ExportMemoryPublic(bool force=false){
         if(old!=memoryExportedGenerations.end()&&old->second==entry.second)continue;
         exports.push_back({path,path});
     }
+    ExportMemoryTables(exports);
     // Explicit geometry exports may be nested below the output directory.
     // Only these exact user-selected paths are allowed outside jobs/caches.
     for(const auto& path:MemorySavedGeometryPaths())if(memoryStore->Exists(path))exports.push_back({path,path});
@@ -243,6 +278,10 @@ void ExportMemoryPublic(bool force=false){
         if(old!=memoryExportedGenerations.end()&&old->second==generation
             &&(file.first!=root+"/intermediate_current.json"||publishedFolder.empty()||publishedFolder==previousFolder))continue;
         const auto bytes=file.first==root+"/intermediate_current.json"?intermediate:Read(file.second);
+        if(!force&&IsMemoryObservation(file.first)){
+            ExportMemoryObservation(file.first,bytes);
+            continue;
+        }
         {PhysicalStorageScope disk;Directory(file.first.substr(0,file.first.find_last_of('/')));Atomic(file.first,bytes);
             if(file.first==root+"/intermediate_current.json")AtomicFileBatch::FlushPath(root,true);}
         memoryExportedGenerations[file.first]=generation;
@@ -251,6 +290,7 @@ void ExportMemoryPublic(bool force=false){
     // generation is durable. Keep the preceding generation for concurrent
     // readers; never overwrite a directory an old pointer still describes.
     PruneMemoryMatrixGenerations(publishedFolder,previousFolder);
+    memoryPublicAt=Seconds();
 }
 // This marker belongs to the scheduler, outside the in-memory file namespace.
 bool CheckpointYieldRequested()const{
