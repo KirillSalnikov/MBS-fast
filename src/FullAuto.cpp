@@ -20,6 +20,7 @@
 #include "RunConfig.h"
 #include "GOMirror.h"
 #include "cuda/GpuSupport.h"
+#include "FullAutoDispatchReplay.h"
 #include "RuntimeInfo.h"
 #include "WorkerProtocol.h"
 #include "WorkerMemoryStage.h"
@@ -893,6 +894,7 @@ struct Engine {
     bool refinementWindow=false;double refinementLo=0,refinementHi=0,refinementEps=0;
     std::string refinementParent,refinementPolicy,meanReferenceOverride;
     bool legacyProjectedShadowIdentity=false;
+    bool peerDispatchResume=false;
     bool joinedRosetteCpuFacets=false;
     bool restoreImplicitGpuPrefilter=false;
     std::set<std::string> refinementLocalJobs;bool refinementLocalJobsIndexed=false;
@@ -1693,9 +1695,21 @@ struct Engine {
         // Only the automatic two-worker layout adds a line, so single-worker
         // identities stay as they were (compatible resume compares them).
         if(automaticGpuWorkers>1)fingerprint<<"automatic_gpu_workers="<<automaticGpuWorkers<<'\n';
+        const auto maskAt=size_t(fingerprint.tellp());
         const char* visible=getenv("CUDA_VISIBLE_DEVICES");fingerprint<<"visible="<<(visible?visible:"")<<'\n';
         for(const auto& gpu:gpus)fingerprint<<"gpu="<<gpu<<'\n';
         if(capNonconvexDepth)fingerprint<<"\nnonconvex-finite-ceiling-12";
+        if(certifiedCutoffOrigin && config.useGpu && !go && !autoGpus && dispatchThreads>0
+           && gpus.size()==1 && dispatchGpus.size()==1 && gpus.front()!=dispatchGpus.front()
+           && args.IsCatched("fullauto_dispatch_gpus") && args.GetStringValue("fullauto_dispatch_gpus")=="1"
+           && args.IsCatched("fullauto_gpus") && args.GetStringValue("fullauto_gpus")=="0"
+           && Exists(root+"/fullauto_checkpoint.bin")){
+            auto trial=fingerprint.str();
+            peerDispatchResume=FullAutoDispatchReplay::OriginalMask(trial,maskAt,gpus.front(),
+                dispatchGpus.front(),Read(root+"/configuration.txt"),implicitShadowFingerprint,
+                [](const std::string& s){return Hash(s);},MatchingVisibleGpuPair);
+            if(peerDispatchResume)fingerprint.str(trial);
+        }
         signature=Hash(fingerprint.str());
         // Old projected-shadow checkpoints predate the explicit model field.
         // Retain their exact identity and worker recipe only after numerical
@@ -3494,6 +3508,12 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
     // the original JSON; signature validation checks result-affecting values.
     if(!Exists(commandFile))Atomic(commandFile,replay.str());
     if(!controller->compatibleHash.empty())Atomic(controller->root+"/controller_resume_command.json",replay.str());
+    if(controller->peerDispatchResume)
+        controller->Record(controller->root+"/gpu_dispatch_resume.json",
+            "{\"policy\":\"certified-single-peer-v1\",\"source_gpu\":"+Quoted(controller->gpus.front())
+            +",\"dispatch_gpu\":"+Quoted(controller->WorkerGpus().front())
+            +",\"signature\":"+Quoted(controller->signature)
+            +",\"profiles_match\":true,\"configuration_preserved\":true,\"native_blocks_deleted\":0}");
     if(controller->legacyProjectedShadowIdentity)
         controller->Record(controller->root+"/legacy_shadow_resume.json",
             "{\"policy\":\"certified-implicit-projected-v1\",\"model\":\"projected\","

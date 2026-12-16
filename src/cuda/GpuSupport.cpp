@@ -52,6 +52,33 @@ static cudaError_t CachedDeviceProperties(cudaDeviceProp &prop, int device)
 }
 #endif
 
+bool MatchingVisibleGpuPair(const std::string& original,const std::string& destination)
+{
+#if defined(USE_CUDA) && defined(CUDART_VERSION) && CUDART_VERSION >= 9020
+    int count = 0;
+    cudaDeviceProp a, b;
+    if (original == destination || cudaGetDeviceCount(&count) != cudaSuccess || count != 2
+        || CachedDeviceProperties(a,0) != cudaSuccess || CachedDeviceProperties(b,1) != cudaSuccess)
+        return false;
+    const auto uuid = [](const cudaDeviceProp& prop) {
+        static const char digits[] = "0123456789abcdef";
+        std::string id = "GPU-";
+        for (int i=0; i<16; ++i) {
+            if (i==4 || i==6 || i==8 || i==10) id += '-';
+            const unsigned byte = static_cast<unsigned char>(prop.uuid.bytes[i]);
+            id += digits[byte >> 4]; id += digits[byte & 15];
+        }
+        return id;
+    };
+    return uuid(a)==original && uuid(b)==destination && a.major==b.major && a.minor==b.minor
+        && a.totalGlobalMem==b.totalGlobalMem && a.multiProcessorCount==b.multiProcessorCount
+        && a.ECCEnabled==b.ECCEnabled && std::string(a.name)==b.name
+        && a.computeMode==cudaComputeModeDefault && b.computeMode==cudaComputeModeDefault;
+#else
+    (void)original; (void)destination; return false;
+#endif
+}
+
 bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
 {
 #ifndef USE_CUDA
