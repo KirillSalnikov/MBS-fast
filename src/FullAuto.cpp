@@ -3308,7 +3308,9 @@ struct Engine {
         const bool haveRaw=!controls&&std::any_of(phiCandidates.begin(),phiCandidates.end(),
             [&](int rule){return FindRawPhi(rule,pilot,depth,x)!=nullptr;});
         const bool useTiles=!haveRaw&&CanTilePhi(phiCandidates) && BuildTiledPhi(phiCandidates,depth,x,tiled);
+        auto packedPhi=PlanPackedPhi(phiCandidates,depth,x.size(),!working&&!useTiles&&!haveRaw);
         for(int candidate:phiCandidates){Require(candidate>=minPhi&&candidate<=maxPhi,"phi outside configured limits");phi=candidate;
+            StartPackedPhi(packedPhi,depth,x);
             int calibrationCount=pilot;
             PhiPilotParts fitParts,validationParts;
             const int pilotLimit=FullAutoScheduling::PilotLimit(pilot,maxCount,fixedPhi||args.IsCatched("fullauto_pilot")||config.adaptive.loadedFromFile);
@@ -3320,7 +3322,7 @@ struct Engine {
             const bool screen=scoreFloor&&bestResolved;
             const bool trained=prepared && !tiled.fit.empty();
             std::vector<Job> train;
-            if(controls&&!screen)train=trained?tiled.fit.at(candidate):PhiPilotStage(fitParts,calibrationCount,training,depth,x);
+            if(controls&&!screen)train=trained?tiled.fit.at(candidate):PhiPilotStage(fitParts,calibrationCount,training,depth,x,&packedPhi);
             double plainSeconds=0;
             Samples adjusted;
             if(!controls){
@@ -3330,7 +3332,7 @@ struct Engine {
             const bool reusedRaw=!adjusted.empty();
             std::vector<Job> valid;
             if(!reusedRaw){
-                valid=prepared?tiled.validation.at(candidate):PhiPilotStage(validationParts,calibrationCount,validation,depth,x);
+                valid=prepared?tiled.validation.at(candidate):PhiPilotStage(validationParts,calibrationCount,validation,depth,x,&packedPhi);
                 if(controls&&!prepared)RememberRawPhi(validationParts,calibrationCount,depth,x);
                 adjusted=Data(valid,false);
             }
@@ -3338,6 +3340,7 @@ struct Engine {
                 double seconds=0,setup=0,errorFloor=0;
                 for(const Job& j:valid){seconds+=std::max(1e-6,j.seconds-j.controlSetup);setup=std::max(setup,j.controlSetup);}
                 if(prepared)seconds=tiled.standaloneSeconds.at(candidate);
+                if(packedPhi.active)seconds=PlainPhiSeconds(valid);
                 const bool finite=PhiValidationErrorFloor(valid,errorFloor);
                 const double floor=seconds*std::max(double(initial)/calibrationCount,std::pow(errorFloor/statistical,2))+setup;
                 if(finite&&floor>best*(1+1e-8)){
@@ -3347,7 +3350,7 @@ struct Engine {
                     Log("phi_score_floor",info);candidatesJson<<(first?"":",")<<info;first=false;
                     break;
                 }
-                train=PhiPilotStage(fitParts,calibrationCount,training,depth,x);
+                train=PhiPilotStage(fitParts,calibrationCount,training,depth,x,&packedPhi);
             }
             std::vector<std::array<double,2>> fitted(x.size(),{{0.,0.}});
             std::vector<std::array<Mueller,2>> fittedPolar(x.size());std::array<int,16> accepted{};
@@ -3385,6 +3388,7 @@ struct Engine {
             Statistics stats=Estimate(adjusted);double seconds=reusedRaw?plainSeconds:0,setup=0;
             for(const auto& job:valid){seconds+=std::max(1e-6,job.seconds-job.controlSetup);setup=std::max(setup,job.controlSetup);}
             if(prepared)seconds=tiled.standaloneSeconds.at(candidate);
+            if(packedPhi.active)seconds=PlainPhiSeconds(valid);
             const double uncertainty=ratios?std::max(stats.maxInterval,stats.maxRatioInterval):stats.maxInterval;
             // Predict finite work to reach the requested budget. Once the
             // minimum production sample count suffices, lower variance
@@ -3427,13 +3431,19 @@ struct Engine {
             Log("phi_candidate","{\"phi\":"+Number(phi)+",\"validation_seconds\":"+Number(seconds)+",\"projected_seconds\":"+Number(score)
                 +",\"analytic_setup_once_seconds\":"+Number(setup)+",\"statistical95_scaled_M11\":"+Number(stats.maxInterval)+",\"ratio95\":"+Number(stats.maxRatioInterval)+",\"pilot_count\":"+Number(calibrationCount)+",\"interval_resolved\":"+(resolved?"true":"false")
                 +",\"depth\":"+Number(depth)+",\"theta_rows\":"+Number(x.size())+",\"fixed_phi\":"+Number(fixedPhi)+",\"working_recheck\":"+(working?"true":"false")
+                +",\"shared_parent_phi\":"+Number(packedPhi.active?packedPhi.parent:0)
+                +",\"standalone_timing_seeds\":"+Number(packedPhi.active||reusedRaw||prepared?2:8)
                 +",\"angular_cost_enabled\":"+(angularCostEnabled?"true":"false")
                 +",\"angular_pilot_resolved\":"+(angularCost.resolved?"true":"false")
                 +",\"angular_noise_allowance_ratio\":"+Number(angularCostEnabled?angularCost.maximumRatio:0.)
                 +",\"pointwise_multiplier\":"+Number(pointwiseMultiplier)+",\"angular_multiplier\":"+Number(angularMultiplier)
                 +",\"candidate_resolved\":"+(candidateResolved?"true":"false")
                 +angularDetails+",\"angular_extra_optical_jobs\":0,\"accuracy_accepted\":false}");
-            candidatesJson<<(first?"":",")<<"{\"phi\":"<<phi<<",\"native_seconds\":"<<Number(seconds)<<",\"seconds_estimated_from_two_plain_seeds\":"<<(reusedRaw?"true":"false")<<",\"analytic_setup_once_seconds\":"<<Number(setup)<<",\"score\":"<<Number(score)<<",\"validation95\":"<<Number(stats.maxInterval)<<",\"ratio95\":"<<Number(stats.maxRatioInterval)<<",\"count_per_seed\":"<<calibrationCount<<",\"interval_resolved\":"<<(resolved?"true":"false")<<",\"accepted_control_rows\":[";
+            candidatesJson<<(first?"":",")<<"{\"phi\":"<<phi<<",\"native_seconds\":"<<Number(seconds)
+                <<",\"seconds_estimated_from_two_plain_seeds\":"<<(reusedRaw?"true":"false")
+                <<",\"shared_parent_phi\":"<<(packedPhi.active?packedPhi.parent:0)
+                <<",\"standalone_timing_seeds\":"<<(packedPhi.active||reusedRaw||prepared?2:8)
+                <<",\"analytic_setup_once_seconds\":"<<Number(setup)<<",\"score\":"<<Number(score)<<",\"validation95\":"<<Number(stats.maxInterval)<<",\"ratio95\":"<<Number(stats.maxRatioInterval)<<",\"count_per_seed\":"<<calibrationCount<<",\"interval_resolved\":"<<(resolved?"true":"false")<<",\"accepted_control_rows\":[";
             for(int j=0;j<16;++j)candidatesJson<<(j?",":"")<<accepted[j];
             candidatesJson<<"],\"angular_cost_enabled\":"<<(angularCostEnabled?"true":"false")
                 <<",\"angular_pilot_resolved\":"<<(angularCost.resolved?"true":"false")

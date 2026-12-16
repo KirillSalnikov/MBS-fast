@@ -131,6 +131,7 @@ static void Run(const std::string& root,const std::string& worker){
         Require(raw[s][r][0]==blend[s].controls[r][0],"raw pilot used corrected M11");
     std::cout<<"PASS phi pilot prefix: eight native halves, full PO comparison and independent raw fallback\n";
 }
+#ifndef MBS_TEST_IMPORT_PREFIX
 int main(int argc,char** argv){
     try{DyadicFixture();
         if(argc==2&&std::string(argv[1])=="--dyadic")return 0;
@@ -138,3 +139,4 @@ int main(int argc,char** argv){
         Run(argv[1],argv[2]);return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
+#endif

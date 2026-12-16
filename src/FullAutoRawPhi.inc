@@ -50,7 +50,7 @@ Samples CheckedRawPhi(const RawPhiSource& source,int count,int depth,const std::
     projectedSeconds=4*(direct[0].seconds+direct[1].seconds);
     std::ostringstream ids,grid;
     bool first=true;
-    for(const auto& part:source.parts)for(const auto& id:part){
+    for(const auto& part:source.parts)for(const auto& id:part.ids){
         ids<<(first?"":",")<<Quoted(id);
         first=false;
     }

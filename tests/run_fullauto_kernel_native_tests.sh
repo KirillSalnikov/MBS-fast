@@ -20,3 +20,5 @@ build_probe fullauto_phi_replay_stop_probe phi_probe
 "$task_output/bin/phi_probe" "$task_output/phi_fixture" "$task_binary"
 build_probe fullauto_phi_prefix_probe phi_prefix_probe
 "$task_output/bin/phi_prefix_probe" "$task_output/phi_prefix" "$task_binary"
+build_probe fullauto_packed_phi_probe packed_phi_probe
+"$task_output/bin/packed_phi_probe" "$task_output/packed_phi" "$task_binary"

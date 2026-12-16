@@ -1,7 +1,24 @@
 // Only references to the original, unweighted pilot jobs live here. A
 // training scramble must never become a validation or production sample.
 // Calls to Stage are still responsible for checkpoint validation and I/O.
-using PhiPilotParts=std::vector<std::array<std::string,8>>;
+struct PhiPilotPart {
+    std::array<std::string,8> ids;
+    // A view of a nested azimuth rule points at the real parent receipt.
+    // The two standalone timing samples, if present, remain direct jobs.
+    int parent=0,rule=0;
+    size_t direct=8;
+    std::string recipe,parentRecipe;
+    PhiPilotPart()=default;
+    PhiPilotPart(const std::array<std::string,8>& value):ids(value){}
+    bool operator==(const PhiPilotPart& b)const{
+        return ids==b.ids&&parent==b.parent&&rule==b.rule&&direct==b.direct
+            &&recipe==b.recipe&&parentRecipe==b.parentRecipe;
+    }
+    const std::string& operator[](size_t i)const{return ids[i];}
+    std::string& operator[](size_t i){return ids[i];}
+};
+using PhiPilotParts=std::vector<PhiPilotPart>;
+#include "FullAutoPackedPhi.inc"
 
 bool MatchPhiParts(const PhiPilotParts& parts,const unsigned* family,int rule,int count,
                    int depth,const std::vector<double>& x,bool withControls)const{
@@ -9,16 +26,22 @@ bool MatchPhiParts(const PhiPilotParts& parts,const unsigned* family,int rule,in
     const auto recipe=ExecutionHash(),emptyWeights=Hash("");
     int offset=0;
     for(const auto& ids:parts){
+        if(ids.parent&&(ids.rule!=rule||ids.recipe!=recipe||ids.parentRecipe.empty()||
+                ids.direct!=(family==validation?2u:0u)||rule<=0||ids.parent<rule||
+                ids.parent%rule||((ids.parent/rule)&(ids.parent/rule-1))))return false;
+        if(!ids.parent&&ids.direct!=8)return false;
         int length=0;
         for(size_t s=0;s<8;++s){
             const auto it=cache.find(ids[s]);
             if(it==cache.end())return false;
             const auto& j=it->second;
             if(!s)length=j.count;
+            const bool nested=s>=ids.direct;
             if(j.hasControls!=withControls||j.offset!=offset||j.count!=length||length<=0
                     ||length>count-offset||(offset&&length!=offset)||j.paired||j.pairedDepth
-                    ||j.depth!=depth||j.phi!=rule||j.seed!=family[s]||j.mirrored!=mirror
-                    ||j.inputAngles!=x||j.executionHash!=recipe||j.block!=kernel.block
+                    ||j.depth!=depth||j.phi!=(nested?ids.parent:rule)||j.seed!=family[s]||j.mirrored!=mirror
+                    ||j.inputAngles!=x||j.executionHash!=(nested?ids.parentRecipe:recipe)||j.block!=kernel.block
+                    ||(nested&&j.assembled)
                     ||j.warp!=kernel.warp||j.pipeline!=kernel.pipeline||j.weightHash!=emptyWeights)
                 return false;
         }
@@ -58,11 +81,10 @@ bool ExtendPhiPilot(const PhiPilotParts& parts,const unsigned* family,int count,
 // complete.txt or a place in the production cache.
 Job JoinPhiPilot(const PhiPilotParts& parts,size_t seed){
     Require(!parts.empty()&&seed<8,"invalid phi pilot parts");
-    if(parts.size()==1)return Materialize(cache.at(parts.front()[seed]));
+    if(parts.size()==1)return PhiPilotView(parts.front(),seed);
     Job joined;
     for(const auto& part:parts){
-        const auto src=Payload(cache.at(part[seed]));
-        const auto& j=*src;
+        const auto j=PhiPilotView(part,seed);
         Require(j.offset==joined.count&&j.count>0&&(!joined.count||j.count==joined.count)
             &&j.matrix.size()==j.inputAngles.size()
             &&(!j.hasControls||j.controls.size()==j.matrix.size()),"invalid phi pilot interval");
@@ -95,17 +117,19 @@ Job JoinPhiPilot(const PhiPilotParts& parts,size_t seed){
 }
 
 std::vector<Job> PhiPilotStage(PhiPilotParts& parts,int count,const unsigned* family,int depth,
-                               const std::vector<double>& x){
+                               const std::vector<double>& x,const PackedPhi* pack=nullptr){
     const bool grow=ExtendPhiPilot(parts,family,count,depth,x);
     const int offset=grow?count/2:0;
     if(!grow)parts.clear();
-    auto jobs=Stage(count-offset,family,8,depth,x,false,false,offset);
+    PhiPilotPart ids;
+    auto jobs=pack&&pack->active?PackedPhiStage(*pack,ids,count-offset,family,depth,x,offset)
+                                :Stage(count-offset,family,8,depth,x,false,false,offset);
     Require(jobs.size()==8,"wrong phi pilot scramble count");
-    std::array<std::string,8> ids;
-    for(size_t s=0;s<8;++s)ids[s]=jobs[s].identity;
+    if(!ids.parent)for(size_t s=0;s<8;++s)ids[s]=jobs[s].identity;
     parts.push_back(ids);
-    if(!grow)return jobs;
+    if(!grow&&!ids.parent)return jobs;
     Require(MatchPhiParts(parts,family,phi,count,depth,x,controls),"incompatible phi pilot intervals");
+    if(!grow)return jobs;
     for(size_t s=0;s<8;++s)jobs[s]=JoinPhiPilot(parts,s);
     Log("phi_pilot_prefix",std::string("{\"family\":")+Quoted(family==training?"training":"validation")
         +",\"phi\":"+Number(phi)+",\"depth\":"+Number(depth)+",\"theta_rows\":"+Number(x.size())
