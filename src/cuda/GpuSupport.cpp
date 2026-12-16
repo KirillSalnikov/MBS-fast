@@ -70,10 +70,15 @@ bool MatchingVisibleGpuPair(const std::string& original,const std::string& desti
         }
         return id;
     };
+    // CUDA 13 removed computeMode from cudaDeviceProp. Query the attribute
+    // directly and reject a handoff if either device cannot report its mode.
+    int sourceMode=-1, destinationMode=-1;
     return uuid(a)==original && uuid(b)==destination && a.major==b.major && a.minor==b.minor
         && a.totalGlobalMem==b.totalGlobalMem && a.multiProcessorCount==b.multiProcessorCount
         && a.ECCEnabled==b.ECCEnabled && std::string(a.name)==b.name
-        && a.computeMode==cudaComputeModeDefault && b.computeMode==cudaComputeModeDefault;
+        && cudaDeviceGetAttribute(&sourceMode,cudaDevAttrComputeMode,0)==cudaSuccess
+        && cudaDeviceGetAttribute(&destinationMode,cudaDevAttrComputeMode,1)==cudaSuccess
+        && sourceMode==cudaComputeModeDefault && destinationMode==cudaComputeModeDefault;
 #else
     (void)original; (void)destination; return false;
 #endif
