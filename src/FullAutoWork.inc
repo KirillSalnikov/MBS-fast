@@ -2,7 +2,7 @@
 // accuracy criterion. Times are summed native worker seconds, not elapsed time.
 struct WorkForecast {
     double seconds=0,packetSaving=0;
-    size_t jobs=0,measuredWidthJobs=0,packetRateJobs=0;
+    size_t jobs=0,measuredWidthJobs=0,packetRateJobs=0,coveredScrambles=0;
     bool profiled=true,packetRates=false;
     // Unknown work still prevents a whole-round time estimate. Retain
     // the lowest affected depth for changes confined to a lower level.
@@ -571,8 +571,7 @@ public:
         if(!legs.BalancedTermsCancel())width=std::min(width,capacity(3,legs.correction));
         return width;
     }
-    // Production coverage, including projected and assembled sources. Never
-    // add work to a partially populated set of scrambles.
+    // Production coverage, including projected and assembled sources.
     bool FreshTraceRow(int depth,int count,double theta){
         for(unsigned seed:seeds)if(Covered(count,0,depth,0,seed,theta))return false;
         return true;
@@ -582,11 +581,18 @@ public:
         for(unsigned seed:seeds)missing+=!Covered(count,0,depth,0,seed,theta);
         return missing;
     }
+    unsigned MissingTraceMask(int depth,int count,double theta){
+        unsigned mask=0;
+        for(size_t i=0;i<seeds.size();++i)
+            if(!Covered(count,0,depth,0,seeds[i],theta))mask|=1u<<i;
+        return mask;
+    }
     // At restoration an individual child can already be durable while
     // the parent is not. Preserve that request's row set. The 64-sample
     // unpruned correction shared with the last completed count is not
     // evidence of progress on the next count.
-    bool HasStartedTrace(int depth,int count,double theta)const{
+    bool HasStartedTrace(int depth,int count,double theta,unsigned mask=255,
+                         std::vector<const Job*>* sharedTails=nullptr)const{
         const auto parent=e.ExecutionHash();
         const Engine::CutoffSampleCounts legs(count),prior(count/2);
         auto started=[&](int size,const std::string& tag){
@@ -597,11 +603,23 @@ public:
                     if(j.executionHash==recipe&&!j.paired&&!j.pairedDepth&&j.phi==e.phi&&
                        j.block==e.kernel.block&&j.warp==e.kernel.warp&&j.pipeline==e.kernel.pipeline&&
                        j.mirrored==e.mirror&&j.hasControls==e.controls&&
-                       std::binary_search(j.inputAngles.begin(),j.inputAngles.end(),theta))return true;
+                       std::binary_search(j.inputAngles.begin(),j.inputAngles.end(),theta)){
+                        // Outside restoration, a completed native F suffix
+                        // can cover the entire enlarged grid. The caller
+                        // requires identical sources for *every* row and
+                        // RestoreCutoffSlice still verifies each command.
+                        if(sharedTails&&size==count&&n==size/2&&offset==n&&
+                           e.ShareCutoffSlices()&&e.IsCutoffSlice(j)){
+                            sharedTails->push_back(&j);continue;
+                        }
+                        return true;
+                    }
                 }
                 return false;
             };
-            for(unsigned seed:seeds){
+            for(size_t i=0;i<seeds.size();++i){
+                if(!(mask&(1u<<i)))continue;
+                const unsigned seed=seeds[i];
                 if(contains(seed,size,0)||contains(seed,size/2,size/2))return true;
                 // A saved [N/4,N/2) is also the tail of the previous
                 // doubling. Protect an unfinished 4x growth without
@@ -673,6 +691,7 @@ public:
             for(const auto& group:groups){PhiScope scope(e,group.first);auto& work=phiWork[group.first];if(!work){work.reset(new AdditionalWork(e,seeds.data(),ignoreCoverage,productionOnly,true));work->coverageBudget=coverageBudget;}const auto part=work->Forecast(group.second,packets);
                 total.firstUnknown=std::min(total.firstUnknown,part.firstUnknown);total.unknownJobs+=part.unknownJobs;
                 total.seconds+=part.seconds;total.jobs+=part.jobs;total.measuredWidthJobs+=part.measuredWidthJobs;
+                total.coveredScrambles+=part.coveredScrambles;
                 total.packetRateJobs+=part.packetRateJobs;total.profiled=total.profiled&&part.profiled;}return total;
         }
         // Same requested rows, cache lookups and native legs in both quotes.
@@ -684,19 +703,31 @@ public:
             const auto it=planned.find(Key(r.count,r.offset,r.depth,r.pairedDepth,seed));
             return it!=planned.end()&&std::binary_search(it->second.begin(),it->second.end(),angle);
         };
-        auto missingFor=[&](const Engine::WorkRequest& r,bool requireAny){
+        auto missingFor=[&](const Engine::WorkRequest& r,bool requireAny,size_t* unpadded=nullptr){
             bool any=true;std::vector<double> missing;
             if(requireAny)for(unsigned seed:seeds){bool found=false;for(double q:r.angles)found=found||covered(r,seed,q);any=any&&found;}
             for(double q:r.angles){bool complete=true;for(unsigned seed:seeds)complete=complete&&covered(r,seed,q);if(!complete)missing.push_back(q);}
             if(requireAny&&!any)missing=r.angles;
+            if(unpadded)*unpadded=missing.size();
             if(missing.size()==1&&r.angles.size()>1){missing.push_back(r.angles.front()==missing.front()?r.angles.back():r.angles.front());std::sort(missing.begin(),missing.end());}return missing;
         };
         auto remember=[&](int n,int offset,int depth,int paired,unsigned seed,const std::vector<double>& angles){
             auto& rows=planned[Key(n,offset,depth,paired,seed)];rows.insert(rows.end(),angles.begin(),angles.end());std::sort(rows.begin(),rows.end());rows.erase(std::unique(rows.begin(),rows.end()),rows.end());
         };
         auto leaf=[&](const Engine::WorkRequest& r){
-            auto missing=missingFor(r,!e.QueueEnabled()&&!r.pairedDepth);if(missing.empty())return;
+            size_t unpadded=0;
+            auto missing=missingFor(r,!e.QueueEnabled()&&!r.pairedDepth,&unpadded);if(missing.empty())return;
+            // Prefetch skips complete scrambles of the merged leaf. A
+            // singleton may acquire a different companion in PrefixPadding.
+            // Leave it, and every partly missing scramble, at full price.
+            const bool exactSeeds=!ignoreCoverage&&e.QueueEnabled()&&unpadded>=2&&
+                unpadded<=128&&r.angles.size()<=size_t(e.maxTheta)&&
+                e.CanUseSeedGrids(r.count,r.offset,r.depth,r.pairedDepth,seeds.data());
             for(unsigned seed:seeds){
+                if(exactSeeds&&std::all_of(missing.begin(),missing.end(),
+                    [&](double q){return covered(r,seed,q);})){
+                    ++result.coveredScrambles;continue;
+                }
                 // DirectStage can reuse a completed native command for a seed
                 // even when another seed of the batch was interrupted.
                 bool exact=false;if(!ignoreCoverage&&!e.controls)for(const auto& item:e.SamplingCandidates(r.count,seed,r.depth,r.offset)){

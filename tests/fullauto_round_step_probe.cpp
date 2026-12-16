@@ -429,6 +429,72 @@ void PairedTraceWidths(const std::string& root){
         }
     }
 }
+void PartialSeedTraces(const std::string& root){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
+    e.controls=e.sharedMeans=e.balancedCorrection=e.kernel.pipeline=e.extendCutoffChild=true;
+    e.cutoffPolicy="staged-trace";e.selectedCutoff="off";e.gpus={"0"};e.dispatchThreads=4;
+    e.target=18;e.phi=64;e.orientationBlock=65536;e.executionRound=40;e.roundLimit=512;
+    const std::vector<int> depths={14};
+    const std::vector<size_t> ids={0,1,2,3,4,5,6};
+    const Budgets base(1,std::vector<int>(ids.size(),1024)),wanted(1,std::vector<int>(ids.size(),2048));
+    auto active=base;active[0][0]=active[0][1]=2048;
+    auto residual=base;
+    const auto recipe=e.ExecutionHash();
+    size_t serial=0;
+    auto add=[&](Job j,const std::string& kind){
+        j.identity="mask"+Number(++serial);j.folder=e.root+"/jobs/"+kind+j.identity;
+        e.CacheJob(j);
+    };
+    const std::vector<double> all(e.theta.begin(),e.theta.begin()+ids.size());
+    for(size_t i=0;i<8;++i){
+        Job j;e.SetSampling(j,1024,e.seeds[i],14,all,false);j.assembled=true;add(j,"j");
+        j.assembled=false;j.executionHash=Hash(recipe+" staged-fast-child-v1");add(j,"c");
+        if(i<6){
+            // Row 5 needs two scrambles, but a different pair from 0..4.
+            auto x=all;if(!i)x.erase(x.begin()+5);
+            Job old;e.SetSampling(old,2048,e.seeds[i],14,x,false);old.assembled=true;add(old,"j");
+        }else if(i==6){
+            Job other;e.SetSampling(other,2048,e.seeds[i],14,{all[5],all[6]},false);other.assembled=true;add(other,"j");
+        }
+        if(i>=4)continue;
+        for(const auto role:{" staged-fast-child-v1"," staged-balanced-child-v1"," off-child-v1"}){
+            const int count=std::string(role)==" off-child-v1"?64:std::string(role)==" staged-fast-child-v1"?2048:256;
+            Job t;e.SetSampling(t,count,e.seeds[i],14,{e.theta[8],e.theta[9]},false);
+            t.executionHash=Hash(recipe+role);t.seconds=t.traceSeconds=t.processingSeconds=.12*count;
+            t.preparedWaitSeconds=.9*t.seconds;t.diffractionSeconds=.1*t.seconds;
+            t.preparationThreads=4;t.pipelineChunks=8;add(t,"c");
+        }
+    }
+    Job tail;e.SetSampling(tail,1024,e.seeds[6],14,{all[0],all[1],all[2],all[3]},false);
+    tail.offset=1024;tail.executionHash=Hash(recipe+" staged-fast-child-v1");add(tail,"h");
+    AdditionalWork work(e,e.seeds.data());
+    Require(work.MissingTraceMask(14,2048,all[0])==192&&work.MissingTraceMask(14,2048,all[5])==129,
+            "wrong per-row missing seed masks");
+    auto quote=[&](const Budgets& b){return work.Forecast(BudgetRequests(e,depths,b,ids));};
+    const auto before=quote(active);
+    AdditionalWork blind(e,e.seeds.data(),true);
+    const std::vector<Engine::WorkRequest> pair={{2048,0,14,0,{all[0],all[1]}}};
+    const auto full=blind.Forecast(pair);
+    Require(before.profiled&&before.coveredScrambles==6&&full.coveredScrambles==0&&before.jobs>0&&
+            4*before.jobs==full.jobs&&std::abs(4*before.seconds-full.seconds)<1.e-8,
+            "fully covered scrambles still priced as native work");
+    for(int test=0;test<=4;++test){
+        auto plan=active;
+        if(test==1)plan[0][5]=2048;
+        const auto first=plan;
+        auto price=quote(plan);
+        const std::vector<std::pair<double,std::vector<size_t>>> order={{1.,{5}},{.9,{4}},{.8,{2}},{.7,{3}}};
+        const std::set<size_t> blocked=test==2?std::set<size_t>{2,3}:std::set<size_t>{};
+        const auto fill=FillRequiredBaseTraces(e,work,base,wanted,wanted,test==3?nullptr:&residual,
+            depths,ids,order,blocked,plan,price,quote,1800.,test==4);
+        if(test)Require(!fill.rows&&plan==first,"unsafe masked packet growth "+Number(test));
+        else Require(fill.rows==2&&plan[0][2]==2048&&plan[0][3]==2048&&plan[0][4]==1024&&
+            plan[0][5]==1024&&price.jobs==before.jobs&&price.coveredScrambles==6&&
+            fill.windows.find("\"shared_missing_seed_mask\":192,\"shared_suffix_sources\":1")!=std::string::npos,
+            "missing matched seed packet or changed shared tail");
+    }
+}
 void RequiredBaseTraces(const std::string& root){
     ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
     e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
@@ -1370,6 +1436,7 @@ int main(int argc,char** argv){try{
     RequiredPacketRates(root+"/required_packets");
     PricedStencil(root+"/priced_stencil");
     PairedTraceWidths(root+"/paired_trace_widths");
+    PartialSeedTraces(root+"/partial_seed_traces");
     RequiredBaseTraces(root+"/required_base");
     ResumeDemand(root+"/restored_demand");
     if(argc==3)MeasuredCutoffPartition(root+"/measured_partition",argv[2]);

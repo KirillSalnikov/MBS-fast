@@ -172,6 +172,8 @@ BaseTraceFill FillRequiredBaseTraces(
         size_t width=0,limit=0,attempts=0,pending=0;
         bool fresh=true,anchor=false,keepHalf=false,keepQuarter=false,checkResiduals=false;
         bool doublingOnly=true,observedSuffix=false,pairedWidth=false,allowPartial=false;
+        unsigned partialMask=0;
+        std::vector<const Job*> sharedTails;
         std::set<int> residuals;
         std::vector<size_t> initial,extra;
         size_t nearby=0,partial=0,freshRows=0,missingSeeds=0;
@@ -209,6 +211,25 @@ BaseTraceFill FillRequiredBaseTraces(
     for(auto& group:groups){
         auto& g=group.second;
         if(largeRound&&(!g.fresh||g.width>16))continue;
+        // A narrow window can be fully populated on some scrambles, and
+        // entirely missing on the others. Never reopen a finished scramble
+        // or alter a child that is already in progress.
+        if(!g.anchor&&!largeRound&&!restoring&&price.profiled&&g.keepHalf&&g.doublingOnly&&
+           g.width>=2&&g.width<24&&g.initial.size()==g.width&&
+           e.CanUseSeedGrids(group.first,0,depth,0,e.seeds.data())){
+            const int end=group.first;
+            const auto mask=work.MissingTraceMask(depth,end,e.theta[g.initial.front()]);
+            if(mask&&mask!=255&&std::all_of(g.initial.begin(),g.initial.end(),[&](size_t id){
+                const double angle=e.theta[id];
+                std::vector<const Job*> tails;
+                if(work.MissingTraceMask(depth,end,angle)!=mask||!work.HasBasePrefix(depth,end/2,angle,true)||
+                   work.HasStartedTrace(depth,end,angle,mask,&tails))return false;
+                if(id==g.initial.front())g.sharedTails=tails;
+                return g.sharedTails==tails;
+            })){
+                g.partialMask=mask;g.anchor=true;
+            }
+        }
         if(!g.anchor||(restoring&&!g.fresh))continue;
         g.limit=work.SpareTraceWidth(depth,group.first,g.width);
         if(largeRound)g.limit=std::min(size_t(48),g.limit);
@@ -235,6 +256,7 @@ BaseTraceFill FillRequiredBaseTraces(
             if(at==groups.end()||end!=2LL*current[0][id]||wanted[0][id]<end)continue;
             auto& g=at->second;
             if(g.fresh!=fresh||g.width+g.pending>=g.limit)continue;
+            if(g.partialMask&&!partial)continue;
             if(partial&&!g.allowPartial)continue;
             const bool different=residual&&!g.residuals.count(residual->front()[id]);
             if(different!=mixed){
@@ -250,8 +272,13 @@ BaseTraceFill FillRequiredBaseTraces(
             ++g.attempts;
             if(mixed&&!storedResidual(id))continue;
             if(partial){
-                const auto missing=work.MissingTraceSeeds(depth,end,e.theta[id]);
-                if(!missing||missing==8)continue;
+                const auto mask=work.MissingTraceMask(depth,end,e.theta[id]);
+                if(!mask||mask==255)continue;
+                if(g.partialMask){
+                    std::vector<const Job*> tails;
+                    if(mask!=g.partialMask||work.HasStartedTrace(depth,end,e.theta[id],mask,&tails)||
+                       tails!=g.sharedTails)continue;
+                }
             }else if(!work.FreshTraceRow(depth,end,e.theta[id]))continue;
             if((restoring&&work.HasStartedTrace(depth,end,e.theta[id]))||
                !work.HasBasePrefix(depth,end/2,e.theta[id],g.keepHalf))continue;
@@ -322,9 +349,9 @@ BaseTraceFill FillRequiredBaseTraces(
             // Only extend an existing multi-row doubling with the same half
             // for every original row. SeedGrids retains the required mate.
             const bool single=g.freshRows==1&&g.width>=2&&g.width<24&&g.doublingOnly;
-            if((g.freshRows<2&&!single)||!g.keepHalf||g.width+g.pending>=g.limit||g.attempts>=512||
+            if((g.freshRows<2&&!single&&!g.partialMask)||!g.keepHalf||g.width+g.pending>=g.limit||g.attempts>=512||
                !e.CanUseSeedGrids(step.first,0,depth,0,e.seeds.data()))continue;
-            if(single)g.limit=std::max(g.width+g.pending,std::min(g.limit,size_t(48)));
+            if(single||g.partialMask)g.limit=std::max(g.width+g.pending,std::min(g.limit,size_t(48)));
             g.allowPartial=true;
             g.checkResiduals=false;room=true;
         }
@@ -418,7 +445,16 @@ BaseTraceFill FillRequiredBaseTraces(
                 fewest=std::min(fewest,work.MissingTraceSeeds(depth,row.first,e.theta[row.second]));
             }
             const auto alone=quote(extras);
-            const double standalone=alone.seconds*(double(fewest)/8.);
+            // A single, uniformly covered leaf is already charged only
+            // for its pending scrambles. Do not discount those seeds twice.
+            const auto& first=rankedExtras[regular];
+            const auto mask=work.MissingTraceMask(depth,first.first,e.theta[first.second]);
+            const bool priced=lo-regular>=2&&
+                alone.coveredScrambles==8-fewest&&std::all_of(rankedExtras.begin()+regular,
+                    rankedExtras.begin()+lo,[&](const std::pair<int,size_t>& row){
+                        return row.first==first.first&&work.MissingTraceMask(depth,row.first,e.theta[row.second])==mask;
+                    });
+            const double standalone=alone.seconds*(priced?1.:double(fewest)/8.);
             if(!alone.profiled||!alone.jobs||!std::isfinite(standalone)||!(standalone>0.)||
                !(after.seconds-primary.seconds<.8*standalone)){
                 lo=regular;after=primary;
@@ -463,6 +499,8 @@ BaseTraceFill FillRequiredBaseTraces(
            <<",\"paired_trace_width\":"<<(g.pairedWidth?"true":"false")
            <<",\"partial_rows_added\":"<<g.partial<<",\"missing_row_seeds\":"<<g.missingSeeds
            <<",\"single_anchor_partial_rows\":"<<(g.freshRows==1?g.partial:0)
+           <<",\"shared_missing_seed_mask\":"<<g.partialMask
+           <<",\"shared_suffix_sources\":"<<g.sharedTails.size()
            <<",\"partial_coverage\":"<<(g.fresh?"false":"true")
            <<",\"different_cached_residual_rows\":"<<mixed
            <<",\"added_theta_ids\":[";

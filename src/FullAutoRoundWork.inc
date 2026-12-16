@@ -36,6 +36,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
     auto computePrice=[&](const Budgets& counts,bool packets){
         if(separatePhi){auto result=work.Forecast(BudgetRequests(e,depths,counts,ids));
             result.seconds+=residualForecast.seconds;result.jobs+=residualForecast.jobs;result.measuredWidthJobs+=residualForecast.measuredWidthJobs;
+            result.coveredScrambles+=residualForecast.coveredScrambles;
             result.profiled=result.profiled&&residualForecast.profiled;return result;}
         if(residualCounts&&!knots.empty()){
             auto requests=BudgetRequests(e,depths,counts,ids);
@@ -70,6 +71,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v16\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
             +",\"physical_gpus\":"+Number(RoundPhysicalGpus(e))+",\"selected_growing_rows\":"+Number(growing)
+            +",\"covered_base_scrambles\":"+Number(original.coveredScrambles)
             +",\"selected_worker_seconds\":"+(original.profiled?Number(original.seconds):"null")+",\"advisory_worker_seconds\":"+Number(budget)
             +",\"within_forecast_budget\":"+(original.profiled&&original.seconds<=budget?"true":"false")+",\"accuracy_gates_unchanged\":true}");
         e.unknownRound={};return;
@@ -565,6 +567,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"original_forecast_profiled\":"+(original.profiled?"true":"false")
         +",\"native_jobs_priced_from_measured_widths\":"+Number(accepted?forecast.measuredWidthJobs:original.measuredWidthJobs)
         +",\"native_jobs_priced_from_packet_rates\":"+Number(accepted?forecast.packetRateJobs:0)
+        +",\"covered_base_scrambles\":"+Number(accepted?forecast.coveredScrambles:original.coveredScrambles)
         +",\"trace_pack_required_only\":"+(tracePack.requiredOnly?"true":"false")
         +",\"trace_pack_from_leading_cohort\":"+(tracePack.leading?"true":"false")
         +",\"trace_pack_retained_cohorts\":"+Number(tracePack.retainedCohorts)
