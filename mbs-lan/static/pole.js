@@ -6,6 +6,7 @@ const poleProps={
  Cext:'Cext · ослабление, мкм²',Csca:'Csca · рассеяние, мкм²',Cabs:'Cabs · поглощение, мкм²',
  Qext:'Qext · эффективность ослабления',Qsca:'Qsca · эффективность рассеяния',Qabs:'Qabs · эффективность поглощения',
  projected_area:'Площадь проекции, мкм²',integral_M11:'∫ M11 dΩ, мкм²',g:'g · параметр асимметрии',
+ g2:'g₂ · второй момент Лежандра',albedo:'ω₀ · альбедо однократного рассеяния',transport:'Транспортное сечение, мкм²',
  LR:'LR · лидарное отношение, ср',LDR:'LDR · деполяризация при 180°'
 };
 const poleReferenceKeys=['M11','M22','Cext','Qext','projected_area','LR','LDR'];
@@ -23,13 +24,14 @@ function poleOptions(id,values,label,preferred){
 }
 function poleMethods(){
  const method=$('poleMethod').value;
- return poleCatalog.filter(r=>method.split('+').includes(r.method));
+ return poleCatalog.filter(r=>method==='compare'?r.method!=='ScIce':method.split('+').includes(r.method));
 }
 async function openPole(){
  poleCatalog=await api('size-series/catalog');
  poleReferenceCache.clear();
- for(const opt of $('poleMethod').options)opt.disabled=!poleCatalog.some(r=>opt.value.split('+').includes(r.method));
+ for(const opt of $('poleMethod').options)opt.disabled=opt.value!=='compare'&&!poleCatalog.some(r=>opt.value.split('+').includes(r.method));
  if($('poleMethod').selectedOptions[0].disabled)$('poleMethod').value=[...$('poleMethod').options].find(o=>!o.disabled)?.value||'';
+ if(await restoreSizeLink())return;
  await poleShapes();
 }
 async function poleShapes(){
@@ -45,8 +47,25 @@ function poleControls(query){
  const {shape,wave,method,element}=query, angular=poleKeys.includes(element), alone=method==='ScIce';
  $('poleGridDownload').hidden=!angular||alone;
  $('poleNorm').parentElement.hidden=!angular;
- $('poleState').parentElement.hidden=!method.includes('PO');
- $('poleMetric').parentElement.hidden=method!=='ADDA';
+ const methods=poleMethods().filter(r=>r.shape===shape&&r.wave===Number(wave)).map(r=>r.method);
+ $('poleState').parentElement.hidden=!methods.includes('PO');
+ const controls=$('poleCompareMethods');
+ controls.hidden=method!=='compare';
+ if(controls.dataset.scope!==shape+'/'+wave+'/'+method){
+  controls.dataset.scope=shape+'/'+wave+'/'+method;
+  controls.innerHTML='<strong>Линии расчётов</strong>'+['PO','GO','ADDA','IITM'].map(m=>{
+   const available=methods.includes(m);
+   return '<label title="'+(available?'':'В базе нет матриц этой формы и длины волны')+'"><input type="checkbox" value="'+m+'" '+(available?'checked':'disabled')+'>'+m+'</label>';
+  }).join('');
+ }
+ const metric=$('poleMetric');
+ metric.querySelector('[value=native]').disabled=methods.some(m=>['IITM','ADDA'].includes(m));
+ if(metric.dataset.method!==method){
+  metric.dataset.method=method;
+  metric.value=['compare','ADDA','IITM'].includes(method)?'xeq':'native';
+ }
+ if(metric.selectedOptions[0].disabled)metric.value='xeq';
+ $('poleModel').hidden=true;
  $('poleSizeLabel').parentElement.hidden=alone;
  $('poleFull').parentElement.hidden=alone;
  $('poleOverlay').hidden=alone;
@@ -68,18 +87,21 @@ async function loadPole(){
   $('poleElement').value='M11';$('poleScale').value='log';
  }
  const query={shape:$('poleShape').value,wave:$('poleWave').value,method:$('poleMethod').value,element:$('poleElement').value};
- poleDataset=null;poleRows=[];poleSelection=[];poleErrors=[];enablePoleExport();
+ resetSizeErrors();$('poleHeat').hidden=true;$('poleLink').hidden=true;poleDataset=null;poleRows=[];poleSelection=[];poleErrors=[];enablePoleExport();
  $('poleDownload').disabled=$('poleGridDownload').disabled=true;setPoleExportsDisabled(true);
  $('polePlot').hidden=true;$('poleFormula').hidden=true;
- if($('polePlot').data)Plotly.purge('polePlot');
+ if($('polePlot').data){Plotly.purge('polePlot');$('polePlot').sizeZoomListener=false;$('polePlot').pointListener=false}
  poleControls(query);
  if(!query.wave){$('poleStatus').textContent='Нет доступных матриц.';return}
  $('poleStatus').textContent='Загружаю данные…';
  try{
   if(query.method!=='ScIce'){
-   const result=await api('size-series?'+new URLSearchParams(query));
+   const methods=query.method==='compare'?[...$('poleCompareMethods').querySelectorAll('input:not(:disabled)')].map(b=>b.value):[query.method];
+   const replies=await Promise.all(methods.map(method=>api('size-series?'+new URLSearchParams({...query,method}))
+    .catch(e=>({rows:[],unreadable:[method],issue:method+' · '+e.message}))));
    if(generation!==poleGeneration)return;
-   poleRows=result.rows;poleErrors=result.unreadable;
+   poleRows=replies.flatMap(r=>r.rows);poleErrors=replies.flatMap(r=>r.unreadable);
+   query.issues=replies.filter(r=>r.issue).map(r=>r.issue);
   }
   poleDataset=query;
   await renderPole();
@@ -146,19 +168,23 @@ function poleValue(r,d){
   if(!sample)return null;
   if(element==='LDR')value=(sample.m11-sample.raw)/(sample.m11+sample.raw);
  }else{
-  sample={raw:r.integrals[element],sampling:['g','integral_M11'].includes(element)?'quadrature':element==='LR'?'Cext/M11(180)':'archive'};
+  sample={raw:r.integrals[element],sampling:['g','g2','integral_M11','transport'].includes(element)?'quadrature':element==='LR'?'Cext/M11(180)':'archive'};
  }
  if(!Number.isFinite(sample.raw))return null;
  if(value===undefined)value=norm?sample.raw/sample.m11:sample.raw;
  return Number.isFinite(value)?{...sample,value}:null;
 }
 function poleX(r){
- if(poleDataset.method!=='ADDA')return r.size;
- if($('poleMetric').value==='xeq')return r.xeq;
- return r.method==='ScIce'?r.xeq*r.wave/(2*Math.PI):r.size;
+ const axis=$('poleMetric').value;
+ if(axis==='native')return r.size;
+ if(r.size_estimated&&!$('poleEstimate').checked)return null;
+ return axis==='xeq'?r.xeq:axis==='radius'?r.r_eq_um:r.dmax_um;
 }
 function poleXTitle(){
- if(poleDataset.method==='ADDA')return $('poleMetric').value==='xeq'?'ka_eq = 2πr_eq / λ':'Объёмно-эквивалентный радиус r_eq, мкм';
+ const axis=$('poleMetric').value;
+ if(axis==='xeq')return 'ka_eq = 2πr_eq / λ';
+ if(axis==='radius')return 'Объёмно-эквивалентный радиус r_eq, мкм';
+ if(axis==='dmax')return 'Dmax, мкм';
  return (sizeDefinitions[poleDataset.shape]||'Размер частицы')+', мкм';
 }
 function poleSampleLabel(r){
@@ -171,19 +197,25 @@ function poleSampleLabel(r){
  }
  return ({ScIce:'Таблица ScIce-2025',quadrature:'Интегрирование по исходной сетке',archive:'Значение из расчёта'})[r.sampling]||r.sampling;
 }
+function poleAsPoints(r){
+ return $('polePoints').checked&&!$('poleSeriesTable').hidden&&r.method==='PO'&&r.value_source==='direct';
+}
+function poleSeriesName(r){
+ return [r.method,fmt(r.wave,5)+' мкм',r.method==='PO'?modeName(r.mode):'',r.method==='PO'?states[r.state]||r.state:'',
+    r.method==='PO'?r.series_label:'',poleAsPoints(r)?'Прямой расчёт':''].filter(Boolean).join(' · ');
+}
 function poleTraces(rows,d){
  const groups=new Map(),traces=[];
- const asPoints=r=>$('polePoints').checked&&d.theta===180&&r.method==='PO'&&r.value_source==='direct';
  for(const r of rows){
-  const key=[r.method,fmt(r.wave,5)+' мкм',r.method==='PO'?modeName(r.mode):'',r.method==='PO'?states[r.state]||r.state:'',
-    r.method==='PO'?r.series_label:'',asPoints(r)?'Прямой расчёт':''].filter(Boolean).join(' · ');
+  const key=poleSeriesName(r);
   if(!groups.has(key))groups.set(key,[]);
   groups.get(key).push(r);
  }
  for(const [name,points] of groups){
   points.sort((a,b)=>a.x-b.x);
   const first=points[0],scice=first.method==='ScIce';
-  const color=scice?({'0.355':'#087b65','0.532':'#b64419','1.064':'#b22a78'}[first.wave]||'#b64419'):palette[traces.length%palette.length];
+  const color=scice?({'0.355':'#2876bc','0.532':'#b64419','1.064':'#b22a78'}[first.wave]||'#b64419'):
+   ({GO:'#097867',ADDA:'#2c56b7',IITM:'#ac367e'}[first.method]||seriesColor(traces.length));
   const line=[],extra=[];
   for(let i=0;i<points.length;){
    let j=i+1;while(j<points.length&&points[j].x===points[i].x)j++;
@@ -198,17 +230,18 @@ function poleTraces(rows,d){
     name,meta:{legendLabel:name},legendgroup:name,showlegend:legend,mode,connectgaps:false,
     line:{width:scice?2:2.4,color,dash:scice?'dash':'solid'},marker:{color,size:7,symbol:scice?'diamond':'circle'},
     customdata:series.map(r=>r?[poleSampleLabel(r),r.size_label+(r.diameter_um!=null?' · D '+fmt(r.diameter_um,5)+' мкм':''),
-      r.source,r.m_real!=null?'n = '+r.m_real+' · k = '+r.m_imag:'']:[]),
-    hovertemplate:'%{customdata[1]}<br>x = %{x:.7g} · '+d.element+(d.norm?' / M11':'')+' = %{y:.8g}<br>%{customdata[0]}<br>%{customdata[2]}<br>%{customdata[3]}<extra>%{fullData.name}</extra>'});
+      r.source,r.m_real!=null?'n = '+r.m_real+' · k = '+r.m_imag:'',
+      $('poleMetric').value==='native'?'':r.size_basis||'',[r.error_percent==null?'':'Оценка расчёта '+fmt(r.error_percent,4)+'%',r.fixed_dpl?'DPL '+r.fixed_dpl:'',r.N?'N '+r.N:''].filter(Boolean).join(' · '),r.id]:[]),
+    hovertemplate:'%{customdata[1]}<br>x = %{x:.7g} · '+d.element+(d.norm?' / M11':'')+' = %{y:.8g}<br>%{customdata[0]}<br>%{customdata[2]}<br>%{customdata[3]}<br>%{customdata[4]}<br>%{customdata[5]}<extra>%{fullData.name}</extra>'});
   }
-  if(asPoints(first)){add(points,'markers',true);continue}
+  if(poleAsPoints(first)){add(points,'markers',true);continue}
   add(line,scice&&line.length>2?'lines':'lines+markers',true);
   add(extra,'markers',!line.some(Boolean));
  }
  return traces;
 }
 function poleHints(d,available,compatible){
- const hints={LDR:'LDR = (M11 − M22) / (M11 + M22) при 180°. Для ScIce используется опубликованное DR.',
+ const hints={g2:'g₂ = ⟨(3 cos²θ − 1) / 2⟩ с весом M11 по полной сфере.',albedo:'ω₀ = Csca / Cext по сохранённым сечениям.',transport:'Транспортное сечение Cext − g Csca по сохранённым сечениям и g из полной угловой матрицы.',LDR:'LDR = (M11 − M22) / (M11 + M22) при 180°. Для ScIce используется опубликованное DR.',
   LR:'LR = Cext / M11(180°). Для ScIce используется опубликованное LR.',
   g:'g = ∫ M11 cos θ dΩ / ∫ M11 dΩ. Оценка только по полным матрицам 0–180°.',
   integral_M11:'Оценка на исходной сетке 0–180°. Для GO используются телесные углы бинов, для остальных матриц — метод трапеций по cos θ.'};
@@ -216,7 +249,7 @@ function poleHints(d,available,compatible){
  if(d.angular&&poleDataset.method!=='ScIce'){
   if(!d.interpolate)notes.push('Только узлы исходной сетки.');
   if(d.norm)notes.push('Отношение вычисляется после выбора значений Mij и M11 в заданном направлении.');
-  if(poleDataset.method.includes('GO'))notes.push('GO содержит средние по угловым бинам.');
+  if(poleGridRows.some(r=>r.method==='GO'))notes.push('GO содержит средние по угловым бинам.');
  }else if(!d.angular)notes.push(hints[d.element]||'Показаны только сохранённые значения. Пропуски не заменяются нулём.');
  if(poleDataset.method==='ScIce')notes.push('ScIce-2025 публикует M11 и M22 только при 180°, а также LDR, LR, Cext, Qext и площадь проекции.');
  $('poleFormula').textContent=notes.join(' ');$('poleFormula').hidden=!notes.length;
@@ -229,18 +262,24 @@ async function renderPole(){
  const dataset=poleDataset,render=++poleRender;
  if(!dataset)return;
  const {method,shape,wave,element}=dataset,alone=method==='ScIce';
- poleSelection=[];poleGridRows=[];enablePoleExport();setPoleExportsDisabled(true);
+ resetSizeErrors();$('poleLink').hidden=true;$('poleHeat').hidden=true;poleSelection=[];poleGridRows=[];enablePoleExport();setPoleExportsDisabled(true);
  $('poleDownload').disabled=$('poleGridDownload').disabled=true;
  let d;
  try{d=poleDirection()}catch(e){$('polePlot').hidden=true;$('poleStatus').textContent=e.message;return}
- $('poleSeriesTable').hidden=!method.includes('PO')||d.theta!==180;
+ $('poleSeriesTable').hidden=!poleRows.some(r=>r.method==='PO')||d.theta!==180;
  $('polePoints').parentElement.hidden=$('poleSeriesTable').hidden;
  const state=$('poleState').value;
- const eligible=poleRows.filter(r=>r.method!=='PO'||!state||
-  (state==='published')===['final','reference','archived','converged'].includes(r.state));
- renderSizeList('pole',eligible);
- const selected=eligible.filter(r=>sizeChecked('pole',r.size));
+ const enabled=new Set([...$('poleCompareMethods').querySelectorAll('input:checked')].map(b=>b.value));
+ const datasets=poleRows.filter(r=>(method!=='compare'||enabled.has(r.method))&&(r.method!=='PO'||!state||
+  (state==='published')===['final','reference','archived','converged'].includes(r.state)));
+ const models=datasets.filter(r=>r.size_estimated);
+ $('poleModel').hidden=!models.length||$('poleMetric').value==='native';
+ $('poleModelText').textContent=models.length?models.length+' шт. · '+models[0].size_basis:'';
+ const eligible=datasets.filter(r=>Number.isFinite(poleX(r))&&poleX(r)>0);
+ renderSizeList('pole',eligible.map(r=>({...r,size:poleX(r)})));
+ const selected=eligible.filter(r=>sizeChecked('pole',poleX(r)));
  poleGridRows=selected.filter(r=>r.curve?.[element]);
+ setupSizeHeat();
  $('poleGridDownload').disabled=!poleGridRows.length;
  $('poleGridDownload').title='Сетка 0–180° для выбранных расчётов. Пропуски отмечены как missing. ScIce доступна в таблице графика.';
  const compatible=poleReferenceKeys.includes(element)&&(!d.angular||d.theta===180);
@@ -255,14 +294,14 @@ async function renderPole(){
   if(p)local.push({...r,...p,x:poleX(r)});
  }
  const refs=[],failures=[];
- if(compatible&&waves.length&&(alone||selected.length)){
+ if(compatible&&waves.length&&(alone||selected.length||method==='compare'&&!enabled.size)){
   $('poleStatus').textContent='Загружаю линии ScIce…';
   const data=await Promise.all(waves.map(w=>poleRef(shape,w).catch(()=>{failures.push(w);return []})));
   if(dataset!==poleDataset||render!==poleRender)return;
   const sizes=(local.length?local:selected).map(poleX),lo=Math.min(...sizes),hi=Math.max(...sizes);
   for(const series of data){
    let left=null,right=null;
-   const clipped=!alone&&!$('poleFull').checked;
+   const clipped=!alone&&sizes.length>0&&!$('poleFull').checked;
    for(const r of series){
     const x=poleX(r),p=poleValue(r,d);
     if(!p||!Number.isFinite(x))continue;
@@ -276,7 +315,22 @@ async function renderPole(){
   }
  }
  const rows=[...local,...refs];
- const status=[];
+ const status=[...(dataset.issues||[])];
+ if($('poleMetric').value!=='native'&&selected.some(r=>r.size_estimated))status.push('Использованы оценочные диаметры');
+ if($('poleMetric').value==='dmax'&&shape==='droxtal')status.push('В ScIce Dmax равен диаметру описанной сферы');
+ if($('poleMetric').value!=='native'&&shape.startsWith('arb'))status.push('Пересчёт по V/Dmax³ соответствующей формы ScIce');
+ if(datasets.length>eligible.length)status.push('без размера по X — '+(datasets.length-eligible.length));
+ if(!alone&&selected.some(r=>r.method==='IITM')&&element==='LDR'){
+  status.push('IITM без подтверждения сходимости LDR — '+selected.filter(r=>r.method==='IITM'&&!r.ldr_converged).length);
+ }
+ if(shape==='bullet_rosette'&&selected.some(r=>r.method==='PO')&&selected.some(r=>['ADDA','IITM'].includes(r.method))){
+  status.push('У PO пропорции ветвей зависят от размера, у ADDA и IITM форма фиксирована.');
+ }
+ if(['column','bullet','plate'].includes(shape)&&selected.some(r=>r.method==='ADDA'))status.push('У ADDA пропорции фиксированы. Проверьте соответствие геометрии других серий.');
+ if(method==='compare'){
+  const absent=[...enabled].filter(m=>!local.some(r=>r.method===m));
+  if(absent.length)status.push('без точек — '+absent.join(', '));
+ }
  if(!alone){
   status.push('Расчётов на графике — '+local.length+' из '+selected.length);
   if(d.angular){
@@ -307,12 +361,14 @@ async function renderPole(){
  const layout=axes(d.label,$('poleScale').value,true);
  layout.xaxis.type=$('poleXScale').value;layout.xaxis.title.text=poleXTitle();
  layout.yaxis.automargin=true;layout.xaxis.automargin=true;
- dataset.title=$('poleShape').selectedOptions[0].textContent+' · '+d.label+' · '+method+' · λ '+wave+' мкм';
+ dataset.title=$('poleShape').selectedOptions[0].textContent+' · '+d.label+' · '+(method==='compare'?[...enabled].join(' + '):method)+' · λ '+wave+' мкм';
  await Plotly.react('polePlot',traces,layout,{responsive:true,displaylogo:false});
  if(dataset!==poleDataset||render!==poleRender)return;
  $('polePlot').dataset.title=dataset.title;
  $('polePlot').dataset.sizeScope='size_'+method+(d.angular?'_'+d.theta+'deg':'');
  setPoleExportsDisabled(!traces.length);
+ bindSizePoint();
+ await setSizeGroups(rows,traces);
 }
 function poleSave(parts,name){
  const url=URL.createObjectURL(new Blob(parts,{type:'text/tab-separated-values;charset=utf-8'}));
@@ -325,7 +381,7 @@ function poleTSV(row){
 }
 $('poleDownload').onclick=guarded(()=>{
  const d=poleDirection();
- const fields=['id','method','shape','size','size_label','xeq','diameter_um','wave','mode','state','round','error_percent','source','source_row','current_series','series_label','matrix_path','sha256','m_real','m_imag'];
+ const fields=['id','method','shape','size','size_label','xeq','r_eq_um','dmax_um','size_basis','size_estimated','model_diameter_um','ldr_converged','diameter_um','wave','mode','state','round','error_percent','source','source_row','current_series','series_label','matrix_path','sha256','m_real','m_imag'];
  const lines=[poleTSV(['x', 'x_axis', 'theta_deg',d.element+(d.norm?'_over_M11':''),'sampling','left_deg','right_deg','source_at_180','M11',d.element==='LDR'?'M22':'raw',...fields])];
  for(const r of [...poleSelection].sort((a,b)=>a.x-b.x)){
   lines.push(poleTSV([r.x,poleXTitle(),d.theta,r.value,r.sampling,r.left,r.right,d.theta===180?r.value_source:null,r.m11,
@@ -336,13 +392,13 @@ $('poleDownload').onclick=guarded(()=>{
 $('poleGridDownload').onclick=guarded(()=>{
  const d=poleDirection();
  if((d.n+1)*poleGridRows.length>1500000)throw Error('Для этой таблицы выберите меньше размеров или увеличьте шаг сетки.');
- const parts=[poleTSV(['method','shape','wave_um','size_um','xeq','theta_deg',d.element+(d.norm?'_over_M11':''),'sampling','left_deg','right_deg','M11','raw','id'])];
+ const parts=[poleTSV(['method','shape','wave_um','size_um','xeq','dmax_um','r_eq_um','size_estimated','theta_deg',d.element+(d.norm?'_over_M11':''),'sampling','left_deg','right_deg','M11','raw','id'])];
  for(const r of poleGridRows){
   const lines=[];
   for(let i=0;i<=d.n;i++){
    const theta=Number((180*i/d.n).toFixed(10));
    const p=poleValue(r,{...d,theta});
-   lines.push(poleTSV([r.method,r.shape,r.wave,r.size,r.xeq,theta,p?.value,p?.sampling||'missing',p?.left,p?.right,p?.m11,p?.raw,r.id]));
+   lines.push(poleTSV([r.method,r.shape,r.wave,r.size,r.xeq,r.dmax_um,r.r_eq_um,r.size_estimated,theta,p?.value,p?.sampling||'missing',p?.left,p?.right,p?.m11,p?.raw,r.id]));
   }
   parts.push(lines.join(''));
  }
@@ -369,6 +425,6 @@ $('poleRange').oninput=guarded(async()=>{
  $('poleTheta').value=Number((180*Number($('poleRange').value)/Number($('poleRange').max)).toFixed(10));
  await renderPole();
 });
-for(const id of ['poleXScale','poleScale','poleNorm','poleState','poleFull','polePoints','poleTheta','poleStep','poleInterpolate','poleMetric']){
+for(const id of ['poleXScale','poleScale','poleNorm','poleState','poleFull','polePoints','poleTheta','poleStep','poleInterpolate','poleMetric','poleEstimate','poleCompareMethods']){
  $(id).onchange=guarded(renderPole);
 }

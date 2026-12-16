@@ -45,7 +45,8 @@ def _rows(shape,wave,n,k,path,mtime):
                 if raw.get(field) and math.isfinite(float(raw[field])):
                     props[key] = float(raw[field])
             result.append(dict(xeq=float(raw['xeq']),integrals=props,id=f'{path.stem}:{line}',method='ScIce',shape=shape,mode=None,
-                               size=size,size_label=f'{axis} = {size:g} мкм',wave=wave,state='reference',
+                               size=size,dmax_um=float(raw['Dmax']) if raw.get('Dmax') else None,
+                               r_eq_um=float(raw['xeq'])*wave/(2*math.pi),size_basis='ScIce · xeq',size_label=f'{axis} = {size:g} мкм',wave=wave,state='reference',
                                source=path.name,source_row=line,sha256=digest,
                                diameter_um=float(raw['D']) if 'D' in raw else None,
                                m_real=n,m_imag=k,sample=f'ScIce-2025 · {family} · 180°',

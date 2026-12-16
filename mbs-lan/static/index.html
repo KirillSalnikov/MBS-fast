@@ -1,4 +1,4 @@
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#161d31"><link rel="icon" href="data:,"><title>MBS-fast · Вычислительная панель</title><link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/matrix.css"><script defer src="/static/app.js"></script><script defer src="/static/inspector.js?v=adda-20261214"></script><script defer src="/static/assembly.js"></script><script defer src="/static/matrix-filters.js"></script><script defer src="/static/refine.js"></script><script defer src="/static/compare.js?v=adda-20261214"></script><script defer src="/static/pole.js"></script><script defer src="/static/reports.js"></script><script defer src="/static/server-settings.js"></script><script defer src="/static/history.js"></script></head>
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#161d31"><link rel="icon" href="data:,"><title>MBS-fast · Вычислительная панель</title><link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/matrix.css"><script defer src="/static/app.js"></script><script defer src="/static/inspector.js?v=adda-20261214"></script><script defer src="/static/assembly.js"></script><script defer src="/static/matrix-filters.js"></script><script defer src="/static/refine.js"></script><script defer src="/static/compare.js?v=adda-20261214"></script><script defer src="/static/size-errors.js"></script><script defer src="/static/pole.js"></script><script defer src="/static/size-tools.js"></script><script defer src="/static/reports.js"></script><script defer src="/static/server-settings.js"></script><script defer src="/static/history.js"></script></head>
 <body><aside><a class="brand" href="#servers"><i class="crystal"></i><span>MBS<span class="light">-fast</span></span></a><div class="navcap">РАБОЧАЯ ОБЛАСТЬ</div><nav>
 <a href="#servers" data-tab="servers"><i>▦</i> Серверы</a><a href="#create" data-tab="create"><i>＋</i> Создание очереди</a><a href="#queue" data-tab="queue"><i>≡</i> Статус очереди</a><a href="#history" data-tab="history"><i>◷</i> История</a><a href="#matrix" data-tab="matrix"><i>∿</i> База матриц</a><a href="#pole" data-tab="pole"><i>∿</i> По размерам</a><a href="#report" data-tab="report"><i>▤</i> Отчёты</a><a href="#settings" id="settingsLink" data-tab="settings" hidden><i>⚙</i> Настройки</a></nav><div class="sidefoot"><span class="tinycrystal">◇</span> PO / GO / ADDA</div></aside>
 <main><header><div><div class="crumb">MBS-fast <span>/</span> <b id="crumb">Серверы</b></div><h1 id="heading">Состояние серверов</h1></div><div class="actions"><button id="account" class="secondary">Гость · Войти</button><button id="refresh" class="secondary">↻ &nbsp; Обновить</button></div></header><p id="notice" role="status" hidden></p>
@@ -152,16 +152,17 @@
   <div class="sectionline poleExports"><button class="secondary" type="button" data-grapher-export="pole" data-format="bas" disabled title="Скачать автономный скрипт Grapher с точками">Grapher · BAS</button>
         <button class="secondary" type="button" data-grapher-export="pole" data-format="gpj-kit" disabled title="Распакуйте ZIP и запустите Build-GPJ.cmd в Windows с Grapher">Собрать GPJ · ZIP</button><button type="button" class="secondary" id="poleSeriesTable" hidden>Все элементы PO при 180° · TSV</button><button class="secondary" id="poleDownload" disabled>График · TSV</button><button class="secondary" id="poleGridDownload" disabled>Общая сетка · TSV</button></div>
   <div class="poleControls">
-    <label>Метод<select id="poleMethod"><option>PO</option><option>GO</option><option value="PO+GO">PO и GO</option><option>ADDA</option><option>ScIce</option></select></label>
+    <label>Метод<select id="poleMethod"><option value="compare">Сравнение методов</option><option>PO</option><option>GO</option><option value="PO+GO">PO и GO</option><option>ADDA</option><option>IITM</option><option>ScIce</option></select></label>
     <label>Форма частицы<select id="poleShape"></select></label>
     <label>λ, мкм<select id="poleWave"></select></label>
     <label>Состояние PO · FullAuto<select id="poleState"><option value="published">Итоговые и архивные</option><option value="">Все, включая промежуточные</option><option value="partial">Только промежуточные</option></select></label>
-    <label hidden>Величина по X<select id="poleMetric"><option value="xeq">ka_eq</option><option value="radius">Радиус r_eq, мкм</option></select></label>
+    <label>Величина по X<select id="poleMetric"><option value="xeq">ka_eq</option><option value="radius">Радиус r_eq, мкм</option><option value="dmax">Dmax, мкм</option><option value="native">Исходный размер, мкм</option></select></label>
     <label>Параметр по Y<select id="poleElement"></select></label>
     <label>Представление<select id="poleNorm"><option value="">Без нормировки</option><option value="ratio">Mᵢⱼ / M₁₁</option></select></label>
     <label>Масштаб X<select id="poleXScale"><option value="linear">Линейный</option><option value="log" selected>Логарифмический</option></select></label>
     <label>Масштаб Y<select id="poleScale"><option value="linear">Линейный</option><option value="log" selected>Логарифмический</option></select></label>
   </div>
+  <div class="poleChecks" id="poleCompareMethods"></div>
   <div id="poleAngles">
     <label>Угол θ, °<input id="poleTheta" type="number" min="0" max="180" step="any" value="180"></label>
     <label>Шаг сетки, °<input id="poleStep" type="number" min="0.001" max="180" step="any" value="1"></label>
@@ -169,6 +170,7 @@
     <button class="secondary" id="poleBack">Назад · 180°</button>
     <div class="poleChecks"><label><input id="poleInterpolate" type="checkbox" checked>Линейная интерполяция</label></div>
   </div>
+  <div id="poleModel" class="poleChecks" hidden><label><input id="poleEstimate" type="checkbox">Оценить недостающие диаметры по модели</label><span class="muted" id="poleModelText"></span></div>
   <details class="methodSizes"><summary id="poleSizeLabel">Размеры PO, мкм</summary>
     <div class="actions"><button type="button" class="secondary" id="poleAllSizes">Все размеры</button><button type="button" class="secondary" id="poleNoSizes">Снять выбор</button></div>
     <div class="sizeOptions" id="poleSizes"></div>
@@ -180,6 +182,30 @@
   </div>
   <p class="muted" id="poleReference"></p><p id="poleFormula" class="muted" hidden></p>
   <p id="poleStatus" role="status"></p><div id="poleImageActions" class="imageActions" hidden></div><div id="polePlot"></div>
+  <div class="actions poleInfo"><span class="muted">Нажмите точку на графике для просмотра исходных данных.</span><button class="secondary" id="poleShare">Ссылка на график</button></div><input id="poleLink" readonly hidden aria-label="Ссылка на график">
+  <div id="poleErrorsPanel" hidden>
+    <div class="sectionline"><h2>Расхождение с эталоном</h2>
+      <button id="poleErrorDownload" class="secondary" disabled>Сравнение · TSV</button></div>
+    <div class="poleControls">
+      <label>Эталонная линия<select id="poleBaseline"></select></label>
+      <label>Величина по Y<select id="poleErrorKind"><option value="relative">|Δ| / |эталон|, %</option><option value="absolute">|Δ|</option><option value="signed">Δ со знаком</option></select></label>
+      <label>Эталон по размеру<select id="poleMatch"><option value="auto">Автоматически</option><option value="linear">Линейно по X</option><option value="exact">Точные совпадения</option><option value="log">Логарифмически по X и Y</option></select></label>
+      <label>Допуск, %<select id="poleTolerance"><option>1</option><option selected>5</option><option>10</option></select></label>
+    </div>
+    <div class="poleChecks"><label><input id="poleOtherWaves" type="checkbox">Сравнить также разные длины волн</label></div>
+    <p id="poleErrorStatus" class="muted" role="status"></p><div id="poleErrorImages" class="imageActions" hidden></div>
+    <div id="poleErrorPlot"></div>
+    <div class="scrolltable" id="poleErrorSummary"></div>
+    <details id="poleRanges"><summary>Участки в пределах 1%, 5% и 10%</summary><div id="poleIntervals"></div></details>
+    <p class="muted">Δ = значение − эталон. Относительная L₂ по сопоставленным размерам равна 100 √(ΣΔ² / Σэталон²). При нулевом эталоне относительная ошибка не определена. Участки объединяют соседние проверенные точки, без гарантии между ними.</p>
+  </div>
+  <details id="poleHeat" hidden><summary>Карта по размерам и углам</summary>
+   <div class="poleControls">
+    <label>Расчётная серия<select id="poleHeatSeries"></select></label>
+    <label>Сравнить с<select id="poleHeatReference"></select></label>
+   </div>
+   <p class="muted" id="poleHeatNote"></p><div id="poleHeatPlot"></div>
+  </details>
 </article></section>
 <section id="report" hidden><article><div class="sectionline"><h2>Завершённые расчёты</h2><label>Период<select id="reportPeriod"><option value="day">За сутки</option><option value="week">За 7 дней</option><option value="month">За 30 дней</option><option value="all">За всё время</option></select></label></div><p id="reportDates" class="muted"></p><div id="reportMetrics" class="stats"></div><div id="reportTable" class="scrolltable"></div><p id="reportNotes" class="muted"></p></article></section></main>
 <dialog id="inspect"><div class="sectionline"><div><div id="inspectHost" class="muted"></div><h2 id="inspectTitle">Детали расчёта</h2></div><button type="button" id="inspectClose" class="secondary" autofocus>Закрыть</button></div><div id="inspectBody" aria-live="polite"></div></dialog>

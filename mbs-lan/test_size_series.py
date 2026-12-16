@@ -11,7 +11,10 @@ import size_series as ss
 def test_moments():
     theta=np.array([0,45,90,135,180])
     y=np.ones(5)
-    assert ss.angular_moments(theta,y)==pytest.approx(dict(integral_M11=4*math.pi,g=0))
+    m=ss.angular_moments(theta,y)
+    assert m['integral_M11']==pytest.approx(4*math.pi)
+    assert abs(m['g'])<1e-14
+    assert abs(ss.angular_moments(np.linspace(0,180,1801),np.ones(1801))['g2'])<1e-5
     assert ss.angular_moments(theta[1:],y[1:])=={}
     assert ss.angular_moments(theta,y,y)=={}
     bins=np.array([1.,2.,4.,2.,1.])*4*math.pi/10
@@ -59,3 +62,44 @@ def test_integrals_linked_by_archive(tmp_path,monkeypatch):
     row=ss.record(pub,dict(id='local-1',source='test',method='PO'),'Qext')
     assert row['integrals']==dict(Qext=2,Cext=8)
     assert row['curve'] is None
+
+
+def test_common_sizes_and_estimates():
+    from size_axes import add_sizes
+    c=dict(method='PO',shape='column',wave=.532,size=10,diameter_um=4)
+    add_sizes(c)
+    assert c['dmax_um']==pytest.approx(math.hypot(10,4))
+    assert 4*math.pi*c['r_eq_um']**3/3==pytest.approx(103.92304845413261)
+    assert not c['size_estimated']
+    b=dict(method='PO',shape='bullet',wave=.532,size=10,diameter_um=4)
+    add_sizes(b)
+    assert 4*math.pi*b['r_eq_um']**3/3==pytest.approx(115.20740724621058)
+    assert b['dmax_um']==pytest.approx(13.407522961932521)
+    m=dict(method='GO',shape='column',wave=.532,size=10)
+    add_sizes(m)
+    assert m['size_estimated'] and m['model_diameter_um']==7
+    r=dict(method='PO',shape='bullet_rosette',wave=.355,size=10)
+    add_sizes(r)
+    assert 4*math.pi*r['r_eq_um']**3/3==pytest.approx(130.64973612840578)
+    assert r['xeq']==pytest.approx(r['r_eq_um']*2*math.pi/.355)
+
+
+def test_iitm_fp64(tmp_path,monkeypatch):
+    import json
+    import iitm_catalog
+    monkeypatch.setattr(iitm_catalog,'ROOT',tmp_path)
+    pub=SimpleNamespace(catalog=lambda:[])
+    assert not ss.series(pub,'bullet_rosette',.355,'IITM','M11')['rows']
+    jobs=['s000_bullet_rosette_w0p355','s001_bullet_rosette_w0p355']
+    data=np.arange(96).reshape(2,3,4,4)+1.
+    np.savez(tmp_path/'comparison_FP64.npz',IITM=data,job_id=jobs,xeq=[1,2],IITM_theta_deg=[0,90,180])
+    (tmp_path/'latest_comparison.json').write_text(json.dumps(dict(nr=1.3243,wavelength_um=.355)))
+    cases=[dict(job_id=j,xeq=i+1,IITM_matrix_converged=i==0,grid='sample') for i,j in enumerate(jobs)]
+    (tmp_path/'case_metadata.json').write_text(json.dumps(cases))
+    one,=ss.series(pub,'bullet_rosette',.355,'IITM','M34')['rows']
+    assert np.array_equal(one['curve']['M34'],data[0,:,2,3])
+    assert one['size']==pytest.approx(.355/(2*math.pi))
+    assert not ss.series(pub,'bullet_rosette',.532,'IITM','M11')['rows']
+    assert len(iitm_catalog.matrix_tsv(one['id']).splitlines())==4
+    with pytest.raises(KeyError):
+        iitm_catalog.matrix_tsv('../bad')

@@ -132,7 +132,23 @@ details[open]>.matrixSectionTitle:after,.matrixParameters[open]>summary:after { 
 #poleOverlay { align-items:center; border-block:1px solid #e4e8f0; padding:8px 0; }
 #poleRefs { display:contents; }
 #poleStatus { font-variant-numeric:tabular-nums; }
-#pole .sizeOptions { grid-template-columns:repeat(auto-fill,minmax(7rem,1fr)); }
+#pole .sizeOptions { grid-template-columns:repeat(auto-fill,minmax(9rem,1fr)); }
 #pole .muted { margin:6px 0; }
 #polePlot { min-height:440px; }
 @media(max-width:640px){#pole #poleOverlay { display:flex; }#poleAngles .poleSlider { flex-basis:100%; }}
+#poleErrorsPanel { margin-top:20px; border-top:1px solid #dfe3ef; padding:16px 0; min-width:0; }
+#poleErrorPlot { min-height:310px; }
+#poleErrorSummary table { width:100%; font-variant-numeric:tabular-nums; }
+#poleErrorSummary td:first-child { white-space:normal; min-width:155px; }
+#poleRanges { margin:16px 0; overflow-wrap:anywhere; }
+#poleRanges summary { cursor:pointer; font-weight:600; }
+#poleCompareMethods,#poleModel { align-items:center; }
+#pole .poleControls label { display:flex; flex-direction:column; justify-content:end; }
+#pole .poleControls select { min-width:0; }
+#poleModelText { font-size:14px; }
+@media(min-width:1051px) { #pole .poleControls:has(#poleState:not(:disabled)):has(label:not([hidden]) #poleState) label:has(#poleElement) {grid-column:span 2} }
+#poleHeat { margin:16px 0; border-top:1px solid #dfe3ef; padding:16px 0; }
+#poleHeat summary { cursor:pointer; font-weight:600; margin-bottom:8px; }
+#pole .poleInfo { justify-content:space-between; flex-wrap:wrap; margin-top:10px; }
+#poleLink { width:100%; margin-top:8px; }
+@media(min-width:641px) { #poleHeat .poleControls {grid-template-columns:repeat(2,minmax(0,1fr))} }

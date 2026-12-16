@@ -1,0 +1,32 @@
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
+const context={guarded:f=>f,$:()=>({})};
+vm.runInNewContext(fs.readFileSync(require.resolve('../static/size-errors.js'),'utf8'),context);
+const {sizeNodes,sizeReference,sizeDifference,sizeIntervals}=context;
+const points=(...pairs)=>pairs.map(([x,value])=>({x,value}));
+test('power law, linear and exact matching without extrapolation',()=>{
+ const nodes=sizeNodes(points([2,64],[1,1]));
+ assert.equal(sizeReference(nodes,2,'exact').value,64);
+ assert.equal(sizeReference(nodes,1.5,'exact'),null);
+ assert.equal(sizeReference(nodes,1.5,'linear').value,32.5);
+ assert(Math.abs(sizeReference(nodes,1.5,'log').value-1.5**6)<1e-12);
+ assert.equal(sizeReference(nodes,2.1,'linear'),null);
+ assert.equal(sizeReference(nodes,0.9,'log'),null);
+});
+test('ambiguous sizes, signed series, zeros and thresholds',()=>{
+ const ref=sizeNodes(points([1,0],[2,-2],[3,4],[4,2],[4,3],[5,4]));
+ assert.equal(sizeReference(ref,4,'exact'),null);
+ assert.equal(sizeReference(ref,4.5,'linear'),null);
+ assert.equal(sizeReference(ref,2.5,'log'),null);
+ const r=sizeDifference(points([1,1],[2,-2],[3,4],[4,1],[5,4]),ref,'exact');
+ assert.equal(r.exact,4);
+ assert.equal(r.matched[0].relative,null);
+ assert(Math.abs(r.relativeL2-100/6)<1e-9);
+ const spans=sizeIntervals(r.pairs,1);
+ assert.equal(spans.length,2);
+ assert.equal(spans[0].lo,2);
+ assert.equal(spans[0].hi,3);
+ assert.equal(spans[1].lo,5);
+});

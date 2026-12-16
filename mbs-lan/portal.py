@@ -736,6 +736,10 @@ def get_matrix(ident:str):
 @app.get('/api/matrices/{ident}/files/{kind}')
 def download_file(ident:str,kind:str,version:str=''):
     try:
+        if kind=='matrix' and ident.startswith('iitm-'):
+            data=size_series.iitm_catalog.matrix_tsv(ident)
+            return Response(data,media_type='text/tab-separated-values',
+                            headers={'Content-Disposition':'attachment; filename="IITM-mueller.tsv"'})
         if kind=='matrix':return downloads.native_matrix(publications,ident,STATE,version)
         if kind=='log':return downloads.log_download(publications,ident,STATE,version)
     except (KeyError,FileNotFoundError):

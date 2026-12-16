@@ -73,3 +73,4 @@ async function saveChartImage(plot, title, format) {
 
 addChartImageButtons($('matrixImageActions'), $('plot'), () => $('chartScope').textContent || 'Угловая зависимость');
 addChartImageButtons($('poleImageActions'), $('polePlot'), () => $('polePlot').dataset.title);
+addChartImageButtons($('poleErrorImages'), $('poleErrorPlot'), () => $('poleErrorPlot').dataset.title);

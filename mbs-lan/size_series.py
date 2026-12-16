@@ -7,12 +7,14 @@ import numpy as np
 import matrices
 import pole
 import scice
+import size_axes
+import iitm_catalog
 
 
-METHODS = {'PO':('PO',), 'GO':('GO',), 'PO+GO':('PO','GO'), 'ADDA':('ADDA',), 'ScIce':()}
-INTEGRALS = ('Cext','Csca','Cabs','Qext','Qsca','Qabs','projected_area','LR','integral_M11','g')
+METHODS = {'PO':('PO',), 'GO':('GO',), 'PO+GO':('PO','GO'), 'ADDA':('ADDA',), 'ScIce':(), 'IITM':()}
+INTEGRALS = ('Cext','Csca','Cabs','Qext','Qsca','Qabs','projected_area','LR','integral_M11','g','g2','albedo','transport')
 KEYS = ('id','shape','shape_label','size','size_label','diameter_um','wave','mode','state',
-        'source','round','error_percent','m_real','m_imag','sha256','xeq','adda_series','series_label')
+        'source','round','error_percent','m_real','m_imag','sha256','xeq','adda_series','series_label','N','fixed_dpl','precision_policy')
 
 
 def catalogue(publications):
@@ -24,6 +26,9 @@ def catalogue(publications):
         if method=='ADDA' and not row.get('adda_latest',True):
             continue
         pairs[shape,wave,method] = dict(shape=shape,shape_label=row.get('shape_label'),wave=wave,method=method)
+    if iitm_catalog.available():
+        shape,wave=iitm_catalog.SHAPE,iitm_catalog.WAVE
+        pairs[shape,wave,'IITM']=dict(shape=shape,wave=wave,method='IITM',shape_label=matrices.LABELS[shape])
     return list(pairs.values()) + [dict(**r,method='ScIce',shape_label=matrices.LABELS.get(r['shape']))
                                   for r in scice.catalogue()]
 
@@ -62,7 +67,8 @@ def angular_moments(theta, intensity, weights=None):
     total = float(energy.sum())
     if not math.isfinite(total) or total<=0:
         return {}
-    return dict(integral_M11=total,g=float((energy*mu).sum()/total))
+    return dict(integral_M11=total,g=float((energy*mu).sum()/total),
+                g2=float((energy*(3*mu**2-1)/2).sum()/total))
 
 
 @lru_cache(maxsize=256)
@@ -86,14 +92,18 @@ def record(publications,r,element):
     if len(theta)==0 or not np.isfinite(theta).all() or np.any(np.diff(theta)<=0):
         raise ValueError('Некорректная угловая сетка')
     stored = r.get('integrals')
-    if not stored and method=='PO' and entry and element in (*INTEGRALS[:7],'LR'):
+    if not stored and method=='PO' and entry and element in (*INTEGRALS[:7],'LR','albedo','transport'):
         stored = archived_integrals(ident,r.get('sha256'),entry.file.stat().st_mtime_ns)
     props = numeric(stored or {},INTEGRALS[:7])
-    if element in ('integral_M11','g'):
+    if element in ('integral_M11','g','g2','transport'):
         weights = None
         if method=='GO' and entry and not entry.group:
             weights = go_weights(entry.file,entry.file.stat().st_mtime_ns)
         props.update(angular_moments(theta,m11,weights))
+    if props.get('Cext',0)>0 and 'Csca' in props:
+        props['albedo']=props['Csca']/props['Cext']
+        if 'g' in props:
+            props['transport']=props['Cext']-props['g']*props['Csca']
     if 'Cext' in props and theta[-1]==180 and m11[-1]>0:
         props['LR'] = float(props['Cext']/m11[-1])
     row = {k:r.get(k) for k in KEYS}
@@ -113,12 +123,18 @@ def record(publications,r,element):
         row['series_label']='Последние угловые матрицы'
     else:
         row['series_label']=r['source']
+    if row.get('shape') and row.get('size') and row.get('wave'):
+        size_axes.add_sizes(row)
     return row
 
 
 def series(publications,shape,wave,method,element):
     if method not in METHODS or element not in (*matrices.ELEMENTS,'LDR',*INTEGRALS):
         raise ValueError('Неизвестный метод или параметр.')
+    if method=='IITM':
+        matched=shape==iitm_catalog.SHAPE and wave==iitm_catalog.WAVE
+        rows=iitm_catalog.series(element,INTEGRALS,angular_moments) if matched else []
+        return dict(rows=rows,reference=[],unreadable=[])
     rows,failed=[],[]
     for r in publications.catalog():
         if (r['shape']!=shape or r['wave']!=wave or r.get('method','PO') not in METHODS[method]
