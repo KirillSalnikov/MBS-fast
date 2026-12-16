@@ -18,3 +18,5 @@ build_probe fullauto_kernel_native_probe probe
 cat "$task_output/result.log"
 build_probe fullauto_phi_replay_stop_probe phi_probe
 "$task_output/bin/phi_probe" "$task_output/phi_fixture" "$task_binary"
+build_probe fullauto_phi_prefix_probe phi_prefix_probe
+"$task_output/bin/phi_prefix_probe" "$task_output/phi_prefix" "$task_binary"

@@ -3269,6 +3269,7 @@ struct Engine {
     }
 #include "FullAutoPhiScoreFloor.inc"
 #include "FullAutoTiledPhi.inc"
+#include "FullAutoPhiPrefix.inc"
 #include "FullAutoRawPhi.inc"
     void Calibrate(const std::vector<double>& x,bool working=false,bool kernelOnly=false,bool screenMean=false) {
         const int previousPhi=phi;weightTheta=x;weights.clear();polarWeights.clear();phi=fixedPhi?fixedPhi:std::max(minPhi,std::min(maxPhi,4));
@@ -3309,6 +3310,7 @@ struct Engine {
         const bool useTiles=!haveRaw&&CanTilePhi(phiCandidates) && BuildTiledPhi(phiCandidates,depth,x,tiled);
         for(int candidate:phiCandidates){Require(candidate>=minPhi&&candidate<=maxPhi,"phi outside configured limits");phi=candidate;
             int calibrationCount=pilot;
+            PhiPilotParts fitParts,validationParts;
             const int pilotLimit=FullAutoScheduling::PilotLimit(pilot,maxCount,fixedPhi||args.IsCatched("fullauto_pilot")||config.adaptive.loadedFromFile);
             for(;;){
             // Training fits control coefficients only. With controls disabled
@@ -3318,7 +3320,7 @@ struct Engine {
             const bool screen=scoreFloor&&bestResolved;
             const bool trained=prepared && !tiled.fit.empty();
             std::vector<Job> train;
-            if(controls&&!screen)train=trained?tiled.fit.at(candidate):Stage(calibrationCount,training,8,depth,x,false);
+            if(controls&&!screen)train=trained?tiled.fit.at(candidate):PhiPilotStage(fitParts,calibrationCount,training,depth,x);
             double plainSeconds=0;
             Samples adjusted;
             if(!controls){
@@ -3328,8 +3330,8 @@ struct Engine {
             const bool reusedRaw=!adjusted.empty();
             std::vector<Job> valid;
             if(!reusedRaw){
-                valid=prepared?tiled.validation.at(candidate):Stage(calibrationCount,validation,8,depth,x,false);
-                if(controls&&!prepared)RememberRawPhi(valid,calibrationCount);
+                valid=prepared?tiled.validation.at(candidate):PhiPilotStage(validationParts,calibrationCount,validation,depth,x);
+                if(controls&&!prepared)RememberRawPhi(validationParts,calibrationCount,depth,x);
                 adjusted=Data(valid,false);
             }
             if(screen){
@@ -3345,7 +3347,7 @@ struct Engine {
                     Log("phi_score_floor",info);candidatesJson<<(first?"":",")<<info;first=false;
                     break;
                 }
-                train=Stage(calibrationCount,training,8,depth,x,false);
+                train=PhiPilotStage(fitParts,calibrationCount,training,depth,x);
             }
             std::vector<std::array<double,2>> fitted(x.size(),{{0.,0.}});
             std::vector<std::array<Mueller,2>> fittedPolar(x.size());std::array<int,16> accepted{};
