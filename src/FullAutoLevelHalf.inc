@@ -6,7 +6,7 @@ bool LevelHalfEnabled(int depth)const{
     // The extra boundary can change FP32 accumulation. Keep it confined
     // to the phase mode, architecture and depths covered by the CUDA check.
 #if defined(MBS_GPU_PHASE_DS) && defined(MBS_GPU_BUILD_ARCH) && MBS_GPU_BUILD_ARCH==86
-    if(depth!=8&&depth!=10&&depth!=12)return false;
+    if(depth<8||depth>18||(depth&1))return false;
 #else
     (void)depth;
     return false;

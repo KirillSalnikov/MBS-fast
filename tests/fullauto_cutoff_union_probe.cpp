@@ -64,7 +64,8 @@ static void CompareWindow(const Job& used,const Job& direct){
     Close(used.controlRefinement,direct.controlRefinement,"union bound differs");
     Require(used.rowRefinement==direct.rowRefinement,"angular bound differs");
     IntegralReader ir;
-    const auto a=ir.Resolve(used.folder,8),b=ir.Resolve(direct.folder,8);
+    Require(used.depth==direct.depth,"different integration depth");
+    const auto a=ir.Resolve(used.folder,used.depth),b=ir.Resolve(direct.folder,direct.depth);
     Close(a.ext,b.ext,"window counted twice in Cext");
     Close(a.area,b.area,"window counted twice in area");
 }
@@ -482,17 +483,18 @@ static void CheckLevelHalf(const std::string& path,const std::string& binary,boo
     Engine begin(args,config),direct(args,config);init(begin,root);init(direct,path+"/reference");
     direct.productivePadding=false;
 #ifdef MBS_GPU_FP32
-    for(int depth:{6,9,14,16,18})
+    for(int depth:{6,9,13,15,17,19,20,22})
         Require(!begin.LevelHalfEnabled(depth),"unverified float depth enabled");
 #if !defined(MBS_GPU_PHASE_DS) || !defined(MBS_GPU_BUILD_ARCH) || MBS_GPU_BUILD_ARCH!=86
-    for(int depth:{8,10,12})
+    for(int depth:{8,10,12,14,16,18})
         Require(!begin.LevelHalfEnabled(depth),"unverified float profile enabled");
     return;
 #endif
 #endif
-    for(int depth:{8,10,12})
+    for(int depth:{8,10,12,14,16,18})
         Require(begin.LevelHalfEnabled(depth)&&!direct.LevelHalfEnabled(depth),"wrong level half selection");
-    Job candidate;begin.SetSampling(candidate,256,begin.seeds[0],8,begin.theta,false);
+    const int depth=cv?(pack?18:16):(pack?14:8);
+    Job candidate;begin.SetSampling(candidate,256,begin.seeds[0],depth,begin.theta,false);
     candidate.identity="sample";candidate.folder=root+"/jobs/jsample";
     Require(begin.SaveLevelHalf(candidate,begin.base),"eligible parent rejected");
     auto other=begin.base;other.back()="fast";
@@ -502,9 +504,9 @@ static void CheckLevelHalf(const std::string& path,const std::string& binary,boo
     Require(!begin.SaveLevelHalf(candidate,begin.base),"small parent accepted");
     candidate.inputAngles.resize(65536);candidate.phi=64;
     Require(!begin.SaveLevelHalf(candidate,begin.base),"oversized side matrix accepted");
-    const auto full=begin.DirectStage(256,begin.seeds.data(),8,8,begin.theta);
-    const auto ref=direct.DirectStage(256,direct.seeds.data(),8,8,direct.theta);
-    const auto half=direct.DirectStage(128,direct.seeds.data(),8,8,direct.theta);
+    const auto full=begin.DirectStage(256,begin.seeds.data(),8,depth,begin.theta);
+    const auto ref=direct.DirectStage(256,direct.seeds.data(),8,depth,direct.theta);
+    const auto half=direct.DirectStage(128,direct.seeds.data(),8,depth,direct.theta);
     for(size_t i=0;i<8;++i){
         CompareWindow(full[i],ref[i]);
         Require(Exists(full[i].folder+"/result/result_prefix128.dat")&&
@@ -514,15 +516,15 @@ static void CheckLevelHalf(const std::string& path,const std::string& binary,boo
     std::vector<size_t> ids;for(size_t k=0;k<resume.theta.size();++k)ids.push_back(k);
     AdaptiveState state;state.coarse.assign(ids.size(),false);
     state.counts={std::vector<int>(ids.size(),256)};
-    const auto stage=EvaluateBudget(resume,{8},state.counts,ids,resume.seeds.data(),false);
-    CheckLevelPrefixes(resume,{8},state,stage,ids,false);
+    const auto stage=EvaluateBudget(resume,{depth},state.counts,ids,resume.seeds.data(),false);
+    CheckLevelPrefixes(resume,{depth},state,stage,ids,false);
     Require(resume.cache.size()==8,"premature use of a saved level half");
-    const auto checked=CheckLevelPrefixes(resume,{8},state,stage,ids,true);
+    const auto checked=CheckLevelPrefixes(resume,{depth},state,stage,ids,true);
     Require(resume.cache.size()==16&&!checked.sources.empty(),"missing level half");
-    const auto merged=resume.Stage(128,resume.seeds.data(),8,8,resume.theta);
+    const auto merged=resume.Stage(128,resume.seeds.data(),8,depth,resume.theta);
     for(size_t i=0;i<8;++i)CompareWindow(merged[i],half[i]);
     Engine warm(args,config);init(warm,root);warm.WarmCache();warm.forbidNativeWork=true;
-    const auto again=warm.Stage(128,warm.seeds.data(),8,8,warm.theta);
+    const auto again=warm.Stage(128,warm.seeds.data(),8,depth,warm.theta);
     for(size_t i=0;i<8;++i)CompareWindow(again[i],half[i]);
     if(!pack){
         Atomic(full[0].folder+"/result/result_prefix128.dat","damaged\n");
@@ -531,7 +533,7 @@ static void CheckLevelHalf(const std::string& path,const std::string& binary,boo
         catch(const std::exception&){rejected=true;}
         Require(rejected,"changed level prefix accepted");
     }
-    std::cout<<"cached level halves controls="<<cv<<" packed="<<pack<<" verified\n";
+    std::cout<<"cached level halves controls="<<cv<<" packed="<<pack<<" depth="<<depth<<" verified\n";
 }
 // A singleton in the final prefix check should not force tracing unrelated
 // directions from zero. Exercise native files, restoration and fitted controls.
