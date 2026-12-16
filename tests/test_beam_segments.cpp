@@ -5,6 +5,13 @@
 int main()
 {
     using namespace BeamSegmentPlan;
+    assert(WideVoltaGrid(7, 0, 64, 1024));
+    assert(WideVoltaGrid(7, 0, 64, 1197 * 64));
+    assert(!WideVoltaGrid(7, 0, 64, 1023));
+    assert(!WideVoltaGrid(7, 0, 64, 15 * 4));
+    assert(!WideVoltaGrid(7, 0, 128, 6144));
+    assert(!WideVoltaGrid(7, 5, 64, 6144));
+    assert(!WideVoltaGrid(8, 6, 64, 6144));
     assert(Consumer(0, 100000) == 0 && Consumer(8193, 100000) == 0);
     assert(Consumer(128, 100940) == 256);
     assert(Consumer(256, 100940) == 256);
