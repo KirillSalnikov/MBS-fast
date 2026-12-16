@@ -257,11 +257,39 @@ static void CheckSliceGuards(const std::string& path,const std::string& binary){
         else Require(groups.size()==1&&launch.size()==1&&jobs[0].inputAngles==std::vector<double>({0,12.5,90,170}),
                      "common angle is missing or repeated");
     }
+    Job b=first;b.offset=0;b.count=256;b.folder=path+"/jobs/cfirst";
+    Job raw=b;raw.count=64;raw.identity="second";raw.folder=path+"/jobs/csecond";
+    const auto child=[](const Job& j){
+        return std::vector<std::string>{"--haar-alpha","--theta-grid-file","g","--output",j.folder+"/result",
+            "--cutoff-profile","balanced","--sobol-seed",Number(j.count),Number(j.seed)};
+    };
+    Require(e.CanFeedBalancedWindow(b,child(b),raw,child(raw)),"compatible B_64 was rejected");
+    for(int test=0;test<14;++test){
+        auto k=raw;
+        auto cmd=child(k);
+        switch(test){
+        case 0: ++k.seed;break;
+        case 1: ++k.depth;break;
+        case 2: ++k.offset;break;
+        case 3: ++k.count;break;
+        case 4: k.inputAngles[1]=17.;break;
+        case 5: k.weightHash="other";break;
+        case 6: k.pairedDepth=6;break;
+        case 7: cmd[9]="91";break;
+        case 8: cmd[6]="fast-trace";break;
+        case 9: cmd[2]="different";break;
+        case 10: cmd.push_back("--orientation-prefix-output");break;
+        case 11: k.mirrored=true;break;
+        case 12: k.executionHash="other";break;
+        case 13: k.assembled=true;break;
+        }
+        Require(!e.CanFeedBalancedWindow(b,child(b),k,cmd),"incompatible live balanced source");
+    }
 }
 // [512,1024) is needed by two different growths. The side outputs must
 // retain their own theta grids and their own integral normalization even
 // when the controller is interrupted immediately after the shared worker.
-static void CheckSharedSuffix(const std::string& path,const std::string& binary,bool cv,bool stop){
+static void CheckSharedSuffix(const std::string& path,const std::string& binary,bool cv,int stop){
     ArgPP args;RunConfig config;
     const std::vector<double> a={0,12.5},b={90,170,175};
     const std::vector<double> wide={0,12.5,90,170,175};
@@ -279,26 +307,37 @@ static void CheckSharedSuffix(const std::string& path,const std::string& binary,
     Require(e.pendingJobs.size()==2,"missing concurrent refinements");
     const auto first=e.pendingJobs[0].folder,second=e.pendingJobs[1].folder;
     struct Interrupt {};
-    std::string shared,marker;
+    std::string shared,marker,correction,correctionMarker;
+    const auto balancedHash=Hash(e.pendingJobs[0].executionHash+" staged-balanced-child-v1");
     bool interrupted=false;
     try{
         std::vector<size_t> order=stop?std::vector<size_t>{1,0}:std::vector<size_t>{0,1};
         e.ExecutePrepared(e.pendingJobs,e.pendingCommands,order,[&](size_t){
             for(const auto& record:e.cache){
                 const auto& job=record.second;
+                if(job.executionHash==balancedHash&&job.count==64){
+                    if(job.offset==64&&job.inputAngles==wide){
+                        correction=job.folder;
+                        correctionMarker=Read(correction+"/complete.txt");
+                        if(stop==2)throw Interrupt{};
+                    }
+                    if(stop==3&&!job.offset)throw Interrupt{};
+                }
                 if(job.count!=512||job.offset!=512||job.inputAngles!=wide||
                    job.folder!=root+"/jobs/h"+job.identity)continue;
                 shared=job.folder;marker=Read(shared+"/complete.txt");
-                if(stop)throw Interrupt{};
+                if(stop==1)throw Interrupt{};
             }
         });
     }catch(const Interrupt&){interrupted=true;}
-    Require(interrupted==stop&&!shared.empty(),"common Sobol interval did not run as one worker");
-    if(stop)Require(!Exists(second+"/complete.txt"),"published a fourfold parent before its final half");
-    else Require(Exists(first+"/complete.txt")&&Exists(second+"/complete.txt"),"missing completed parents");
+    Require(interrupted==bool(stop)&&!shared.empty(),"common Sobol interval did not run as one worker");
+    if(stop==1)Require(!Exists(second+"/complete.txt"),"published a fourfold parent before its final half");
+    if(!stop)Require(Exists(first+"/complete.txt")&&Exists(second+"/complete.txt"),"missing completed parents");
+    if(!stop||stop==2)Require(!correction.empty(),"missing common balanced window");
+    if(stop==2)Require(!Exists(first+"/complete.txt"),"published before signed B_64 was available");
     Engine resumed(args,config),ref(args,config);
     init(resumed,root);resumed.WarmCache();
-    init(ref,path+"/reference");
+    init(ref,path+"/reference");ref.extendCutoffChild=false;
     if(!stop)resumed.forbidNativeWork=true;
     for(int count:{1024,2048}){
         const auto& x=count==1024?a:b;
@@ -307,8 +346,26 @@ static void CheckSharedSuffix(const std::string& path,const std::string& binary,
         CompareWindow(used,baseline);
         const auto parts=Parts(used);
         Require(std::count(parts.begin(),parts.end(),shared)==1,"shared trace omitted or charged twice");
+        std::istringstream signedRows(Read(used.folder+"/cutoff_sources.tsv"));
+        std::vector<std::string> terms;
+        int depth,sign;std::string folder;
+        while(signedRows>>depth>>sign>>folder){
+            Require(depth==8&&sign==((terms.size()==2||terms.size()==4)?-1:1),"changed signed recipe");
+            terms.push_back(folder);
+        }
+        Require(terms.size()==5,"lost a correction term");
+        std::istringstream origins(Read(terms[1]+"/angular_sources.tsv"));
+        std::vector<std::string> windows;std::string digest;
+        while(origins>>folder>>digest){
+            Require(digest==FileHash(folder+"/complete.txt"),"bad balanced window signature");
+            windows.push_back(folder);
+        }
+        Require(windows.size()==(count==1024?2u:3u)&&windows[0]==terms[4],
+                "first B_64 was duplicated or lost on recovery");
+        if(!correction.empty())Require(windows[1]==correction,"failed to restore shared balanced window");
     }
     Require(marker==Read(shared+"/complete.txt"),"shared native worker was rerun");
+    if(!correction.empty())Require(correctionMarker==Read(correction+"/complete.txt"),"shared balanced worker was rerun");
     for(const auto& item:resumed.cache){
         const auto& j=item.second;
         if(j.count==512&&j.offset==512&&j.folder==root+"/jobs/h"+j.identity)
@@ -584,6 +641,11 @@ static void CheckPrefixCompanion(const std::string& path,const std::string& bina
 }
 int main(int argc,char** argv){
     try{
+        if(argc==4&&std::string(argv[1])=="--shared-balanced"){
+            for(bool cv:{false,true})for(int stop:{0,1,2,3})
+                CheckSharedSuffix(std::string(argv[2])+"/"+Number(cv)+Number(stop),argv[3],cv,stop);
+            return 0;
+        }
         if(argc==4&&std::string(argv[1])=="--mixed-prefixes"){
             for(bool cv:{false,true})for(bool stop:{false,true})
                 CheckMixedPrefixes(std::string(argv[2])+"/"+Number(cv)+Number(stop),argv[3],cv,stop);
@@ -617,7 +679,7 @@ int main(int argc,char** argv){
             CheckLevelHalf(std::string(argv[1])+"/halves"+Number(cv),argv[2],cv,cv);
         for(bool cv:{false,true})
             CheckSeedGrids(std::string(argv[1])+"/seeds"+Number(cv),argv[2],cv);
-        for(bool cv:{false,true})for(bool stop:{false,true})
+        for(bool cv:{false,true})for(int stop:{0,1,2,3})
             CheckSharedSuffix(std::string(argv[1])+"/common"+Number(cv)+Number(stop),argv[2],cv,stop);
         for(bool cv:{false,true})for(bool stop:{false,true})
             CheckCompleteAnchor(std::string(argv[1])+"/anchor"+Number(cv)+Number(stop),argv[2],cv,stop);

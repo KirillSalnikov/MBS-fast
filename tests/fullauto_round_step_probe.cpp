@@ -282,6 +282,83 @@ void MeasuredPacketCost(const std::string& root){
     std::cout<<"PASS measured packet costs, two matching seeds, bounded width and offset fallback\n";
 }
 
+void IntermediateTrace(const std::string& root){
+    // Three 4x targets already require [512,1024). No 2x target is in
+    // the plan yet. Admission must retain the leading requests and pay
+    // for the entire second estimator, including the correction legs.
+    for(int test=0;test<=12;++test){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(test));
+        e.nonconvexGeometry=e.coherent=e.automaticJoinedRosette=e.productivePadding=true;
+        e.controls=e.sharedMeans=e.balancedCorrection=e.kernel.pipeline=e.extendCutoffChild=true;
+        e.cutoffPolicy="staged-trace";e.selectedCutoff="off";e.gpus={"0"};e.dispatchThreads=4;
+        e.pricedSubround=true;e.phi=64;e.orientationBlock=65536;
+        const auto seeds=e.seeds;
+        const auto hash=e.ExecutionHash();
+        const std::vector<int> depths={14,16};
+        std::vector<size_t> ids;
+        std::vector<std::pair<double,std::vector<size_t>>> rank{{2.,{0,1,2}}};
+        for(size_t id=0;id<32;++id){
+            ids.push_back(id);
+            if(id>=3)rank.push_back({1./id,{id}});
+        }
+        std::set<size_t> coupled{0,1,2,4};
+        Budgets base(2,std::vector<int>(32,256));base[0].assign(32,512);
+        auto wanted=base,required=base,selected=base,residual=base;
+        for(size_t id=0;id<3;++id)selected[0][id]=wanted[0][id]=2048;
+        for(size_t id=3;id<27;++id){
+            wanted[0][id]=1024;
+            if(id!=3&&test!=1)required[0][id]=1024;
+        }
+        selected[1][5]=wanted[1][5]=512;
+        if(test==2)selected[0][7]=1024;
+        if(test==3)e.maxTheta=9;
+        if(test==4)e.extendCutoffChild=false;
+        if(test==5)residual[0][1]=128;
+        if(test==6)coupled.erase(1);
+        size_t serial=0;
+        auto add=[&](Job j,bool child=false){
+            j.identity="mid"+Number(++serial);j.folder=e.root+"/jobs/"+(child?"c":"j")+j.identity;
+            e.CacheJob(j);
+        };
+        for(unsigned seed:seeds){
+            Job prior;e.SetSampling(prior,512,seed,14,e.theta,false);prior.assembled=true;add(prior);
+            prior.executionHash=Hash(hash+" staged-fast-child-v1");
+            if(test!=7||seed!=seeds.back())add(prior,true);
+            if(test==8&&seed==seeds.front()){
+                Job started;e.SetSampling(started,1024,seed,14,{e.theta[0],e.theta[1]},false);
+                started.executionHash=prior.executionHash;started.assembled=true;add(started,true);
+            }
+            for(int n:{1024,128}){
+                Job j;e.SetSampling(j,n,seed,14,{e.theta[28],e.theta[29],e.theta[30],e.theta[31]},false);
+                j.executionHash=Hash(hash+(n==1024?" staged-fast-child-v1":" staged-balanced-child-v1"));
+                j.seconds=j.traceSeconds=j.processingSeconds=.05*n;
+                j.preparedWaitSeconds=(test==9?.1:.9)*j.seconds;j.diffractionSeconds=.1*j.seconds;
+                j.preparationThreads=4;j.pipelineChunks=8;add(j,true);
+            }
+        }
+        AdditionalWork timing(e,e.seeds.data());
+        WorkForecast price;price.childQuote=test!=10;price.jobs=80;price.seconds=1400.;
+        const auto orig=selected;
+        auto quote=[&](const Budgets& b){
+            CheckBounds(base,wanted,b);WorkForecast v=price;
+            v.jobs+=40;v.seconds=test==11?1850.:1620.;v.profiled=test!=12;
+            return v;
+        };
+        const auto m=FillIntermediateTrace(e,timing,base,wanted,required,residual,depths,ids,
+                                          rank,coupled,selected,price,quote,1800.);
+        Require(e.seeds==seeds&&selected[1]==orig[1],"changed upper level or scramble set");
+        if(test){
+            Require(!m.rows&&selected==orig&&price.jobs==80&&price.seconds==1400.,
+                    "invalid intermediate trace admitted "+Number(test));
+        }else{
+            Require(m.anchors==3&&m.rows>=8&&m.rows<=13&&m.start==512&&price.jobs==120&&
+                    price.seconds==1620.,"missing shared quarter");
+            for(size_t i=0;i<32;++i)Require(selected[0][i]==(i>=6&&i<6+m.rows?1024:orig[0][i]),
+                "reordered a required 2x row or changed a 4x request");
+        }
+    }
+    std::cout<<"PASS shared intermediate quarter under full correction budget\n";
+}
 void PricedStencil(const std::string& root){
     // Future level 16 has no timings. Only the leading stencil on level
     // 14 is priced. Rows 2..29 need 2048, not the full 4096 of that stencil.
@@ -1728,6 +1805,7 @@ int main(int argc,char** argv){try{
     CurrentProducerCost(root+"/team");
     MeasuredPacketCost(root+"/measured_packets");
     RequiredPacketRates(root+"/required_packets");
+    IntermediateTrace(root+"/intermediate");
     PricedStencil(root+"/priced_stencil");
     PairedTraceWidths(root+"/paired_trace_widths");
     LookaheadTraces(root+"/lookahead");

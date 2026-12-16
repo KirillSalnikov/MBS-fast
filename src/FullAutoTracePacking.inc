@@ -19,6 +19,84 @@ struct BaseTraceFill {
     double before=0,after=0;
     std::string windows="[]";
 };
+// At the same depth a fresh N -> 4N refinement and an outstanding
+// N -> 2N prefix check request the identical fast [N, 2N) window.
+// Keep every admitted 4N target intact. Only open the smaller grid when
+// the entire distinct estimator fits, even if the worker refuses to merge.
+struct IntermediateTraceFill {
+    size_t rows=0,anchors=0;
+    int start=0;
+    double before=0,after=0;
+};
+template<class Quote>
+IntermediateTraceFill FillIntermediateTrace(Engine& e,AdditionalWork& work,
+        const Budgets& current,const Budgets& wanted,const Budgets& required,
+        const Budgets& residual,const std::vector<int>& depths,const std::vector<size_t>& ids,
+        const std::vector<std::pair<double,std::vector<size_t>>>& rank,
+        const std::set<size_t>& coupled,Budgets& selected,WorkForecast& price,
+        const Quote& quote,double budget){
+    IntermediateTraceFill out;
+    if(e.seeds.size()!=8||!price.profiled||!price.childQuote||!price.jobs||!(price.seconds>0.&&price.seconds<budget)||
+       !e.ShareCutoffSlices()||!e.extendCutoffChild||!e.nonconvexGeometry||!e.incremental||
+       !e.local||!e.angularCache||!e.config.useGpu||!e.QueueEnabled()||
+       !e.kernel.pipeline||!e.balancedCorrection||RoundPhysicalGpus(e)!=1||
+       depths.empty()||depths.front()<6||!e.pricedSubround)return out;
+    // At 512 the unpruned correction is invariant at 64 for both ends.
+    // Avoid joining a different correction regime without new timings.
+    const int n=512,depth=depths.front();
+    if(e.orientationBlock<4*n||e.maxTheta<10)return out;
+    std::vector<size_t> anchors;
+    size_t active=0;
+    for(size_t id:ids){
+        const int end=selected[0][id];
+        if(end<=current[0][id])continue;
+        if(++active>=128||end==2*n)return out;
+        if(end==4*n){
+            if(current[0][id]!=n||!coupled.count(id))return out;
+            anchors.push_back(id);
+        }
+    }
+    if(anchors.size()<2||anchors.size()>8)return out;
+    const auto limit=std::min(size_t(std::min(64,e.maxTheta)),work.SpareTraceWidth(depth,2*n,anchors.size()));
+    if(limit<anchors.size()+8)return out;
+    auto ready=[&](size_t id){
+        const int r=residual[0][id];const double t=e.theta[id];
+        return r>0&&r<=n&&work.FreshTraceRow(depth,2*n,t)&&
+            work.HasBasePrefix(depth,n,t,true)&&work.HasBasePrefix(depth,r,t,false)&&
+            !work.HasStartedTrace(depth,2*n,t);
+    };
+    for(size_t id:anchors){
+        const double t=e.theta[id];
+        if(!ready(id)||!work.FreshTraceRow(depth,4*n,t)||work.HasStartedTrace(depth,4*n,t))return out;
+    }
+    std::vector<size_t> extra;
+    size_t tested=0;
+    for(const auto& item:rank){
+        if(item.second.size()!=1)continue;
+        const auto id=item.second.front();
+        if(coupled.count(id)||current[0][id]!=n||required[0][id]!=2*n||wanted[0][id]<2*n)continue;
+        bool untouched=true;
+        for(size_t i=0;i<current.size();++i)untouched&=selected[i][id]==current[i][id];
+        if(!untouched||std::find(extra.begin(),extra.end(),id)!=extra.end())continue;
+        if(++tested>128)break;
+        if(!ready(id))continue;
+        extra.push_back(id);
+        if(extra.size()+anchors.size()>=limit)break;
+    }
+    // Cover at least a third more rows for at most 30% more time. The
+    // conservative quote still charges each of the five legs on all seeds.
+    if(extra.size()<8||extra.size()*3<active)return out;
+    auto together=selected;
+    for(size_t id:extra)together[0][id]=2*n;
+    const auto next=quote(together);
+    if(!next.profiled||next.jobs<price.jobs||next.jobs>price.jobs+5*e.seeds.size()||
+       !(next.seconds>0.&&next.seconds<=std::min(budget,1.30*price.seconds)))return out;
+    out.rows=extra.size();out.anchors=anchors.size();out.start=n;
+    out.before=price.seconds;out.after=next.seconds;
+    selected.swap(together);price=next;
+    return out;
+}
+
 // Refinement of a failing interpolated output can request several neighbouring
 // rows at once. These rows need not have failed the separate prefix test.
 // Retain the requested sets so that filling a spare interval will not split

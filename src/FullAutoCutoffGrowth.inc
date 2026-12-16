@@ -248,8 +248,36 @@ bool CanGrowCutoffQuarter(const Job& j,const std::vector<std::string>& cmd)const
            j.inputAngles.size()<=128&&std::find(cmd.begin(),cmd.end(),"--haar-alpha")!=cmd.end();
 }
 #include "FullAutoCutoffSlices.inc"
+// The staged estimator already requests both B_m and B_64 for a given
+// parent. Use B_64 as a live dependency of B_m only for an exact match.
+// The signed B_64 term keeps its own durable native output.
+bool CanFeedBalancedWindow(const Job& b,const std::vector<std::string>& bc,
+                           const Job& k,const std::vector<std::string>& kc)const{
+    if((b.count!=128&&b.count!=256)||k.count!=64||b.offset||k.offset||
+       b.paired||k.paired||b.pairedDepth||k.pairedDepth||b.assembled||k.assembled||
+       b.inputAngles.size()<2||b.inputAngles.size()>64||b.inputAngles!=k.inputAngles||
+       b.seed!=k.seed||b.depth!=k.depth||b.executionHash!=k.executionHash||
+       b.phi!=k.phi||b.block!=k.block||b.warp!=k.warp||b.pipeline!=k.pipeline||
+       b.mirrored!=k.mirrored||b.hasControls!=k.hasControls||b.weightHash!=k.weightHash||
+       b.folder!=root+"/jobs/c"+b.identity||k.folder!=root+"/jobs/c"+k.identity)return false;
+    // Both commands are fresh children of one parent. They must match
+    // byte for byte except for sample count and output directory.
+    auto expected=bc;
+    const auto n=std::find(expected.begin(),expected.end(),"--sobol-seed");
+    const auto dest=std::find(expected.begin(),expected.end(),"--output");
+    const auto profile=std::find(expected.begin(),expected.end(),"--cutoff-profile");
+    if(expected.end()-n<3||n[1]!=Number(b.count)||n[2]!=Number(b.seed)||
+       expected.end()-dest<2||dest[1]!=b.folder+"/result"||
+       expected.end()-profile<2||profile[1]!="balanced"||
+       std::find(bc.begin(),bc.end(),"--haar-alpha")==bc.end()||
+       std::find(bc.begin(),bc.end(),"--sobol-offset")!=bc.end()||
+       std::find(bc.begin(),bc.end(),"--orientation-prefix-output")!=bc.end())return false;
+    n[1]=Number(k.count);dest[1]=k.folder+"/result";
+    return expected==kc;
+}
 void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string>>& commands,
-                      std::vector<size_t>& launch,std::map<size_t,CutoffGrowth>& growth){
+                      std::vector<size_t>& launch,std::map<size_t,CutoffGrowth>& growth,
+                      const std::map<size_t,size_t>& balanced){
     if(!extendCutoffChild||!coherent||(controls&&!sharedMeans)||go)return;
     std::vector<size_t> pending;size_t aliases=0,savedSamples=0,quarters=0;
     auto suffix=[&](size_t i,int count,const std::string& tag){
@@ -287,8 +315,10 @@ void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string
         const int half=j.count/2;
         auto source=half>=64&&half*2==j.count?CutoffWindowSource(j,half,cmd):CutoffWindow{};
         if(!source&&CanGrowCutoffQuarter(j,cmd))source=CutoffWindowSource(j,j.count/4,cmd);
-        if(!source){pending.push_back(i);continue;}
-        const int saved=source.parts.front()->count;
+        if(!source&&!balanced.count(i)){pending.push_back(i);continue;}
+        // Prefer a complete cached window. An empty prefix instead means
+        // "await this recipe's native B_64", never a zero approximation.
+        const int saved=source?source.parts.front()->count:64;
         const size_t extra=saved==half?0:jobs.size();
         const auto& step=growth.emplace(i,CutoffGrowth{j,std::move(source),cmd,extra}).first->second;
         if(extra){

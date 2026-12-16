@@ -77,7 +77,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         for(size_t id:ids){
             for(size_t l=0;l<current.size();++l)if(proposed[l][id]>current[l][id]){++growing;break;}
         }
-        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v18\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
+        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v19\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
             +",\"producer_team_jobs\":"+Number(original.teamJobs)
             +",\"production_depth_pairs_cached\":"+Number(original.reusedDepthPairs)
@@ -506,7 +506,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             selected,forecast,original,budget,estimate,&depths,boundedPrefixStep);
         active+=tracePack.cohorts;
     }
-    BaseTraceFill fill;OutputTraceFill outputFill;bool pricedStencilShortened=false;
+    BaseTraceFill fill;OutputTraceFill outputFill;IntermediateTraceFill middle;
+    bool pricedStencilShortened=false;
     size_t repackedBaseRows=0,preservedMixedRows=0;double previousBaseSeconds=0.;
     if(accepted&&requiredPrefixes&&!separatePhi&&cohorts.empty()&&
        (knots.empty()||residualCounts)&&e.executionRound<e.roundLimit-2){
@@ -558,7 +559,10 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         if(!boundedPrefixStep&&original.profiled&&!failedBaseSupports.empty())
             outputFill=FillFailedOutputTraces(e,work,current,wanted,residualCounts,depths,ids,
                 failedBaseSupports,coupled,selected,forecast,quote,budget,fill,tracePack);
-        active+=fill.rows+outputFill.cohorts;
+        if(!boundedPrefixStep&&residualCounts&&!knots.empty()&&outputFill.cached.empty())
+            middle=FillIntermediateTrace(e,work,current,wanted,*requiredPrefixes,*residualCounts,
+                                         depths,ids,rank,coupled,selected,forecast,quote,budget);
+        active+=fill.rows+outputFill.cohorts+middle.rows;
     }
     if(accepted)proposed=selected;
     size_t growing=0;for(size_t id:ids){bool grows=false;for(size_t l=0;l<current.size();++l)grows=grows||proposed[l][id]>current[l][id];growing+=grows;}
@@ -571,7 +575,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             e.unknownRound.workerSeconds=e.nativeWorkerSeconds;e.unknownRound.nativeBlocks=e.nativeCommitted;
         }
     }
-    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v18\",\"applied\":"+std::string(accepted?"true":"false")
+    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v19\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
@@ -615,6 +619,10 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"trace_pack_base_seconds\":"+Number(tracePack.base)+",\"trace_pack_apart_seconds\":"+Number(tracePack.separate)
         +",\"trace_pack_combined_seconds\":"+Number(tracePack.combined)
         +",\"required_base_trace_rows\":"+Number(fill.rows)+",\"required_base_trace_windows\":"+fill.windows
+        +",\"shared_quarter_rows\":"+Number(middle.rows)+",\"shared_quarter_anchors\":"+Number(middle.anchors)
+        +",\"shared_quarter_offset\":"+Number(middle.start)
+        +",\"shared_quarter_before_seconds\":"+Number(middle.before)
+        +",\"shared_quarter_after_seconds\":"+Number(middle.after)
         +",\"lookahead_cache_rows\":"+Number(outputFill.cached.size())
         +",\"lookahead_cache_ids\":"+outputFill.CacheIds()
         +",\"lookahead_cache_count\":"+Number(outputFill.cached.empty()?0:e.traceLookahead.count)
