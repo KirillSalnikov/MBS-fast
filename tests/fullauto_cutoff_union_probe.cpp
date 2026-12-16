@@ -374,6 +374,51 @@ static void CheckSharedSuffix(const std::string& path,const std::string& binary,
     }
     std::cout<<"common interval controls="<<cv<<" interrupted="<<stop<<" verified\n";
 }
+// The 4096 and 8192 estimators share exactly two new suffixes. The
+// unpruned correction at 8192 must not be extended to the shorter target.
+static void CheckLongSharedSuffix(const std::string& path,const std::string& binary,bool cv){
+    ArgPP args;RunConfig config;
+    const std::vector<double> a={0,170,175},b={12.5,90},all={0,12.5,90,170,175};
+    auto init=[&](Engine& e,const std::string& root){
+        ConfigureUnion(e,root,binary,cv);e.depthSharing=false;e.orientationBlock=8192;
+    };
+    const auto root=path+"/shared";
+    Engine e(args,config);init(e,root);
+    for(int n:{512,1024,2048})e.DirectStage(n,e.seeds.data(),1,8,all);
+    e.collecting=true;
+    e.DirectStage(4096,e.seeds.data(),1,8,a);
+    e.DirectStage(8192,e.seeds.data(),1,8,b);
+    e.collecting=false;
+    Require(e.pendingJobs.size()==2,"missing long concurrent refinements");
+    const auto h=e.ExecutionHash();
+    const auto f=Hash(h+" staged-fast-child-v1"),balanced=Hash(h+" staged-balanced-child-v1");
+    const auto off=Hash(h+" off-child-v1");
+    e.ExecutePrepared(e.pendingJobs,e.pendingCommands,{1,0},[](size_t){});
+    Engine resumed(args,config),ref(args,config);
+    init(resumed,root);resumed.WarmCache();resumed.forbidNativeWork=true;
+    init(ref,path+"/reference");ref.extendCutoffChild=false;
+    size_t fast=0,medium=0,unpruned=0;
+    for(const auto& item:resumed.cache){
+        const auto& job=item.second;
+        if(job.folder!=root+"/jobs/h"+job.identity||job.count!=job.offset)continue;
+        if(job.executionHash==f&&job.count==2048){
+            Require(job.inputAngles==all,"fast suffix split");++fast;
+        }
+        if(job.executionHash==balanced&&job.count==256){
+            Require(job.inputAngles==all,"balanced suffix split");++medium;
+        }
+        if(job.executionHash==off&&job.count==64){
+            Require(job.inputAngles==b,"off suffix widened");++unpruned;
+        }
+    }
+    Require(fast==1&&medium==1&&unpruned==1,"wrong multiplicity of native suffixes");
+    for(int n:{4096,8192}){
+        const auto& grid=n==4096?a:b;
+        const auto job=resumed.DirectStage(n,resumed.seeds.data(),1,8,grid).at(0);
+        CompareWindow(job,ref.DirectStage(n,ref.seeds.data(),1,8,grid).at(0));
+    }
+    std::cout<<"common 2048 and 256 suffixes controls="<<cv<<" verified\n";
+}
 // With one missing angle the native grid contains a second, already
 // complete direction. Its full F_N is not an F_(N/2) prefix.
 static void CheckCompleteAnchor(const std::string& path,const std::string& binary,bool cv,bool stop){
@@ -759,6 +804,8 @@ int main(int argc,char** argv){
         if(argc==4&&std::string(argv[1])=="--shared-balanced"){
             for(bool cv:{false,true})for(int stop:{0,1,2,3})
                 CheckSharedSuffix(std::string(argv[2])+"/"+Number(cv)+Number(stop),argv[3],cv,stop);
+            for(bool cv:{false,true})
+                CheckLongSharedSuffix(std::string(argv[2])+"/long"+Number(cv),argv[3],cv);
             return 0;
         }
         if(argc==4&&std::string(argv[1])=="--mixed-prefixes"){
@@ -807,6 +854,8 @@ int main(int argc,char** argv){
             CheckSeedGrids(std::string(argv[1])+"/seeds"+Number(cv),argv[2],cv);
         for(bool cv:{false,true})for(int stop:{0,1,2,3})
             CheckSharedSuffix(std::string(argv[1])+"/common"+Number(cv)+Number(stop),argv[2],cv,stop);
+        for(bool cv:{false,true})
+            CheckLongSharedSuffix(std::string(argv[1])+"/long"+Number(cv),argv[2],cv);
         for(bool cv:{false,true})for(bool stop:{false,true})
             CheckCompleteAnchor(std::string(argv[1])+"/anchor"+Number(cv)+Number(stop),argv[2],cv,stop);
         ArgPP args;RunConfig config;

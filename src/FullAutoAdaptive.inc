@@ -1121,7 +1121,9 @@ int RunAdaptive(Engine& e){
             +",\"joint_row_cost_proxy\":"+Number(jointWork)+",\"staged_row_cost_proxy\":"+Number(stagedWork)
             +",\"proxy_scope\":\"before shared tracing and local cost gate; not wall time\",\"minimum_efficiency_ratio\":8,\"accuracy_gates_unchanged\":true}");
         std::ostringstream refinement;refinement<<RefinementHeader();
-        std::vector<RoundOutputPriority> outputPriorities,failedBaseSupports;double worstOutputTotal=-1;
+        std::vector<RoundOutputPriority> outputPriorities,failedBaseSupports,failedCorrectionSupports;
+        const bool packCorrection=e.ShareCutoffSlices()&&e.pricedSubround&&e.extendCutoffChild&&e.nonconvexGeometry;
+        double worstOutputTotal=-1;
         if(positive&&!budget.outputPass)for(size_t q=0;q<e.theta.size();++q){const auto residual=ResidualAt(e,interp,ids,q);const auto metric=BudgetMetric(e,output,q,residual);if(MetricWithinBudget(e,metric,residual))continue;
             const auto support=QueryWeights(e,state.knots,e.theta[q]);
             std::vector<size_t> nodes;
@@ -1130,6 +1132,8 @@ int RunAdaptive(Engine& e){
             const double total=MetricTotal(e,metric,residual);
             if(level==0&&e.productivePadding&&e.automaticJoinedRosette&&std::isfinite(total))
                 failedBaseSupports.push_back({total,nodes});
+            if(level==1&&packCorrection&&std::isfinite(total))
+                failedCorrectionSupports.push_back({total,nodes});
             if(total>worstOutputTotal){worstOutputTotal=total;outputPriorities={{metric.error,nodes}};}}
         MergeGrowingBudgets(proposed,angularSampling.proposed);
         outputPriorities.insert(outputPriorities.end(),angularSampling.priorities.begin(),angularSampling.priorities.end());
@@ -1139,10 +1143,10 @@ int RunAdaptive(Engine& e){
             RefineError(e,work,depths,state.counts,proposed,ids,stage,{{ids[worst],1}},WorstMetric(stats,worst,e.ratios),stats.mean[worst],e.theta[ids[worst]],"stability",refinement);}
         RefinementLog(e,state.round,"error_growth_priority",refinement);
         const auto phiPlan=ReadWorkingPhi(e);
-        if(!(phiPlan.oldPhi&&phiPlan.phase==0)&&TryCorrectionProbe(e,state,depths,stage,ids,stats,proposed,lastInterpolation)){--state.round;continue;}
+        if(!(phiPlan.oldPhi&&phiPlan.phase==0)&&TryCorrectionProbe(e,state,depths,stage,ids,stats,proposed,lastInterpolation,failedCorrectionSupports)){--state.round;continue;}
         if(TryWorkingPhi(e,state,depths,stage,ids,stats,lastInterpolation,&interp)){--state.round;continue;}
         GateLocalCost(e,work,proposed,depths,ids);
-        BoundRoundWork(e,work,state.counts,proposed,depths,ids,stats,state.knots,{},state.interpolationCounts.empty()?nullptr:&state.interpolationCounts,outputPriorities,&prefixCheck.required,failedBaseSupports);
+        BoundRoundWork(e,work,state.counts,proposed,depths,ids,stats,state.knots,{},state.interpolationCounts.empty()?nullptr:&state.interpolationCounts,outputPriorities,&prefixCheck.required,failedBaseSupports,failedCorrectionSupports);
         if(proposed==state.counts)break;
         state.counts=proposed;SaveAdaptive(e,state);
     }

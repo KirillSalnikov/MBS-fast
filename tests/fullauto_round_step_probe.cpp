@@ -359,6 +359,197 @@ void IntermediateTrace(const std::string& root){
     }
     std::cout<<"PASS shared intermediate quarter under full correction budget\n";
 }
+void CorrectionTracePacking(const std::string& root){
+    for(int test=0;test<=14;++test){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(test));
+        e.coherent=e.automaticJoinedRosette=e.productivePadding=e.kernel.pipeline=e.nonconvexGeometry=true;
+        e.controls=e.sharedMeans=e.balancedCorrection=e.extendCutoffChild=e.pricedSubround=true;
+        e.dispatchThreads=4;e.gpus={"0"};e.cutoffPolicy="staged-trace";e.selectedCutoff="off";
+        e.orientationBlock=65536;e.phi=64;
+        const auto h=e.ExecutionHash();
+        const auto fast=Hash(h+" staged-fast-child-v1"),off=Hash(h+" off-child-v1");
+        size_t serial=0;
+        for(unsigned seed:e.seeds){
+            auto store=[&](int n,int depth,const std::string& recipe,const std::vector<double>& x,double wait=0.){
+                Job j;e.SetSampling(j,n,seed,depth,x,false);j.executionHash=recipe;
+                j.identity="level"+Number(++serial);j.folder=e.root+"/jobs/"+(recipe==h?"j":"c")+j.identity;
+                j.assembled=wait==0.;
+                if(wait){
+                    j.seconds=j.traceSeconds=j.processingSeconds=.05*n;
+                    j.preparedWaitSeconds=wait*j.seconds;j.diffractionSeconds=.1*j.seconds;
+                    j.preparationThreads=4;j.pipelineChunks=8;
+                }
+                e.CacheJob(j);
+            };
+            for(int depth:{14,16})store(256,depth,h,e.theta);
+            std::vector<double> low=e.theta;
+            if(test==1&&seed==e.seeds.back())low.erase(low.begin()+3);
+            store(512,14,h,low);
+            if(test==2&&seed==e.seeds.front())store(64,16,off,{e.theta[0],e.theta[1]});
+            if(test==3&&seed==e.seeds.front())store(512,16,h,{e.theta[2],e.theta[3]});
+            if(test==4&&seed==e.seeds.back())store(64,16,fast,{e.theta[2],e.theta[3]});
+            for(size_t width:{2u,8u}){
+                std::vector<double> x;
+                for(size_t i=0;i<width;++i)x.push_back(160.+i*.1);
+                store(512,16,fast,x,.75);store(64,16,fast,x,.65);
+                if(test!=6||width<8||seed==e.seeds.front())
+                    store(64,16,off,x,test==5?.05:.70);
+            }
+        }
+        AdditionalWork timing(e,e.seeds.data());
+        std::vector<size_t> ids;for(size_t i=0;i<32;++i)ids.push_back(i);
+        std::vector<RoundOutputPriority> groups{{.09,{0,2,3}},{.08,{2,3,4,5}},{.04,{2,3,6,7,8}}};
+        std::set<size_t> blocked{0,1};if(test==7)blocked.insert(3);
+        Budgets current(3,std::vector<int>(32,256));current[0].assign(32,1024);
+        auto residual=current,wanted=current,selected=current;
+        for(size_t i=0;i<9;++i)wanted[1][i]=512;
+        selected[1][0]=selected[1][1]=512;
+        if(test==8)residual[1][2]=128;
+        if(test==9)wanted[1][3]=1024;
+        if(test==10)selected[0][3]=2048;
+        if(test==13)e.coherent=false;
+        if(test==14)selected[1][1]=256;
+        const auto prior=selected;
+        WorkForecast price;price.childQuote=true;price.jobs=64;price.seconds=1300.;
+        auto quote=[&](const Budgets& b){
+            WorkForecast q=price;
+            q.seconds+=2*std::count(b[1].begin(),b[1].end(),512);
+            if(test==11)++q.jobs;
+            return q;
+        };
+        const auto result=FillCorrectionTraces(e,timing,current,wanted,residual,{14,16,18},ids,
+            groups,blocked,selected,price,quote,test==12?1305.:1800.);
+        if(!test||test==14){
+            const std::vector<size_t> rows=test==14?std::vector<size_t>{2,3,4,5,6,7,8}:std::vector<size_t>{2,3,4,5};
+            Require(result.rows==rows&&result.capacity==8&&result.anchors==(test==14?1u:2u)&&
+                    result.cohorts==(test==14?3u:2u)&&result.after==price.seconds&&result.apart>0.,
+                    "missing correction fill "+Number(test));
+            auto expected=prior;for(size_t id:result.rows)expected[1][id]=512;
+            Require(selected==expected,"unrequested depth or split correction support");
+            const std::vector<int> depths{14,16,18};
+            AdaptiveState state;state.counts=current;state.interpolationCounts=residual;state.round=5;
+            CorrectionProbeReceipt templateProbe;templateProbe.attempt=1;templateProbe.sources="fixture";
+            for(size_t id:ids)if(prior[1][id]>current[1][id])templateProbe.rows.push_back({id,1,256,512});
+            for(int trial=0;trial<5;++trial){
+                auto receipt=templateProbe;
+                if(trial==1)receipt.complete=true;
+                if(trial==2)receipt.rows.front().after=1024;
+                auto inputs=state;
+                if(trial==3)inputs.interpolationCounts.clear();
+                auto cost=timing.Forecast(CorrectionProbeRequests(e,depths,receipt));
+                const double cap=cost.seconds*(trial==4?1.:2.);
+                auto added=PackCorrectionProbe(e,timing,inputs,depths,ids,wanted,groups,cap,receipt,cost);
+                if(trial){
+                    Require(added.rows.empty()&&receipt.rows.size()==templateProbe.rows.size(),
+                            "changed an ineligible probe "+Number(trial));
+                    continue;
+                }
+                Require(added.rows==rows&&receipt.rows.size()==added.anchors+added.rows.size()&&
+                        cost.profiled&&cost.seconds<=cap&&inputs.counts==current,
+                        "missed probe fill "+Number(test)+" seconds "+Number(cost.seconds)+
+                        " rows "+Number(added.rows.size()));
+                SaveCorrectionProbe(e,inputs,receipt);
+                const auto saved=ReadCorrectionProbe(e,inputs);
+                Require(!saved.complete&&saved.sources=="fixture"&&saved.rows.size()==receipt.rows.size(),
+                        "lost expanded probe on restart");
+                auto recovered=current;
+                for(const auto& row:saved.rows){
+                    Require(row.level==1&&row.before==256&&row.after==512&&recovered[1][row.id]==256,
+                            "invalid correction receipt");
+                    recovered[1][row.id]=row.after;
+                }
+                Require(recovered==expected,"changed probe at checkpoint");
+            }
+        }else Require(result.rows.empty()&&selected==prior&&price.seconds==1300.,
+                      "unsafe correction fill "+Number(test));
+    }
+}
+void LongTracePacking(const std::string& root){
+    for(int test=0;test<=8;++test){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(test));
+        e.coherent=e.automaticJoinedRosette=e.productivePadding=e.kernel.pipeline=e.nonconvexGeometry=true;
+        e.controls=e.sharedMeans=e.balancedCorrection=e.extendCutoffChild=e.pricedSubround=true;
+        e.dispatchThreads=4;e.gpus={"0"};e.cutoffPolicy="staged-trace";e.selectedCutoff="off";
+        e.orientationBlock=65536;e.phi=64;
+        const auto seeds=e.seeds;
+        const auto h=e.ExecutionHash();
+        const auto fast=Hash(h+" staged-fast-child-v1"),balanced=Hash(h+" staged-balanced-child-v1");
+        const auto off=Hash(h+" off-child-v1");
+        size_t serial=0;
+        for(unsigned seed:seeds){
+            auto store=[&](int n,const std::string& recipe,const std::vector<double>& x,bool profile=false){
+                Job j;e.SetSampling(j,n,seed,14,x,false);j.executionHash=recipe;
+                j.identity="plan"+Number(++serial);j.folder=e.root+"/jobs/"+(recipe==h?"j":"c")+j.identity;
+                j.assembled=!profile;
+                if(profile){
+                    j.seconds=j.traceSeconds=j.processingSeconds=.05*n;
+                    j.preparedWaitSeconds=(test==4?.1:.9)*j.seconds;j.diffractionSeconds=.1*j.seconds;
+                    j.preparationThreads=4;j.pipelineChunks=8;
+                }
+                e.CacheJob(j);
+            };
+            store(2048,h,e.theta);store(2048,fast,e.theta);store(256,balanced,e.theta);
+            if(test!=1||seed!=seeds.back())store(64,off,e.theta);
+            if(test!=2)store(512,fast,e.theta);
+            if(test!=3)store(64,balanced,e.theta);
+            for(size_t width:{4u,16u}){
+                std::vector<double> x;
+                for(size_t i=0;i<width;++i)x.push_back(160.+i*.1);
+                store(4096,fast,x,true);store(512,balanced,x,true);
+            }
+        }
+        AdditionalWork timing(e,seeds.data());
+        const std::vector<int> depths={14,16};
+        std::vector<size_t> ids;
+        std::vector<std::pair<double,std::vector<size_t>>> rank{{2.,{0,1}}};
+        std::set<size_t> coupled{0,1,7};
+        Budgets base(2,std::vector<int>(32,256));base[0].assign(32,2048);
+        auto required=base,wanted=base,initial=base;
+        for(size_t i=0;i<32;++i){
+            ids.push_back(i);if(i>1)rank.push_back({1./i,{i}});
+            if(i<26)required[0][i]=wanted[0][i]=4096;
+        }
+        initial[0][0]=initial[0][1]=4096;
+        initial[1][6]=wanted[1][6]=512;
+        WorkForecast price;price.childQuote=true;price.jobs=64;price.seconds=2250.;
+        auto measured=[&](const Budgets& b){
+            WorkForecast q=price;q.packetRates=true;q.packetRateJobs=8;
+            const auto rows=std::count(b[0].begin(),b[0].end(),4096);
+            q.seconds=b[0][0]>2048?1100.+10*rows:(test==5?30.:800.);
+            if(test==6&&rows>2)++q.jobs;
+            if(test==7&&rows>2)q.profiled=false;
+            return q;
+        };
+        auto selected=initial;BaseTraceFill fill;
+        if(test==8)selected[0][31]=4096;
+        const auto before=selected;
+        const auto refit=RefitBaseTraces(e,timing,base,wanted,required,base,depths,ids,rank,
+            coupled,initial,selected,fill,price,measured,1800.);
+        if(!test){
+            Require(refit.rows==22&&price.packetRates&&price.jobs==64&&selected[0][7]==2048&&
+                selected[0][6]==2048&&selected[1]==initial[1],"measured fill changed a coupled or upper row");
+        }else Require(!refit.rows&&before==selected&&price.seconds==2250.,"invalid refit "+Number(test));
+        selected=initial;selected[0][0]=selected[0][1]=wanted[0][0]=wanted[0][1]=8192;
+        const auto prior=selected;
+        price.seconds=1200.;
+        auto quote=[&](const Budgets& b){
+            WorkForecast q=price;q.jobs+=40;q.seconds=test==5?1850.:1660.;
+            if(test==6)++q.jobs;
+            if(test==7)q.profiled=false;
+            if(test==8&&std::count(b[0].begin(),b[0].end(),4096)>16)q.seconds=1900.;
+            return q;
+        };
+        const auto m=FillIntermediateTrace(e,timing,base,wanted,required,base,depths,ids,rank,
+            coupled,selected,price,quote,1800.,2048);
+        if(!test||test==8){
+            Require(m.anchors==2&&m.rows==(test?14u:22u)&&m.start==2048&&selected[0][0]==8192&&
+                selected[0][1]==8192&&selected[0][6]==2048&&selected[0][7]==2048&&
+                selected[1]==prior[1]&&price.seconds==1660.,"incorrect shared 2048 window");
+        }else Require(!m.rows&&selected==prior,"invalid long shared window "+Number(test));
+        Require(e.seeds==seeds,"seed set changed");
+    }
+    std::cout<<"PASS measured base windows and dual fast/balanced quarter sharing\n";
+}
 void PricedStencil(const std::string& root){
     // Future level 16 has no timings. Only the leading stencil on level
     // 14 is priced. Rows 2..29 need 2048, not the full 4096 of that stencil.
@@ -1806,6 +1997,8 @@ int main(int argc,char** argv){try{
     MeasuredPacketCost(root+"/measured_packets");
     RequiredPacketRates(root+"/required_packets");
     IntermediateTrace(root+"/intermediate");
+    LongTracePacking(root+"/long_trace_packing");
+    CorrectionTracePacking(root+"/correction_trace_packing");
     PricedStencil(root+"/priced_stencil");
     PairedTraceWidths(root+"/paired_trace_widths");
     LookaheadTraces(root+"/lookahead");

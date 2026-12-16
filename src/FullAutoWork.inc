@@ -221,9 +221,15 @@ class AdditionalWork {
                        (j.folder!=e.root+"/jobs/c"+j.identity&&j.folder!=e.root+"/jobs/v"+j.identity))continue;
                     if(mask.empty())mask.resize(e.theta.size());
                     any=true;
+                    auto at=e.theta.begin();
                     for(double theta:j.inputAngles){
-                        auto at=std::lower_bound(e.theta.begin(),e.theta.end(),theta);
-                        if(at!=e.theta.end()&&*at==theta)mask[at-e.theta.begin()]|=1u<<s;
+                        // Most stored grids are sorted subsets. Consecutive
+                        // directions need no additional binary search.
+                        if(at==e.theta.end()||*at!=theta){
+                            if(at!=e.theta.begin()&&theta<=*(at-1))at=e.theta.begin();
+                            at=std::lower_bound(at,e.theta.end(),theta);
+                        }
+                        if(at!=e.theta.end()&&*at==theta){mask[at-e.theta.begin()]|=1u<<s;++at;}
                     }
                 }
                 if(!any){std::vector<unsigned char>().swap(mask);break;}
@@ -330,6 +336,34 @@ class AdditionalWork {
         NativeCost(result,m,depth,paired,rows,2,offset);
     }
     Slot Key(int n,int offset,int depth,int paired,unsigned seed)const{return {{uint64_t(n),uint64_t(offset),uint64_t(depth),uint64_t(paired),seed}};}
+    // Many angular aliases refer to the same grid on successive rounds. A
+    // concatenation may consume the entire index budget before a single
+    // native suffix can be priced. Form their exact union on the requested
+    // grid, using one temporary byte per direction. Never round a coordinate
+    // onto the grid. A legacy/off-grid source falls back to the original path.
+    bool CompactCoverage(Coverage& value,size_t available)const{
+        const auto& grid=e.theta;
+        if(grid.empty()||grid.size()>available)return false; // forecastChildren requires a sorted grid.
+        std::unique_ptr<unsigned char[]> used(new unsigned char[grid.size()]());
+        size_t count=0;
+        for(const auto* j:value.candidates){
+            auto at=grid.begin();
+            for(double angle:j->inputAngles){
+                if(at==grid.end()||*at!=angle){
+                    at=std::lower_bound(at,grid.end(),angle);
+                    if(at==grid.end()||*at!=angle)return false;
+                }
+                auto& hit=used[at-grid.begin()];
+                count+=!hit;hit=1;++at;
+            }
+        }
+        if(count>(available-grid.size())/sizeof(double))return false;
+        value.angles.reset(new double[count]);
+        for(size_t i=0;i<grid.size();++i)if(used[i])value.angles[value.size++]=grid[i];
+        coverageBudget->bytes+=count*sizeof(double);value.indexed=true;
+        std::vector<const Job*>().swap(value.candidates);
+        return true;
+    }
     bool Covered(int n,int offset,int depth,int paired,unsigned seed,double angle){
         if(ignoreCoverage)return false;
         const auto key=Key(n,offset,depth,paired,seed);auto found=coverage.find(key);
@@ -346,7 +380,9 @@ class AdditionalWork {
             // Prebound the unmerged input, including duplicates, before any
             // angle allocation. A full budget retains the original exact
             // candidate lookup; neither case changes saved-work coverage.
-            if(fits){
+            const bool compact=forecastChildren&&(!fits||rawAngles>std::max(size_t(512),e.theta.size()/2))&&
+                CompactCoverage(value,coverageBudget->limit-coverageBudget->bytes);
+            if(fits&&!compact){
                 if(rawAngles){
                     value.angles.reset(new double[rawAngles]);double* next=value.angles.get();
                     for(const Job* job:value.candidates)next=std::copy(job->inputAngles.begin(),job->inputAngles.end(),next);
@@ -440,6 +476,41 @@ public:
     }
     size_t CoverageIndexBytes()const{return coverageBudget->bytes;}
     size_t CoverageIndexLimit()const{return coverageBudget->limit;}
+    // The first corrected level contains F_512 - F_64 + O_64. The
+    // unpruned O leg can saturate at much smaller widths than the fast
+    // trace. Stay within demonstrated widths at this exact depth and CPU
+    // placement, with at least four common scrambles per observation.
+    size_t CorrectionTraceWidth(int depth,size_t occupied)const{
+        // A singleton would otherwise include a second, padding direction.
+        if(!forecastChildren||!occupied||occupied>8)return 0;
+        size_t limit=24;
+        for(int role:{1,2}){
+            const auto profile=profiles.find(Depth{depth,0,role});
+            if(profile==profiles.end())return 0;
+            const auto& table=profile->second.rate.samples;
+            const auto found=table.find(role==1?512:64);
+            if(found==table.end())return 0;
+            PacketRate::Sample small;
+            for(const auto& item:found->second){
+                if(item.first<2||item.first>std::max(size_t(4),occupied))continue;
+                const auto& s=item.second;
+                if(PacketRate::Replicated(s.seeds)&&s.seconds>=1.)
+                    small.Add(s.orientations,s.seconds,s.waiting,s.seeds);
+            }
+            if(!(small.seconds>0.)||small.waiting<.50*small.seconds)return 0;
+            size_t measured=0;
+            for(const auto& item:found->second){
+                const auto& s=item.second;
+                if(item.first<=occupied||item.first>48||s.seconds<1.||
+                   !PacketRate::Replicated(s.seeds&small.seeds))continue;
+                const double relative=s.seconds*small.orientations/(small.seconds*s.orientations);
+                if(relative>=.70&&relative<=1.35&&s.waiting>=.08*s.seconds)
+                    measured=std::max(measured,item.first);
+            }
+            limit=std::min(limit,measured);
+        }
+        return limit;
+    }
     // A worker consuming W rows in P seconds spent P-wait on the consumer
     // side, including packet setup and transfer. Charge *all* that time per
     // row when projecting a larger width. Leave 20% of the producer interval
@@ -799,6 +870,16 @@ public:
         // Phi-specific planners are created during the original quote.
         for(const auto& work:phiWork)if(work.second&&work.second->HasPacketRates())return true;
         return false;
+    }
+    // Pricing guard only. A 2x step has three positive legs and two
+    // subtractions. An extra direction must not turn a suffix into a
+    // full trace or require an extra subtraction on any of the eight seeds.
+    bool HasStagedSuffixInputs(int depth,int n,const std::vector<double>& x){
+        if(!forecastChildren||n<4096||n>e.orientationBlock||(n&(n-1))||x.empty())return false;
+        const Engine::CutoffSampleCounts next(n),prev(n/2);
+        return HasNativeGrid(n/2,depth,1,x)&&HasNativeGrid(prev.correction,depth,3,x)&&
+               HasNativeGrid(prev.off,depth,2,x)&&HasNativeGrid(next.correction,depth,1,x)&&
+               HasNativeGrid(next.off,depth,3,x);
     }
     // EvaluateUniformBudget skips a whole paired production group when
     // CompleteCachedPrefix succeeds for both depths. For a cached upper

@@ -16,7 +16,35 @@ static void Add(Engine& e,unsigned seed,int depth,int offset,const std::vector<d
     j.identity=id;j.folder=id;j.offset=offset;j.pairedDepth=paired;
     j.traceSeconds=1;j.diffractionSeconds=2;j.seconds=3;e.CacheJob(j);
 }
+static void AliasCoverage(){
+    ArgPP args;RunConfig config;config.useGpu=true;
+    for(int test=0;test<4;++test){
+        Engine e(args,config);Init(e);e.gpus={"0"};
+        e.coherent=e.automaticJoinedRosette=e.productivePadding=e.kernel.pipeline=e.nonconvexGeometry=true;
+        e.dispatchThreads=8;e.extendCutoffChild=e.local=e.balancedCorrection=true;
+        e.depthSharing=false;e.cutoffPolicy="staged-trace";e.selectedCutoff="off";
+        const auto angle=std::nextafter(174.,180.);
+        const std::vector<double> x{170,172,174,176},y{174,176,178};
+        for(int i=0;i<100;++i){
+            Add(e,e.seeds[0],14,0,x,"x"+Number(i));
+            Add(e,e.seeds[0],14,0,y,"y"+Number(i));
+        }
+        if(test==1)Add(e,e.seeds[0],14,0,{angle,180},"off-grid");
+        if(test==2)std::swap(e.theta[1],e.theta[2]);
+        const size_t limit=5*sizeof(double)+e.theta.size()-(test==3);
+        AdditionalWork reference(e,e.seeds.data(),false,false,false,0);
+        AdditionalWork bounded(e,e.seeds.data(),false,false,false,limit);
+        for(double q:{170.,172.,174.,angle,176.,178.,180.}){
+            const auto mask=bounded.MissingTraceMask(14,64,q);
+            Require(mask==reference.MissingTraceMask(14,64,q),"duplicate coverage changed an angle or seed");
+            Require(mask==((q==angle||q==180.)&&test!=1?255u:254u),"coverage rounded to a neighbour");
+        }
+        Require(bounded.CoverageIndexBytes()==(test?0:5*sizeof(double)),"incorrect compact coverage charge");
+        Require(bounded.MissingTraceMask(16,64,174.)==255u,"coverage leaked across depths");
+    }
+}
 int main(){try{
+    AliasCoverage();
     ArgPP args;RunConfig config;Engine e(args,config);Init(e);
     Add(e,e.seeds[0],6,0,{170,172,174,176},"first");
     Add(e,e.seeds[0],6,0,{174,176,178},"overlap");

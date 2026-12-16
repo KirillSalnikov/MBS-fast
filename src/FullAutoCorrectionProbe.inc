@@ -33,8 +33,47 @@ std::vector<Engine::WorkRequest> CorrectionProbeRequests(const Engine& e,const s
         if(!e.depthSharing)requests.push_back({group.first.second,0,depths[level-1],0,angles});}
     return requests;
 }
+// A probe can consume the whole turn before BoundRoundWork ever sees it.
+// Reuse a paid upper trace only for other failed output supports. Keep both
+// the original (undiscounted) 10% cap and the measured placement cap.
+CorrectionTraceFill PackCorrectionProbe(Engine& e,AdditionalWork& work,const AdaptiveState& state,
+        const std::vector<int>& depths,const std::vector<size_t>& ids,const Budgets& proposed,
+        const std::vector<RoundOutputPriority>& supports,double budget,
+        CorrectionProbeReceipt& receipt,WorkForecast& price){
+    if(supports.empty()||receipt.complete||receipt.rows.empty()||receipt.rows.size()>8||
+       !e.ShareCutoffSlices()||MixedResidualPhi(e)||depths.size()<2||
+       state.interpolationCounts.size()!=depths.size()||!price.profiled||
+       !(price.seconds>0.&&price.seconds<budget)||!std::isfinite(budget))return {};
+    for(const auto& r:receipt.rows)
+        if(r.level!=1||r.before!=256||r.after!=512||state.counts[1][r.id]!=256)return {};
+    auto placement=work.Forecast(CorrectionProbeRequests(e,depths,receipt),false,true);
+    auto selected=state.counts;
+    for(const auto& r:receipt.rows)selected[1][r.id]=512;
+    auto makeReceipt=[&](const Budgets& counts){
+        CorrectionProbeReceipt next=receipt;next.rows.clear();
+        for(size_t id:ids)if(counts[1][id]>state.counts[1][id])
+            next.rows.push_back({id,1,256,512});
+        return next;
+    };
+    auto quote=[&](const Budgets& counts){
+        const auto requests=CorrectionProbeRequests(e,depths,makeReceipt(counts));
+        auto both=work.Forecast(requests,false,true);
+        const auto plain=work.Forecast(requests);
+        if(!plain.profiled||plain.jobs!=price.jobs||!(plain.seconds<=budget&&
+           plain.seconds<=1.35*price.seconds))both.profiled=false;
+        return both;
+    };
+    const auto fill=FillCorrectionTraces(e,work,state.counts,proposed,state.interpolationCounts,
+        depths,ids,supports,{},selected,placement,quote,std::min(budget,1.35*placement.seconds));
+    if(!fill.rows.empty()){
+        receipt=makeReceipt(selected);
+        price=work.Forecast(CorrectionProbeRequests(e,depths,receipt));
+    }
+    return fill;
+}
 bool TryCorrectionProbe(Engine& e,AdaptiveState& state,const std::vector<int>& depths,const AdaptiveData& data,
-        const std::vector<size_t>& ids,const Statistics& stats,const Budgets& proposed,double interpolationError){
+        const std::vector<size_t>& ids,const Statistics& stats,const Budgets& proposed,double interpolationError,
+        const std::vector<RoundOutputPriority>& supports={}){
     if(depths.size()<2||!e.local)return false;
     auto receipt=ReadCorrectionProbe(e,state);const bool pending=receipt.attempt&&!receipt.complete;
     if(!pending){if(receipt.attempt>=2)return false;
@@ -74,7 +113,12 @@ bool TryCorrectionProbe(Engine& e,AdaptiveState& state,const std::vector<int>& d
             }
             if(accepted)break;
         }
+        CorrectionTraceFill fill;
+        if(accepted)fill=PackCorrectionProbe(e,work,state,depths,ids,proposed,supports,.1*base.seconds,receipt,probe);
         e.Log("correction_subround_cost_gate","{\"round\":"+Number(state.round)+",\"probe_worker_seconds\":"+Number(probe.seconds)+",\"base_extension_worker_seconds\":"+Number(base.seconds)
+            +",\"correction_trace_added_theta_ids\":"+OutputTraceFill::FormatIds(fill.rows)
+            +",\"correction_trace_before_seconds\":"+Number(fill.before)+",\"correction_trace_after_seconds\":"+Number(fill.after)
+            +",\"correction_trace_apart_seconds\":"+Number(fill.apart)
             +",\"candidate_rows\":"+Number(candidates.size())+",\"selected_rows\":"+Number(accepted?receipt.rows.size():0)+",\"max_growth\":4"
             +",\"profiled\":"+(base.profiled&&probe.profiled?"true":"false")+",\"selected\":"+(accepted?"true":"false")+",\"scope\":\"scheduling forecast; no accuracy acceptance\"}");
         if(!accepted)return false;

@@ -34,16 +34,19 @@ IntermediateTraceFill FillIntermediateTrace(Engine& e,AdditionalWork& work,
         const Budgets& residual,const std::vector<int>& depths,const std::vector<size_t>& ids,
         const std::vector<std::pair<double,std::vector<size_t>>>& rank,
         const std::set<size_t>& coupled,Budgets& selected,WorkForecast& price,
-        const Quote& quote,double budget){
+        const Quote& quote,double budget,int n=512){
     IntermediateTraceFill out;
     if(e.seeds.size()!=8||!price.profiled||!price.childQuote||!price.jobs||!(price.seconds>0.&&price.seconds<budget)||
        !e.ShareCutoffSlices()||!e.extendCutoffChild||!e.nonconvexGeometry||!e.incremental||
        !e.local||!e.angularCache||!e.config.useGpu||!e.QueueEnabled()||
        !e.kernel.pipeline||!e.balancedCorrection||RoundPhysicalGpus(e)!=1||
        depths.empty()||depths.front()<6||!e.pricedSubround)return out;
-    // At 512 the unpruned correction is invariant at 64 for both ends.
-    // Avoid joining a different correction regime without new timings.
-    const int n=512,depth=depths.front();
+    // At 512 the off correction stays at 64. At 2048 a 2x request
+    // needs just the fast [2048,4096) and balanced [256,512) windows
+    // already inside the 4x request, provided all three other terms are
+    // cached. Leave the 4x off [64,128) suffix on its original directions.
+    if(n!=512&&n!=2048)return out;
+    const int depth=depths.front();
     if(e.orientationBlock<4*n||e.maxTheta<10)return out;
     std::vector<size_t> anchors;
     size_t active=0;
@@ -61,7 +64,8 @@ IntermediateTraceFill FillIntermediateTrace(Engine& e,AdditionalWork& work,
     if(limit<anchors.size()+8)return out;
     auto ready=[&](size_t id){
         const int r=residual[0][id];const double t=e.theta[id];
-        return r>0&&r<=n&&work.FreshTraceRow(depth,2*n,t)&&
+        return r>0&&r<=n&&(n==512||work.HasStagedSuffixInputs(depth,2*n,{t}))&&
+            work.FreshTraceRow(depth,2*n,t)&&
             work.HasBasePrefix(depth,n,t,true)&&work.HasBasePrefix(depth,r,t,false)&&
             !work.HasStartedTrace(depth,2*n,t);
     };
@@ -83,18 +87,122 @@ IntermediateTraceFill FillIntermediateTrace(Engine& e,AdditionalWork& work,
         extra.push_back(id);
         if(extra.size()+anchors.size()>=limit)break;
     }
-    // Cover at least a third more rows for at most 30% more time. The
-    // conservative quote still charges each of the five legs on all seeds.
+    // Keep the entire extra estimator within the round budget even if the
+    // workers cannot merge. For two common intervals, require at least twice
+    // as much relative row growth as the price increase. Bound the search
+    // and keep the original ranking when the full width does not fit.
     if(extra.size()<8||extra.size()*3<active)return out;
-    auto together=selected;
-    for(size_t id:extra)together[0][id]=2*n;
-    const auto next=quote(together);
-    if(!next.profiled||next.jobs<price.jobs||next.jobs>price.jobs+5*e.seeds.size()||
-       !(next.seconds>0.&&next.seconds<=std::min(budget,1.30*price.seconds)))return out;
-    out.rows=extra.size();out.anchors=anchors.size();out.start=n;
-    out.before=price.seconds;out.after=next.seconds;
-    selected.swap(together);price=next;
+    const size_t stride=n==512?extra.size():4;
+    for(size_t take=extra.size();take>=8&&take*3>=active;take-=stride){
+        auto together=selected;
+        for(size_t i=0;i<take;++i)together[0][extra[i]]=2*n;
+        const auto next=quote(together);
+        const double factor=n==512?1.30:1.+std::min(.50,.5*double(take)/active);
+        if(!next.profiled||next.jobs<price.jobs||next.jobs>price.jobs+5*e.seeds.size()||
+           !(next.seconds>0.&&next.seconds<=std::min(budget,factor*price.seconds)))continue;
+        out.rows=take;out.anchors=anchors.size();out.start=n;
+        out.before=price.seconds;out.after=next.seconds;
+        selected.swap(together);price=next;
+        break;
+    }
     return out;
+}
+
+// A correction compares two depths on the same orientations. A short packet
+// at the upper depth can carry other failed interpolation supports only when
+// the lower side already exists, including its residual and prior estimates.
+// The lower samples and the interpolation counts stay frozen.
+struct CorrectionTraceFill {
+    std::vector<size_t> rows;
+    size_t anchors=0,cohorts=0,capacity=0;
+    double before=0,after=0,apart=0;
+};
+template<class Quote>
+CorrectionTraceFill FillCorrectionTraces(Engine& e,AdditionalWork& work,
+        const Budgets& current,const Budgets& wanted,const Budgets& residual,
+        const std::vector<int>& depths,const std::vector<size_t>& ids,
+        const std::vector<RoundOutputPriority>& supports,const std::set<size_t>& coupled,
+        Budgets& selected,WorkForecast& price,const Quote& quote,double ceiling){
+    if(supports.empty()||depths.size()<2||depths[0]<6||depths[1]!=depths[0]+2||
+       !e.ShareCutoffSlices()||!e.extendCutoffChild||!e.pricedSubround||!e.nonconvexGeometry||
+       !e.config.useGpu||!e.kernel.pipeline||!e.balancedCorrection||!e.local||
+       !e.QueueEnabled()||!e.incremental||!e.angularCache||RoundPhysicalGpus(e)!=1||
+       e.orientationBlock<512||e.maxTheta<4||!price.profiled||!price.childQuote||!price.jobs||
+       !(price.seconds>0.&&price.seconds<ceiling)||!std::isfinite(ceiling))return {};
+    const int lower=depths[0],upper=depths[1];
+    std::vector<size_t> anchors;
+    for(size_t id:ids)if(selected[1][id]==512&&current[1][id]<512){
+        if(current[1][id]!=256||anchors.size()>=8)return {};
+        anchors.push_back(id);
+    }
+    const size_t limit=std::min(size_t(e.maxTheta),work.CorrectionTraceWidth(upper,anchors.size()));
+    if(limit<anchors.size()+2)return {};
+    auto ready=[&](size_t id){
+        const double t=e.theta[id];
+        const int guard=residual[1][id];
+        return guard>0&&guard<=256&&work.FreshTraceRow(upper,512,t)&&
+               !work.HasStartedTrace(upper,512,t)&&!work.HasStartedTrace(upper,64,t)&&
+               work.HasBasePrefix(lower,512,t,false)&&work.HasBasePrefix(upper,256,t,false)&&
+               work.HasBasePrefix(lower,256,t,false)&&
+               (guard==256||(work.HasBasePrefix(upper,guard,t,false)&&
+                             work.HasBasePrefix(lower,guard,t,false)));
+    };
+    for(size_t id:anchors)if(!ready(id))return {};
+    std::vector<const RoundOutputPriority*> order;
+    for(const auto& item:supports)if(std::isfinite(item.error)&&item.error>0.&&
+       !item.nodes.empty()&&item.nodes.size()<=5)order.push_back(&item);
+    std::stable_sort(order.begin(),order.end(),[](const RoundOutputPriority* a,const RoundOutputPriority* b){
+        return a->error>b->error;
+    });
+    std::vector<size_t> extras,ends;
+    std::map<size_t,bool> checked;
+    for(const auto* item:order){
+        if(anchors.size()+extras.size()>=limit||checked.size()>=128)break;
+        std::set<size_t> group;
+        bool ok=true;
+        for(size_t id:item->nodes){
+            if(!std::binary_search(ids.begin(),ids.end(),id)){ok=false;break;}
+            if(selected[1][id]>=Doubled(e,current[1][id])||
+               std::find(extras.begin(),extras.end(),id)!=extras.end())continue;
+            if(current[1][id]!=256||wanted[1][id]!=512||coupled.count(id)||
+               anchors.size()+extras.size()+group.size()>=limit){ok=false;break;}
+            for(size_t l=0;l<current.size();++l)if(selected[l][id]!=current[l][id])ok=false;
+            if(!ok)break;
+            if(!checked.count(id))checked[id]=ready(id);
+            if(!checked[id]){ok=false;break;}
+            group.insert(id);
+        }
+        if(!ok||group.empty())continue;
+        extras.insert(extras.end(),group.begin(),group.end());
+        ends.push_back(extras.size());
+    }
+    // Keep an entire support group or defer it. Charge the proposed work
+    // even if the native worker embeds F_64 in F_512. No new native leaf,
+    // no lost seeds and no discount for outstanding residual work.
+    for(size_t k=ends.size();k;k/=2){
+        const size_t add=ends[k-1];
+        if(add<2)break;
+        auto candidate=selected;
+        std::vector<double> extra;
+        for(size_t j=0;j<add;++j){
+            candidate[1][extras[j]]=512;
+            extra.push_back(e.theta[extras[j]]);
+        }
+        const auto both=quote(candidate);
+        if(!both.profiled||both.jobs!=price.jobs||both.coveredScrambles!=price.coveredScrambles||
+           both.childJobs<price.childJobs||!(both.seconds>0.&&both.seconds<=ceiling))continue;
+        std::sort(extra.begin(),extra.end());
+        const auto apart=work.Forecast({{512,0,upper,0,extra}},price.packetRates,true);
+        if(!apart.profiled||!apart.jobs||!(apart.seconds>0.)||!std::isfinite(apart.seconds)||
+           !(both.seconds-price.seconds<.60*apart.seconds))continue;
+        CorrectionTraceFill result;
+        result.rows.assign(extras.begin(),extras.begin()+add);
+        result.anchors=anchors.size();result.cohorts=k;result.capacity=limit;
+        result.before=price.seconds;result.after=both.seconds;result.apart=apart.seconds;
+        selected.swap(candidate);price=both;
+        return result;
+    }
+    return {};
 }
 
 // Refinement of a failing interpolated output can request several neighbouring
@@ -699,6 +807,69 @@ BaseTraceFill FillRequiredBaseTraces(
     }
     log<<']';result.windows=log.str();
     selected.swap(candidate);price=after;
+    return result;
+}
+// A partition can be expensive because of one depth, even though its
+// remaining base windows have replicated packet timings. The linear quote
+// can spend the entire allowance on the first window. Try the SAME initial
+// partition with the measured model. Retain the old result unless the new
+// one is a strict superset, with every additional suffix ready on all seeds.
+struct MeasuredTraceFill {
+    size_t rows=0;
+    double before=0,after=0,apart=0;
+};
+template<class Quote>
+MeasuredTraceFill RefitBaseTraces(Engine& e,AdditionalWork& work,
+        const Budgets& current,const Budgets& wanted,const Budgets& required,
+        const Budgets& residual,const std::vector<int>& depths,const std::vector<size_t>& ids,
+        const std::vector<std::pair<double,std::vector<size_t>>>& rank,
+        const std::set<size_t>& coupled,const Budgets& initial,Budgets& selected,
+        BaseTraceFill& fill,WorkForecast& price,const Quote& measured,double budget){
+    if(!price.profiled||!price.childQuote||!price.jobs||price.packetRates||
+       !e.ShareCutoffSlices()||!e.extendCutoffChild||!e.pricedSubround||
+       !e.nonconvexGeometry||!e.kernel.pipeline||!work.HasPacketRates()||
+       depths.empty()||!(price.seconds>0.)||!std::isfinite(price.seconds))return {};
+    // Restrict the second quote to narrow, costly windows. Keep the
+    // original latency allowance, including rows admitted by the first fit.
+    std::map<int,size_t> windows;
+    for(size_t id:ids)if(selected[0][id]>current[0][id])++windows[selected[0][id]];
+    bool narrow=false;
+    for(const auto& item:windows)
+        if(item.first>=4096&&item.second>=2&&item.second<=8)narrow=true;
+    if(!narrow)return {};
+    auto candidate=initial;
+    auto cost=measured(initial);
+    if(!cost.profiled||!cost.packetRates||!cost.childQuote||cost.jobs!=price.jobs||
+       !cost.packetRateJobs||!(cost.seconds>0.))return {};
+    const double limit=std::min(price.seconds,std::max(budget,1.20*cost.seconds));
+    auto next=FillRequiredBaseTraces(e,work,current,wanted,required,&residual,
+        depths,ids,rank,coupled,candidate,cost,measured,budget,false,limit);
+    if(next.rows<=fill.rows||cost.jobs!=price.jobs||!cost.packetRateJobs||
+       cost.coveredScrambles!=price.coveredScrambles||cost.childJobs<price.childJobs)return {};
+    std::map<int,std::vector<double>> extra;
+    auto deferred=current;
+    size_t added=0;
+    for(size_t id:ids){
+        const int n=candidate[0][id];
+        if(n==selected[0][id])continue;
+        if(n<4096||n!=2LL*current[0][id]||n!=required[0][id]||
+           selected[0][id]!=current[0][id]||windows[n]<2||coupled.count(id)||
+           !work.FreshTraceRow(depths.front(),n,e.theta[id])||
+           work.HasStartedTrace(depths.front(),n,e.theta[id]))return {};
+        ++added;extra[n].push_back(e.theta[id]);deferred[0][id]=n;
+    }
+    bool useful=false;
+    for(const auto& item:extra){
+        if(!work.HasStagedSuffixInputs(depths.front(),item.first,item.second))return {};
+        if(windows[item.first]<=8&&item.second.size()>=4)useful=true;
+    }
+    if(!useful)return {};
+    const auto prior=measured(selected),apart=measured(deferred);
+    if(!prior.profiled||!apart.profiled||!apart.jobs||!(apart.seconds>0.)||
+       !std::isfinite(apart.seconds)||!(cost.seconds-prior.seconds<.50*apart.seconds))return {};
+    MeasuredTraceFill result;
+    result.rows=added;result.before=prior.seconds;result.after=cost.seconds;result.apart=apart.seconds;
+    selected.swap(candidate);price=cost;fill=std::move(next);
     return result;
 }
 // A mixed 4x stencil often misses a large group of pending 2x prefix checks.
