@@ -68,6 +68,12 @@ def obj_to_native(data):
 
 def pip_input(params):
     from geometry_preview import geometry
-    mesh=triangles(geometry(params)['faces'])
+    try:
+        mesh=triangles(geometry(params)['faces'])
+    except ValueError as exc:
+        if (params.get('shape')=='rosette_custom' and params.get('cap_um') is not None
+                and params['cap_um']<=params.get('diameter_um',7)/2):
+            raise ValueError('Проверьте высоту наконечника H. При H ≤ D/2 соседние ветви могут иметь общее ребро или пересекаться. '+str(exc)) from exc
+        raise
     obj=mesh.export(file_type='obj',include_normals=False,include_color=False,digits=16)
     return obj.encode(), float(mesh.extents.max()), float((3*mesh.volume/(4*math.pi))**(1/3))

@@ -113,3 +113,15 @@ aside{overflow-y:auto}
 #historyMatrixOnly{margin-right:auto}
 #historyLogin{font-size:.84rem}
 #history td:last-child{min-width:120px}
+#shapeFields { display:grid; gap:10px; margin:12px 0; min-width:0; }
+#shapeFields .dimension { min-width:0; }
+#shapeFields .dimensionHeading { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:0 0 5px; }
+#shapeFields .dimensionHeading label,#shapeFields .three label { margin:0; }
+#shapeFields .dimensionHeading select { width:auto; margin:0; padding:4px 27px 4px 8px; font-size:13px; }
+#shapeFields .three { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+#shapeFields input { margin-top:0; font-variant-numeric:tabular-nums; }
+#shapeFields small { margin:4px 0 0; }
+#shapeCount { margin:8px 0; font-weight:600; }
+#shapeCount.err { color:#b02733; }
+#shapePairs { background:#f3f5fc; border-radius:8px; padding:10px 12px; font-size:14px; line-height:1.45; }
+#geomRow { max-width:100%; min-width:0; }

@@ -9,7 +9,7 @@ from subprocess import DEVNULL, PIPE, TimeoutExpired, run
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 
-from parameters import SHAPE_BY_NAME, _dimensions, _read
+from parameters import FIELDS, SHAPE_BY_NAME, _dimensions, _read
 
 
 from settings import data_path
@@ -40,7 +40,7 @@ def _parse(path):
 
 
 @lru_cache(maxsize=96)
-def _export(arguments, source=ARB):
+def _export(arguments, source=ARB, wave=0.532):
     if not EXPORT_SLOTS.acquire(timeout=2):
         raise ValueError("Построение геометрии занято. Повторите запрос.")
     try:
@@ -50,7 +50,7 @@ def _export(arguments, source=ARB):
                 # Native geometry readers can write a visibility sidecar.
                 copyfile(source, root / "arb.dat")
             command = [str(BINARY), "--method", "po", "--backend", "cpu", *arguments,
-                       "--wavelength-um", "0.532", "--ri", "1.31", "0",
+                       "--wavelength-um", str(wave), "--ri", "1.31", "0",
                        "--fixed-orientation", "0", "0", "--max-reflections", "0",
                        "--scattering-grid", "0", "180", "1", "2", "--threads", "1",
                        "--close", "--save-geometry", "shape.dat", "--output", "calculation"]
@@ -88,5 +88,6 @@ def geometry(params):
     if name == "uploaded":
         from particles import existing
         source = existing(params.get("particle_id"))
-    faces, diameter = _export(tuple(arguments),source)
+    wave = _read(params.get("wavelength_um"), next(f for f in FIELDS if f["key"]=="wavelength_um")) if dimensions["k_eq"] else .532
+    faces, diameter = _export(tuple(arguments),source,wave)
     return dict(shape=name, size_um=dimensions["size_um"], dmax_um=diameter, faces=faces)

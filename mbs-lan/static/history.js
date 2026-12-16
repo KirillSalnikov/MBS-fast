@@ -6,7 +6,7 @@ const runLogView=(()=>{
  const bytes=n=>n>=2**30?fmt(n/2**30,2)+' ГиБ':n>=2**20?fmt(n/2**20,1)+' МиБ':fmt(n/1024,0)+' КиБ';
  const selected=new Set(),limit=25;
  let data=[],filtered=[],pageIndex=0,serial=0;
- const name=r=>(r.particle_name||shapes[r.shape]||r.shape||'Частица')+' · '+fmt(r.size,6)+' мкм';
+ const name=r=>(r.particle_name||shapes[r.shape]||r.shape||'Частица')+' · '+(r.geometry_label||fmt(r.size,6)+' мкм');
  const title=r=>r.batch||r.id;
  const hasMatrix=r=>r.results?.includes('matrix');
  function links(r,showMatrix=true){

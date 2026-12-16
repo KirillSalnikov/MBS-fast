@@ -47,6 +47,10 @@ def add_sizes(row):
             if ratio:
                 row['dmax_um']=row['r_eq_um']*ratio
         return
+    if row.get('xeq') and row.get('dmax_um'):
+        equivalent(row,row['xeq']*row['wave']/(2*math.pi))
+        row['size_basis']='ka_eq из команды запуска'
+        return
     if size<=0:
         return
     if shape in SHAPE_FACTORS:

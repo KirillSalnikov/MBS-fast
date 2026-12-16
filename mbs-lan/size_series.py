@@ -13,7 +13,7 @@ import iitm_catalog
 
 METHODS = {'PO':('PO',), 'GO':('GO',), 'PO+GO':('PO','GO'), 'ADDA':('ADDA',), 'ScIce':(), 'IITM':()}
 INTEGRALS = ('Cext','Csca','Cabs','Qext','Qsca','Qabs','projected_area','LR','integral_M11','g','g2','albedo','transport')
-KEYS = ('id','shape','shape_label','size','size_label','diameter_um','wave','mode','state',
+KEYS = ('id','shape','shape_label','size','size_label','diameter_um','dmax_um','wave','mode','state',
         'source','round','error_percent','m_real','m_imag','sha256','xeq','adda_series','series_label','N','fixed_dpl','precision_policy')
 
 

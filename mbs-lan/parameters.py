@@ -59,27 +59,31 @@ DMAX = dimension("size_um", "Максимальный размер Dmax, мкм"
 LENGTH = dimension("size_um", "Длина призмы L, мкм", 10, "Расстояние между основаниями призматической части.")
 WIDTH = dimension("diameter_um", "Диаметр призмы D, мкм", 7, "Диаметр описанной окружности шестиугольного сечения.")
 BULLET_WIDTH = dimension("diameter_um", "Диаметр призмы D, мкм", None, "Пустое поле использует ширину серии 2,31 × L⁰·⁶³, округлённую до 0,01 мкм.")
-CAP = dimension("cap_um", "Высота наконечника, мкм", None, "По умолчанию D × √3 × tan(62°) / 4.")
+CAP = dimension("cap_um", "Высота наконечника H, мкм", None, "По умолчанию D × √3 × tan(62°) / 4.")
 CAVITY = dimension("cavity_deg", "Угол полости, °", 30, "Строго меньше arctan(L/D), чтобы полости не пересекались.")
 AGGREGATE_DMAX = dimension("size_um", "Максимальный размер Dmax, мкм", 1, "MBS-fast приводит встроенный агрегат к заданному расстоянию между наиболее удалёнными вершинами.")
 
 
+K_EQ = dimension("k_eq", "Размер ka_eq (необязательно)", None,
+                 "Если указан, программа меняет масштаб при сохранении пропорций. Итоговый r_eq = ka_eq × λ / (2π).")
+
+
 def shape(value, label, help_text, *fields):
-    return dict(value=value, label=label, help=help_text, fields=list(fields))
+    return dict(value=value, label=label, help=help_text, fields=[*fields, K_EQ])
 
 
 SHAPES = [
-    shape("droxtal", "Дрокстал", "Серия Dmax. Нативный параметр масштаба равен Dmax/2, углы граней 32,35° и 71,81°.", DMAX),
-    shape("bullet", "Пуля", "Размер серии — длина призматической части без наконечника.", LENGTH, BULLET_WIDTH),
-    shape("bullet_rosette_joined", "Розетка из шести пуль", "Серия с соединёнными вершинами. Длина и диаметр ветви подбираются к заданному Dmax по закону D = 2,31 × L⁰·⁶³.", DMAX),
+    shape("droxtal", "Дрокстал", "SCALE = Dmax / 2. Углы граней 32,35° и 71,81° зафиксированы программой.", DMAX),
+    shape("bullet", "Пуля", "L задаёт длину призмы. Высоту наконечника программа определяет по D и углу 62°.", LENGTH, BULLET_WIDTH),
+    shape("bullet_rosette_joined", "Розетка · по Dmax", "Шесть пуль с соединёнными вершинами. Для ввода L, D и H выберите розетку по размерам ветви. Длина и диаметр ветви подбираются к заданному Dmax по закону D = 2,31 × L⁰·⁶³.", DMAX),
     shape("uploaded", "Произвольная форма из файла", "Геометрия из файла MBS-fast или Wavefront OBJ. Каждый размер задаёт Dmax в микрометрах.", DMAX),
     shape("arb", "Арбитрари 1", "Геометрия arb1_planar_mbs.dat из кампании масштабируется до заданного Dmax.", DMAX),
     shape("column", "Шестигранная призма", "Встроенная частица типа 1.", LENGTH, WIDTH),
     shape("hollow", "Полый столбик", "Шестигранная призма с углублением на обоих основаниях, тип 10.", LENGTH, WIDTH, CAVITY),
-    shape("rosette_custom", "Розетка по размерам ветви", "Шесть ветвей с общей вершиной. Размеры относятся к одной ветви.", LENGTH, WIDTH, CAP),
-    shape("rosette_separate", "Розетка с разнесёнными вершинами", "Встроенная розетка типа 3 без соединения наконечников.", LENGTH, WIDTH, CAP),
-    shape("two_columns", "Агрегат из двух столбиков", "Две шестигранные компоненты, тип 12.", LENGTH, WIDTH),
-    shape("fixed_aggregate", "Фиксированный агрегат", "Встроенная модель агрегата типа 999.", AGGREGATE_DMAX),
+    shape("rosette_custom", "Розетка по размерам ветви · L, D, H", "Шесть ветвей с общей вершиной. Размеры относятся к одной ветви. При H ≤ D/2 рёбра соседних пуль могут соприкасаться или пересекаться.", LENGTH, WIDTH, CAP),
+    shape("rosette_separate", "Розетка с разнесёнными вершинами · L, D, H", "Встроенная розетка типа 3 без соединения наконечников.", LENGTH, WIDTH, CAP),
+    shape("two_columns", "Агрегат из двух столбиков", "Тип 12 поддерживает ровно две одинаковые призмы.", LENGTH, WIDTH),
+    shape("fixed_aggregate", "Фиксированный агрегат", "Тип 999. Масштаб SCALE задаёт Dmax.", AGGREGATE_DMAX),
 ]
 SHAPE_BY_NAME = {item["value"]: item for item in SHAPES}
 
@@ -256,6 +260,15 @@ def _fmt(value):
 
 
 def _dimensions(name, p, geometry_file):
+    args, symmetry = _shape_arguments(name, p, geometry_file)
+    if p.get('k_eq') is not None:
+        if '--resize-dmax-um' in args:
+            args=args[:args.index('--resize-dmax-um')]
+        args.extend(['--k-eq',_fmt(p['k_eq'])])
+    return args,symmetry
+
+
+def _shape_arguments(name, p, geometry_file):
     size = p["size_um"]
     if name in ("arb","uploaded"):
         if not geometry_file:

@@ -1,6 +1,5 @@
 from collections import Counter
 from contextlib import asynccontextmanager, closing, contextmanager
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import hashlib
 import json
@@ -40,6 +39,7 @@ import server_settings
 import password_auth
 import particles
 import parameters
+import shape_series
 import grapher_export
 from selection_export import MAX_REQUEST_BYTES as SERIES_REQUEST_BYTES, export_series
 from settings import state_dir, allowed_hosts, campaign
@@ -93,33 +93,6 @@ def checked(request):
         raise HTTPException(403,'Для изменения очереди войдите как администратор.')
 
 
-def number(x):
-    try:
-        v = Decimal(str(x))
-    except InvalidOperation:
-        raise ValueError(f'Некорректный размер «{str(x)[:60]}». Введите число в микрометрах.') from None
-    if not v.is_finite() or not Decimal('0.000001') <= v <= 1000000:
-        raise ValueError('Размер должен быть от 0,000001 до 1 000 000 мкм.')
-    return v
-
-
-def sizes(body):
-    mode = body.get('size_mode','list')
-    if mode=='list':
-        raw = body['sizes']
-        if not isinstance(raw,list) or not 1 <= len(raw) <= 256:
-            raise ValueError('Укажите от 1 до 256 размеров.')
-        vals=[number(x) for x in raw]
-    elif mode=='range':
-        a,b,step=(number(body[k]) for k in ('size_min','size_max','size_step'))
-        if b<a or (b-a)/step>=256:
-            raise ValueError('Проверьте диапазон. За одну очередь можно задать до 256 размеров.')
-        vals=[a+i*step for i in range(1+int((b-a)/step))]
-    else:
-        raise ValueError('Неизвестный способ задания размеров.')
-    return sorted(set(map(float,vals)))
-
-
 def plan(body):
     selected=body['hosts']
     if not isinstance(selected,list) or not selected or any(h not in monitor.HOSTS for h in selected):
@@ -152,15 +125,20 @@ def plan(body):
             raise ValueError('Проверьте название файла частицы.')
     candidates=[h for h in hosts if stats[h].get('online') and not stats[h].get('paused')] or hosts
     rows=[]
-    for size in sizes(body):
-        p=dict(base,size_um=size)
+    for index,dimensions in enumerate(shape_series.expand(body)):
+        p={**base,**dimensions}
+        shape=p.get('shape','droxtal')
         host=min(candidates,key=lambda h:((load[h]+1)/cores[h],hosts.index(h)))
-        ident=uuid.uuid5(batch_uuid,str(size)).hex
+        ident=uuid.uuid5(batch_uuid,json.dumps([shape,index,dimensions],sort_keys=True)).hex
         geom=str(Path(campaign(host))/particles.native_path(p['particle_id'],'lan_'+ident)) if p.get('shape')=='uploaded' else 'arb1_planar_mbs.dat'
         load[host]+=1
         output=str(Path(parents[host])/('lan_'+ident))
-        command=calculation.prepare(body,p,host,stats[host],geom,output,commands.get(ident))
-        rows.append(dict(id=ident,host=host,params=p,priority=priority,output_parent=parents[host],output=output,
+        label=shape_series.label(shape,p)
+        try:
+            command=calculation.prepare(body,p,host,stats[host],geom,output,commands.get(ident))
+        except ValueError as exc:
+            raise ValueError(f'Набор №{index+1} ({label}). {exc}') from exc
+        rows.append(dict(id=ident,host=host,params=p,dimensions=dimensions,geometry_label=label,priority=priority,output_parent=parents[host],output=output,
                          budgets=parameters.effective_tolerances(p,backend='cuda' if mode=='cuda' else 'cpu'),command=command))
     if commands.keys()-{r['id'] for r in rows}:raise ValueError('Список команд устарел. Проверьте план.')
     return rows
@@ -380,6 +358,8 @@ def queue():
         p=json.loads(r['params'])
         key=r['host'],'lan_'+r['id']
         info=native.setdefault(key,dict(host=r['host'],id=key[1],state=r['state'],shape=p['shape'],size=p['size_um'],wave=p['wavelength_um'],reason=r['detail'],target_percent=p['tolerance_percent'] if '_refinement' in p else parameters.effective_tolerances(p)['effective_percent'],angles=[p.get('theta_min',0),p.get('theta_max',180)]))
+        if p.get('size_um') and p.get('shape') in parameters.SHAPE_BY_NAME and '_refinement' not in p:
+            info['geometry_label']=shape_series.label(p['shape'],p)
         info.update(refinement_mode=p.get('_refinement',{}).get('mode'),particle_name=p.get('particle_name'),batch=r['name'],batch_id=r['batch'],submitted=r['created'],sequence=r['sequence'],priority=r['priority'],
                     output=info.get('output') or str(Path(r['output_parent'] or default_parent(r['host']))/key[1]))
         if '_direct' in p:
@@ -560,6 +540,16 @@ async def upload_particle(request:Request):
         return await run_in_threadpool(particles.accept, await request.body())
     except ValueError as exc:raise HTTPException(422,str(exc))
     except RuntimeError as exc:raise HTTPException(503,str(exc))
+
+
+@app.post('/api/geometry-series')
+def geometry_series(body:dict):
+    try:
+        rows=shape_series.expand(body)
+        name=body.get('params',{}).get('shape','droxtal')
+        return [dict(dimensions=p,geometry_label=shape_series.label(name,p)) for p in rows]
+    except (ValueError,TypeError,ArithmeticError) as exc:
+        raise HTTPException(422,str(exc))
 
 
 @app.post('/api/geometry')

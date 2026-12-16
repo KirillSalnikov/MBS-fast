@@ -28,8 +28,6 @@ if(f.kind==='select'||f.kind==='boolean'){const vals=f.choices||['on','off'];inp
 else{let attrs='';for(const k of ['min','max'])if(f[k]!=null)attrs+=' '+k+'="'+esc(f[k])+'"';input='<input'+args+' type="number" step="'+esc(f.step??(f.kind==='integer'?'1':'any'))+'"'+attrs+' placeholder="'+esc(f.default??'Авто')+'">'}
 return '<div><label for="'+esc(id)+'">'+esc(f.label)+input+'</label><small>'+esc(f.help??'')+'</small></div>'}
 function putFields(where,fs,group){$(where).innerHTML=fs.map(f=>descriptor(f,group)).join('');for(const f of fs){const el=$(group+'-'+f.key);if(group!=='adv'&&f.default!=null)el.value=f.default}}
-function shapeFields(){clearGeometry();$('fileForm').hidden=$('shape').value!=='uploaded';const s=schema.shapes.find(x=>x.value===$('shape').value);const size=s.fields.find(f=>f.key==='size_um');$('sizeLabel').textContent=size.label;$('shapehelp').textContent=s.help+' '+size.help;
-const [b,g]=s.symmetry;$('symmetryHint').textContent='Симметрия β × γ · '+b+' × '+g+'   /   β 0–'+180/b+'°, γ 0–'+360/g+'°';putFields('shapeFields',(s.fields||[]).filter(x=>x.key!=='size_um'),'geo')}
 function goAnglesCount(n){
  const ending=new Intl.PluralRules('ru').select(n);
  return fmt(n,0)+' '+(ending==='one'?'угол':ending==='few'?'угла':'углов');
@@ -135,38 +133,12 @@ for(const [k,v] of Object.entries({angular_budget_percent:b.interpolation_percen
 $('budget').textContent='Фактический общий допуск '+fmt(b.effective_percent,6)+'% · интерполяция θ '+fmt(b.interpolation_percent,6)+'% · удвоение ориентаций до '+fmt(b.orientation_ceiling_percent,6)+'% · резерв глубины '+fmt(b.depth_percent,6)+'%.'}
 catch(e){if(seq===budgetSeq)$('budget').textContent=e.message}},160)}
 function flags(){const q=$('flagfilter').value.trim().toLowerCase();$('flaglist').innerHTML=(schema.flags||[]).filter(x=>(x.flag+' '+x.help+' '+(x.aliases||[]).join(' ')).toLowerCase().includes(q)).map(x=>'<div class="flagrow"><code>'+esc(x.flag)+' '+esc(Array.isArray(x.args)?x.args.join(' '):x.args||'')+'</code><small>'+esc(x.help)+'</small></div>').join('')}
-const sizeFields=['sizes','smin','smax','sstep'];
-const sizeDraftKey='mbs-launch-sizes-v1';
-function updateSizeMode(){
- const range=$('sizeMode').value==='range';
- $('rangeSizes').hidden=!range;$('listSizes').hidden=range;
- for(const id of sizeFields){
-  const active=id==='sizes'?!range:range;
-  $(id).disabled=!active;$(id).required=active;
- }
-}
-function saveSizeDraft(){
- const draft={sizeMode:$('sizeMode').value};
- for(const id of sizeFields)draft[id]=$(id).value;
- try{localStorage.setItem(sizeDraftKey,JSON.stringify(draft))}catch{}
-}
-function restoreSizeDraft(){
- try{
-  const draft=JSON.parse(localStorage.getItem(sizeDraftKey));
-  if(draft&&(draft.sizeMode==='list'||draft.sizeMode==='range')){
-   $('sizeMode').value=draft.sizeMode;
-   for(const id of sizeFields)if(typeof draft[id]==='string')$(id).value=draft[id];
-  }
- }catch{}
- updateSizeMode();
-}
 function formBody(){let p={shape:$('shape').value,advanced:{}};for(const el of document.querySelectorAll('[data-group]')){if(el.disabled||el.value==='')continue;(el.dataset.group==='adv'?p.advanced:p)[el.dataset.key]=el.type==='number'?Number(el.value):el.value}
 if(p.shape==='uploaded' && uploadedFile){p.particle_id=uploadedFile.id;p.particle_name=uploadedFile.name}
-const sizes=$('sizes').value.trim().split(/[;\s]+/).filter(Boolean).map(x=>{const n=Number(x.replace(',','.'));return Number.isFinite(n)?n:x});
 const selected=[...$('hostpick').querySelectorAll(':checked')].map(x=>x.value);
 const mode=$('method').value;
 const go=mode==='go'?{go_control:$('goControl').value,go_step:readGoStep(),go_min:Number($('goMin').value),go_max:Number($('goMax').value)}:{};
-return {...go,method:mode==='cuda'?'po':mode,backend:mode==='cuda'?'cuda':'cpu',threads_by_host:Object.fromEntries([...document.querySelectorAll('#execution [data-threads-host]:enabled')].map(el=>[el.dataset.threadsHost,Number(el.value)])),dpl:Number($('dpl').value),jmax:Number($('jmax').value),average:$('averaging').value==='avg',priority:$('priority').value,output_parents:Object.fromEntries(selected.map(h=>[h,$('path-'+h).value.trim()||$('path-'+h).placeholder])),name:$('batchname').value.trim(),params:p,hosts:selected,sizes,size_mode:$('sizeMode').value,size_min:$('smin').value,size_max:$('smax').value,size_step:$('sstep').value}}
+return {...go,method:mode==='cuda'?'po':mode,backend:mode==='cuda'?'cuda':'cpu',threads_by_host:Object.fromEntries([...document.querySelectorAll('#execution [data-threads-host]:enabled')].map(el=>[el.dataset.threadsHost,Number(el.value)])),dpl:Number($('dpl').value),jmax:Number($('jmax').value),average:$('averaging').value==='avg',priority:$('priority').value,output_parents:Object.fromEntries(selected.map(h=>[h,$('path-'+h).value.trim()||$('path-'+h).placeholder])),name:$('batchname').value.trim(),params:p,hosts:selected,...dimensionBody()}}
 let planRows=[], approvedPlan=null, planVersion=0, submitting=false;
 function updatePlanActions(){
  $('submitQueue').disabled=!isAdmin||!approvedPlan||submitting;
@@ -198,20 +170,19 @@ function showPlan(rows){
  $('planStatus').textContent=!rows.length?'План пуст. Укажите размеры для расчёта.':
   approvedPlan?'Проверьте состав плана перед созданием очереди.':'Проверяем распределение по серверам…';
  $('planItems').innerHTML=rows.map(r=>{
-  const size=fmt(r.params.size_um,6)+' мкм';
+  const size=esc(r.geometry_label);
   const spec=r.params._direct;
   const control=spec?.go_intervals?'<small>Матрица · '+goAnglesCount(spec.go_intervals+1)+'. Контроль · '+(spec.go_control?spec.go_control.map(v=>fmt(v,4)+'°').join('–'):'все углы и полюса')+'</small>':'';
   const pip=spec?.pip?'<small>Подготовка диполей</small><pre>'+esc(spec.pip.join(' '))+'</pre>'+ (spec.argv.includes('avg')?'<details><summary>avg_params.dat</summary><pre>'+esc(spec.avg)+'</pre></details>':''):'';
   const details=approvedPlan?'<details><summary>'+esc(r.host)+' · '+size+' · θ '+fmt(r.params.theta_min??0,4)+'–'+fmt(r.params.theta_max??180,4)+'° · '+(r.priority==='front'?'В начало':'В конец')+'</summary><small>'+esc(r.output)+'</small>'+control+pip+'<label>Команда расчёта<textarea class="commandText" data-command="'+esc(r.id)+'" spellcheck="false" rows="7">'+esc(r.command)+'</textarea></label></details>':'<span>'+size+'</span>';
-  return '<div class="planRow">'+details+'<button type="button" class="secondary" data-remove-size="'+esc(r.params.size_um)+'" aria-label="Удалить из плана '+size+'">Удалить из плана</button></div>';
+  return '<div class="planRow">'+details+'<button type="button" class="secondary" data-remove-size="'+esc(r.id)+'" aria-label="Удалить из плана '+size+'">Удалить из плана</button></div>';
  }).join('');
  updatePlanActions();
 }
 $('plan').addEventListener('click',guarded(async event=>{
  const button=event.target.closest('[data-remove-size]');if(!button||submitting)return;
- const rows=planRows.filter(r=>r.params.size_um!==Number(button.dataset.removeSize));
- $('sizeMode').value='list';updateSizeMode();
- $('sizes').value=rows.map(r=>r.params.size_um).join(' ');saveSizeDraft();
+ const rows=planRows.filter(r=>r.id!==button.dataset.removeSize);
+ rewriteShapeRows(rows);
  invalidatePlan();showPlan(rows);
  if(rows.length)await previewPlan();
 }));
@@ -220,7 +191,7 @@ function plannedBody(){const body=formBody();const ser=JSON.stringify(body);if(l
 return {...body,request_id:requestId}}
 async function launch(body){
 try{const r=await api('submit',body);invalidatePlan();lastBody='';$('qsearch').value=r.batch;$('qstate').value='';location.hash='queue';await queues();notice('Очередь сохранена. Состояние передачи видно у каждой задачи.')}catch(e){if(e.status===403){setAdmin(false);openLogin()}throw e}}
-function matches(j,q){const normalize=s=>s.toLowerCase().replace(/(\d),(?=\d)/g,'$1.');return normalize([j.id,j.method,j.particle_name,j.host,j.shape,j.size,j.wave,j.batch,j.batch_id,j.planned_revision,j.revision,j.transfer_from,j.transfer_to,shapes[j.shape]].join(' ')).includes(normalize(q))}
+function matches(j,q){const normalize=s=>s.toLowerCase().replace(/(\d),(?=\d)/g,'$1.');return normalize([j.id,j.method,j.particle_name,j.host,j.shape,j.size,j.geometry_label,j.wave,j.batch,j.batch_id,j.planned_revision,j.revision,j.transfer_from,j.transfer_to,shapes[j.shape]].join(' ')).includes(normalize(q))}
 const waitStates=['pending','waiting','submitted','queued','unavailable'];
 function queueReason(j){
  const m=/^host_memory_admission: available=(\d+) required=(\d+)/.exec(j.reason||'');
@@ -270,7 +241,7 @@ function queueTransfer(j){
  return j.transfer_from?'<small>Перенесена с '+esc(j.transfer_from)+'</small>':'';
 }
 function drawQueue(){const status=$('qstate').value,host=$('qhost').value,q=$('qsearch').value.toLowerCase().trim();
-const list=queue.filter(j=>(!host||host===j.host)&&matches(j,q)&&(!status||((status==='active'||status==='waiting')?(waitStates.includes(j.state)||(status==='active'&&j.state==='running')):status===j.state))).sort((a,b)=>(b.state==='running')-(a.state==='running')||a.host.localeCompare(b.host)||(a.queue_position??Infinity)-(b.queue_position??Infinity)||(b.priority==='front')-(a.priority==='front')||(a.sequence||0)-(b.sequence||0));const n=40;page=Math.max(0,Math.min(page,Math.ceil(list.length/n)-1));$('qcount').textContent=list.length+' задач';$('qrows').innerHTML=list.slice(page*n,(page+1)*n).map(j=>'<tr><td><button class="jobLink" data-job="'+esc(j.id)+'" data-host="'+esc(j.host)+'">'+esc(j.particle_name||shapes[j.shape]||j.shape||j.id)+' · '+fmt(j.size,3)+' мкм</button><small>λ '+fmt(j.wave,4)+' мкм'+(j.angles?' · θ '+j.angles.map(x=>fmt(x,3)).join('–')+'°':'')+(j.refinement_mode==='fresh'?' · новый запуск по исходным параметрам':j.refinement_mode==='window'?' · из чекпоинта':'')+(j.batch?' · '+esc(j.batch)+' · '+(j.priority==='front'?'В начало':'В конец'):'')+'</small>'+queueFolder(j)+'</td><td>'+esc(j.host)+(j.direct?'<small>'+esc(j.method.toUpperCase())+' · '+fmt(j.threads,0)+(j.method==='adda'?' MPI':' потоков')+'</small>':'')+(j.gpu!=null?' / '+esc(j.gpu):'')+queueTransfer(j)+(j.online===false?'<small>Последний снимок</small>':'')+'</td><td>'+queueBuild(j)+'</td><td><span class="chip '+(j.state==='running'||j.state==='converged'?'':j.state==='failed'?'warn':'off')+'">'+esc(states[j.state]||j.state)+'</span><small>'+esc(j.edit_detail||queueReason(j))+'</small>'+queueTools(j)+'</td><td>'+queueDuration(j)+'</td><td>'+queueAccuracy(j)+'</td><td>'+fmt(j.round,0)+'</td><td class="orientCount">'+formatLevelCounts(j.counts)+'</td><td>'+fmt(j.n,0)+' / '+fmt(j.phi,0)+'</td></tr>').join('')||'<tr><td colspan="9">По заданным фильтрам задач нет.</td></tr>';$('qpages').innerHTML=list.length>n?'<button class="secondary" id="back">Назад</button><small>'+(page+1)+' / '+Math.ceil(list.length/n)+'</small><button class="secondary" id="next">Далее</button>':'';if($('back')){$('back').disabled=page===0;$('next').disabled=(page+1)*n>=list.length;$('back').onclick=()=>{page--;drawQueue()};$('next').onclick=()=>{page++;drawQueue()}}}
+const list=queue.filter(j=>(!host||host===j.host)&&matches(j,q)&&(!status||((status==='active'||status==='waiting')?(waitStates.includes(j.state)||(status==='active'&&j.state==='running')):status===j.state))).sort((a,b)=>(b.state==='running')-(a.state==='running')||a.host.localeCompare(b.host)||(a.queue_position??Infinity)-(b.queue_position??Infinity)||(b.priority==='front')-(a.priority==='front')||(a.sequence||0)-(b.sequence||0));const n=40;page=Math.max(0,Math.min(page,Math.ceil(list.length/n)-1));$('qcount').textContent=list.length+' задач';$('qrows').innerHTML=list.slice(page*n,(page+1)*n).map(j=>'<tr><td><button class="jobLink" data-job="'+esc(j.id)+'" data-host="'+esc(j.host)+'">'+esc(j.particle_name||shapes[j.shape]||j.shape||j.id)+' · '+esc(j.geometry_label||fmt(j.size,3)+' мкм')+'</button><small>λ '+fmt(j.wave,4)+' мкм'+(j.angles?' · θ '+j.angles.map(x=>fmt(x,3)).join('–')+'°':'')+(j.refinement_mode==='fresh'?' · новый запуск по исходным параметрам':j.refinement_mode==='window'?' · из чекпоинта':'')+(j.batch?' · '+esc(j.batch)+' · '+(j.priority==='front'?'В начало':'В конец'):'')+'</small>'+queueFolder(j)+'</td><td>'+esc(j.host)+(j.direct?'<small>'+esc(j.method.toUpperCase())+' · '+fmt(j.threads,0)+(j.method==='adda'?' MPI':' потоков')+'</small>':'')+(j.gpu!=null?' / '+esc(j.gpu):'')+queueTransfer(j)+(j.online===false?'<small>Последний снимок</small>':'')+'</td><td>'+queueBuild(j)+'</td><td><span class="chip '+(j.state==='running'||j.state==='converged'?'':j.state==='failed'?'warn':'off')+'">'+esc(states[j.state]||j.state)+'</span><small>'+esc(j.edit_detail||queueReason(j))+'</small>'+queueTools(j)+'</td><td>'+queueDuration(j)+'</td><td>'+queueAccuracy(j)+'</td><td>'+fmt(j.round,0)+'</td><td class="orientCount">'+formatLevelCounts(j.counts)+'</td><td>'+fmt(j.n,0)+' / '+fmt(j.phi,0)+'</td></tr>').join('')||'<tr><td colspan="9">По заданным фильтрам задач нет.</td></tr>';$('qpages').innerHTML=list.length>n?'<button class="secondary" id="back">Назад</button><small>'+(page+1)+' / '+Math.ceil(list.length/n)+'</small><button class="secondary" id="next">Далее</button>':'';if($('back')){$('back').disabled=page===0;$('next').disabled=(page+1)*n>=list.length;$('back').onclick=()=>{page--;drawQueue()};$('next').onclick=()=>{page++;drawQueue()}}}
 let resumeView=false, stoppedJobs=[];
 function setCreateView(resume){
  resumeView=resume&&isAdmin;
@@ -401,10 +372,7 @@ async function switchTab(){const [id,routeHost,routeJob]=location.hash.slice(1).
  if(j)await inspectJob(routeHost,id,(shapes[j.shape]||j.shape)+' · '+fmt(j.size,3)+' мкм');else notice('Эта задача отсутствует в последнем снимке очереди.')}
  }if(tab==='create'&&resumeView&&isAdmin)await loadStopped();if(tab==='pole')await openPole();if(tab==='report')await renderReport();if(tab==='matrix'){if(!matrixLoaded)await loadCatalog();else if(window.Plotly){const visible=$('plot').hidden?[...$('multiPlots').querySelectorAll('.singlePlot')]:[$('plot')];for(const graph of visible)if(graph.data)await Plotly.Plots.resize(graph)}}}
 $('refresh').onclick=guarded(async()=>{const b=$('refresh');b.disabled=true;try{if(tab==='history'){await runLogView.load();return}if(tab==='settings'){await openServerSettings(true);return}if(tab==='pole'){await openPole();return}if(tab==='matrix'){const r=await api('matrices/refresh',{});await loadCatalog();notice(r.message||'Каталог обновлён.');if(r.busy)watchSync()}else{await api('refresh',{});if(tab==='report')await renderReport();await servers();if(tab==='queue')await queues();notice('Опрос запущен. Показания обновляются по мере ответа серверов.');setTimeout(guarded(async()=>{await servers();if(tab==='queue')await queues();if(tab==='report')await renderReport()}),1700)}}finally{b.disabled=false}});
-$('shape').onchange=shapeFields;$('sizeMode').onchange=()=>{updateSizeMode();saveSizeDraft()};
-for(const id of sizeFields)$(id).addEventListener('input',saveSizeDraft);
-restoreSizeDraft();
-$('preset').onchange=()=>{const w=schema.waves[$('preset').value];if(w)for(const [k,v] of Object.entries(w))if($('opt-'+k))$('opt-'+k).value=v};$('optics').oninput=()=>{$('preset').value=''};
+$('shape').onchange=()=>shapeFields();$('preset').onchange=()=>{const w=schema.waves[$('preset').value];if(w)for(const [k,v] of Object.entries(w))if($('opt-'+k))$('opt-'+k).value=v};$('optics').oninput=()=>{$('preset').value=''};
 $('form').oninput=event=>{
  const id=event.target.dataset.command;
  if(id){
@@ -460,7 +428,7 @@ setInterval(guarded(async()=>{if(document.hidden||pollPending)return;pollPending
 let syncTimer,lastCatalogSync;
 function watchSync(){clearTimeout(syncTimer);syncTimer=setTimeout(guarded(async()=>{const s=await api('sync');if(s.busy){watchSync();return}if(tab==='matrix'){await loadCatalog();notice('Сбор завершён. Обновлено матриц: '+s.saved+'. Ошибок чтения: '+s.failed+'.')}else matrixLoaded=false}),3500)}
 let geometryMesh=null, geomAz=.62,geomEl=.46,geometryVersion=0;
-function clearGeometry(){geometryVersion++;geometryMesh=null;$('geomCanvas').hidden=true;$('geomText').textContent='Предпросмотр использует первый выбранный размер.'}
+function clearGeometry(){geometryVersion++;geometryMesh=null;$('geomCanvas').hidden=true;$('geomText').textContent='Выберите набор для просмотра.'}
 function paintGeometry(){
  const c=$('geomCanvas');if(!geometryMesh||c.hidden)return;const ctx=c.getContext('2d');const w=c.clientWidth,h=c.clientHeight,dpr=Math.min(2,devicePixelRatio||1);c.width=w*dpr;c.height=h*dpr;ctx.scale(dpr,dpr);ctx.clearRect(0,0,w,h);
  const ca=Math.cos(geomAz),sa=Math.sin(geomAz),ce=Math.cos(geomEl),se=Math.sin(geomEl),g=geometryMesh;
@@ -468,9 +436,11 @@ function paintGeometry(){
  const scale=Math.min(w*.43,h*.43)/g.radius;
  for(const f of faces){const p=f.p;if(p.length<3)continue;const a=p[0],b=p[1],d=p[2];const norm=Math.abs((b[0]-a[0])*(d[1]-a[1])-(b[1]-a[1])*(d[0]-a[0]));const cross=[(b[1]-a[1])*(d[2]-a[2])-(b[2]-a[2])*(d[1]-a[1]),(b[2]-a[2])*(d[0]-a[0])-(b[0]-a[0])*(d[2]-a[2]),norm];const shade=norm/(Math.hypot(...cross)||1);ctx.fillStyle='hsl(246,49%,'+(64+shade*17)+'%)';ctx.strokeStyle='#564e87';ctx.lineWidth=.8;ctx.beginPath();p.forEach(([x,y],i)=>ctx[i?'lineTo':'moveTo'](w/2+x*scale,h/2-y*scale));ctx.closePath();ctx.fill();ctx.stroke()}
 }
-$('geomBtn').onclick=guarded(async()=>{const seq=++geometryVersion;const body=formBody();const list=body.size_mode==='range'?[+body.size_min]:body.sizes;const size=Math.min(...list);if(!Number.isFinite(size)||size<=0)throw Error('Укажите положительный размер для предпросмотра.');$('geomBtn').disabled=true;
-try{const m=await api('geometry',{...body.params,size_um:size});if(seq!==geometryVersion)return;const pts=m.faces.flat();const mid=[0,1,2].map(i=>(Math.min(...pts.map(p=>p[i]))+Math.max(...pts.map(p=>p[i])))/2);geometryMesh={faces:m.faces,mid,radius:Math.max(...pts.map(p=>Math.hypot(...p.map((v,i)=>v-mid[i]))))||1};geomAz=.62;geomEl=.46;$('geomCanvas').hidden=false;$('geomText').textContent='Граней: '+m.faces.length+' · '+'задан '+fmt(size,5)+' мкм · Dmax по вершинам '+fmt(m.dmax_um,5)+' мкм'+'. Перетащите частицу для вращения.';paintGeometry()}finally{$('geomBtn').disabled=false}});
-for(const id of ['sizes','smin','smax','sstep','sizeMode','shapeFields'])$(id).addEventListener('input',clearGeometry);
+$('geomBtn').onclick=guarded(async()=>{const seq=++geometryVersion;const body=formBody();const row=shapeRows[$('geomRow').value];
+if(!row)throw Error('Проверьте параметры частицы.');
+$('geomBtn').disabled=true;
+try{const m=await api('geometry',{...body.params,...row.dimensions});if(seq!==geometryVersion)return;const pts=m.faces.flat();const mid=[0,1,2].map(i=>(Math.min(...pts.map(p=>p[i]))+Math.max(...pts.map(p=>p[i])))/2);geometryMesh={faces:m.faces,mid,radius:Math.max(...pts.map(p=>Math.hypot(...p.map((v,i)=>v-mid[i]))))||1};geomAz=.62;geomEl=.46;$('geomCanvas').hidden=false;$('geomText').textContent='Граней: '+m.faces.length+' · '+row.geometry_label+' · Dmax по вершинам '+fmt(m.dmax_um,5)+' мкм'+'. Перетащите частицу для вращения.';paintGeometry()}finally{$('geomBtn').disabled=!shapeRows.length}});
+for(const id of ['optics','preset'])$(id).addEventListener('input',clearGeometry);
 const gc=$('geomCanvas');let drag=null;
 gc.onpointerdown=e=>{drag=[e.clientX,e.clientY];gc.setPointerCapture(e.pointerId)};
 gc.onpointermove=e=>{if(!drag)return;geomAz+=(e.clientX-drag[0])*.012;geomEl=Math.max(-1.55,Math.min(1.55,geomEl+(e.clientY-drag[1])*.012));drag=[e.clientX,e.clientY];paintGeometry()};

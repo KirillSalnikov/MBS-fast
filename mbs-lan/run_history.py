@@ -22,7 +22,7 @@ import ssh_transport
 REMOTE = Path(__file__).with_name('history_remote.py').read_text()
 FINISHED = {'converged','incomplete','failed','stopped'}
 PENDING = {'submitted','queued','waiting','unavailable','pending'}
-FIELDS = ('key','host','id','batch','batch_id','method','shape','particle_name','size','wave','angles',
+FIELDS = ('key','host','id','batch','batch_id','method','shape','particle_name','size','geometry_label','wave','angles',
           'state','submitted','started','finished','elapsed_seconds','threads','gpu','revision',
           'target_percent','error','round','rows','counts','reason','output','command','archive','archive_bytes','archive_note')
 MATRIX = {'result/mueller','result/mueller_fullauto.dat','accepted/mueller_fullauto.dat'}

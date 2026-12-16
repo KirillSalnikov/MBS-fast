@@ -13,6 +13,33 @@ import lan_dispatch as dispatch
 import matrices
 
 
+def portal_dimensions(params):
+    """Retain the actual dimensions of a portal job when publishing its matrix."""
+    if not params or not params.get('size_um') or params.get('_refinement'):
+        return {}
+    shape=params.get('shape')
+    size=params['size_um']
+    diameter=params.get('diameter_um')
+    if shape=='bullet' and not diameter:
+        diameter=round(2.31*size**.63,2)
+    if shape in ('column','hollow','two_columns','rosette_custom','rosette_separate') and not diameter:
+        diameter=7
+    meta={}
+    if params.get('k_eq'):
+        from geometry_preview import geometry
+        original=geometry(dict(params,k_eq=None))['dmax_um']
+        scaled=geometry(params)['dmax_um']
+        meta.update(xeq=params['k_eq'],dmax_um=scaled)
+        size*=scaled/original
+        if diameter:
+            diameter*=scaled/original
+    if diameter:
+        meta.update(diameter_um=diameter,size_label=f'L = {size:g} мкм',size=size)
+    elif params.get('k_eq'):
+        meta.update(size=scaled,size_label=f'Dmax = {scaled:g} мкм')
+    return meta
+
+
 class Publications:
     def __init__(self, connect, fleet):
         self.connect, self.fleet = connect, fleet
@@ -120,6 +147,11 @@ class Publications:
                                   normalization=matrices.NATIVE,error_percent=m['error_percent'],sha256=m['sha256'],
                                   pole_value_source=m.get('pole_value_source'),sample_version=j.get('error_time'),progress=m['progress'],elapsed_seconds=j.get('elapsed_seconds'),
                                   integrals=m.get('integrals',{}),integral_source=m.get('integral_source'))
+                        if key.startswith('lan_'):
+                            with self.connect() as db:
+                                launched=db.execute('SELECT params FROM jobs WHERE host=? AND id=?',(h,key[4:])).fetchone()
+                            if launched:
+                                meta.update(portal_dimensions(json.loads(launched[0])))
                         with self.connect() as db,db:
                             db.execute('INSERT OR REPLACE INTO publications VALUES(?,?,?,?,?)',(ident,h,key,json.dumps(meta),m['data']))
                         with self.lock:self.info['saved']+=1
