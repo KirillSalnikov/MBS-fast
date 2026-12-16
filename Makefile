@@ -4,6 +4,9 @@ CUDA_PATH ?= /usr/local/cuda
 CUDA_LIBDIR ?= $(or $(firstword $(wildcard $(CUDA_PATH)/lib64 $(CUDA_PATH)/targets/x86_64-linux/lib)),$(CUDA_PATH)/lib64)
 XELATEX ?= xelatex
 
+# These are additional targets. Keep the normal default goal unchanged.
+TMATRIX_DIR := experiments/po_tmatrix
+
 ifeq ($(USE_CUDA),1)
 NVCC ?= $(if $(wildcard $(CUDA_PATH)/bin/nvcc),$(CUDA_PATH)/bin/nvcc,nvcc)
 CUDA_HOST_CXX ?= $(shell bash scripts/select_cuda_host_compiler.sh "$(NVCC)" "$(CXX)")
@@ -381,6 +384,7 @@ else
 endif
 
 clean:
+	rm -f $(TMATRIX_DIR)/po_jones $(TMATRIX_DIR)/po_cuda $(TMATRIX_DIR)/po_polar.so
 	find $(SRC_DIR) -name '*.o' -delete
 	find $(SRC_DIR) -name '*.d' -delete
 	find src/bigint -name '*.o' -delete 2>/dev/null; true
@@ -498,3 +502,10 @@ test_fullauto_release:
 	tests/run_fullauto_release_tests.sh "$$(mktemp -d /tmp/mbs-fullauto-release.XXXXXX)"
 
 test: test_fullauto_release
+
+.PHONY: tmatrix-cpu tmatrix-gpu
+tmatrix-cpu:
+	$(MAKE) -C cpu -f Makefile -f ../$(TMATRIX_DIR)/probe.mk all po_jones
+
+tmatrix-gpu:
+	$(MAKE) -C gpu -f Makefile -f ../$(TMATRIX_DIR)/gpu.mk GPU_PRECISION=fp32 GPU_PHASE_TRIG=double_single GPU_DS_APERTURE=contour GPU_FAST_MATH=0 all po_cuda

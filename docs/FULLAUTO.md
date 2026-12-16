@@ -4,6 +4,11 @@ This guide describes the integrated code prepared for MBS-fast 2.0. For the
 extended Russian explanation and worked parameter definitions, see
 [FULLAUTO_RU.md](FULLAUTO_RU.md) or [HTML](FULLAUTO_ADAPTIVE_RU.html).
 
+For coherent PO the [optional contour build](../gpu/README.md#double-single-contour-profile)
+uses the same FullAuto controls. For a reusable operator on a transparent
+regular hexagonal prism see [T-matrix mode](MANUAL.md#t-matrix-mode).
+Use the two workflows separately.
+
 ## Start with the physical inputs
 
 ```bash

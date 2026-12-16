@@ -4060,7 +4060,54 @@ static int RunWorkerService(int fd,const char* executable) {
     }
     close(fd);persistentWorker=false;return FinishWithCode(0);
 }
+// A T-matrix has its own grid and output contract. Dispatch before MPI,
+// FullAuto configuration and CUDA initialization. Keep the caller's working
+// directory for relative output paths and never pass arguments to a shell.
+static int RunTMatrix(int argc, const char* argv[]) {
+    for (const char* key : {"OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "MV2_COMM_WORLD_SIZE"}) {
+        const char* value = std::getenv(key);
+        if (value && std::atoi(value) > 1) {
+            std::cerr << "--tmatrix needs a single process. Use --threads for OpenMP.\n";
+            return 2;
+        }
+    }
+    char executable[4096];
+    const ssize_t len = readlink("/proc/self/exe", executable, sizeof(executable));
+    std::string path = len > 0 && len < ssize_t(sizeof(executable))
+        ? std::string(executable, len) : std::string(argv[0]);
+    std::string script;
+    for (int level = 0; level < 3; ++level) {
+        const size_t slash = path.rfind('/');
+        if (slash == std::string::npos) break;
+        path.resize(slash);
+        const std::string candidate = path + "/experiments/po_tmatrix/cli.py";
+        if (access(candidate.c_str(), R_OK) == 0) {
+            script = candidate;
+            break;
+        }
+    }
+    if (script.empty()) {
+        std::cerr << "Missing experiments/po_tmatrix/cli.py. Run the binary from its MBS-fast build tree.\n";
+        return 2;
+    }
+    std::vector<std::string> args{"python3", script};
+#ifdef USE_CUDA
+    args.push_back("cuda");
+#else
+    args.push_back("cpu");
+#endif
+    for (int i = 2; i < argc; ++i) args.emplace_back(argv[i]);
+    std::vector<char*> command;
+    for (auto& arg : args) command.push_back(const_cast<char*>(arg.c_str()));
+    command.push_back(nullptr);
+    execvp(command.front(), command.data());
+    std::cerr << "Could not start python3 for --tmatrix: " << std::strerror(errno) << "\n";
+    return 127;
+}
+
 int main(int argc,const char* argv[]) {
+    if (argc >= 2 && std::string(argv[1]) == "--tmatrix")
+        return RunTMatrix(argc, argv);
     if(argc==3&&std::string(argv[1])=="--fullauto-worker-server") {
         char* end=nullptr;long fd=std::strtol(argv[2],&end,10);
         if(!end||*end||fd<3||fd>1048576)return 125;

@@ -50,6 +50,39 @@ make -C gpu fp32 GPU_ARCH=86 -j2
 See [build profiles](gpu/README.md) for precise, consumer and reduced phase
 variants. More compiler flags are not needed to start fullauto.
 
+### Accelerated FullAuto and a separate T-matrix mode
+
+For coherent PO on an RTX 3090 Ti, build the double-single contour profile.
+This uses the native FullAuto controller with its existing flags. Substitute
+your compute capability for 86.
+
+```bash
+make -C gpu fp32_ds_contour GPU_ARCH=86 -j8
+gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
+    --k-eq 40 --ri 1.3116 0 --wavelength-um 0.532 --fullauto 0.04 --output results/FA40
+```
+
+For a **reusable T-matrix** of a transparent regular hexagonal prism, put
+`--tmatrix` first. The default SciIce column has height/vertex diameter
+1/0.7, relative index 1.3116 and wavelength 0.532 µm. Choose one build.
+
+```bash
+make tmatrix-cpu -j8
+cpu/bin/mbs_po_mpi --tmatrix --ka 20 --output results/T20
+
+make tmatrix-gpu GPU_ARCH=86 -j8
+gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 40 --output results/T40
+```
+
+This mode uses Python 3.10+, NumPy and SciPy 1.15+. The GPU path also
+needs CUDA 12 and CUDA-enabled PyTorch. It writes `T.npz`, `run.json` and
+`mueller.csv` at 181 angles. Add `--build-only` to skip averaging,
+`--mean-only` to skip saving the matrix, or `--dry-run` to inspect the grid
+and block bytes. Grid presets through ka=80 need a separate convergence check.
+See [T-matrix flags and SSD streaming](docs/MANUAL.md#t-matrix-mode) ·
+[Руководство](docs/MANUAL_RU.md#режим-т-матрицы) ·
+[Алгоритм и проверки](experiments/po_tmatrix/README.md).
+
 ## First calculation: one command
 
 A hexagonal column with axial length 5 µm and basal diameter 2 µm, wavelength

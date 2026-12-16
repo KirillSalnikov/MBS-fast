@@ -11,6 +11,7 @@ MBS-fast computes light scattering by non-spherical particles with geometrical r
 |---|---|
 | [Build](#build) | CPU, GPU, precision variants, EPYC Zen targets, AVX2/AVX-512 |
 | [Quick runs](#quick-runs) | Minimal CPU/GPU examples |
+| [T-matrix mode](#t-matrix-mode) | Build, parameters, orientation mean, SSD storage |
 | [Physical model](#physical-model) | Ray tracing, Jones dyads, diffraction integral, Mueller conversion |
 | [Particles and sizes](#particles-and-sizes) | `-p`, `--pf`, `--rs`, `--k_eq`, refractive index |
 | [Orientation grids](#orientation-grids) | `--oldauto`, `--random`, Sobol, Euler, pole shortcut |
@@ -266,6 +267,71 @@ GPU numbers are relative to `CUDA_VISIBLE_DEVICES`. Each output directory must
 have one controller. Do not start two controllers on the same checkpoint.
 A cone calculation does not supply full-sphere scattering integrals.
 
+
+## T-matrix mode
+
+Choose `--tmatrix` for a reusable coherent physical-optics scattering operator and its uniform orientation mean. Choose `--fullauto EPS` for automatic sampling with a numerical tolerance. The modes have separate command lines.
+
+### Build and run
+
+Use Linux, Python 3.10+, NumPy and SciPy 1.15+. The CUDA backend needs CUDA 12 with `libcudart.so.12` and CUDA-enabled PyTorch. Compressed streaming also needs `libzstd.so.1`. Build either target from the repository root. Set `GPU_ARCH` for your card, here 86 for RTX 3090 Ti.
+
+```bash
+make tmatrix-cpu -j8
+cpu/bin/mbs_po_mpi --tmatrix --ka 20 --threads 8 --output results/T20
+
+make tmatrix-gpu GPU_ARCH=86 -j8
+gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 40 --output results/T40
+```
+
+Put `--tmatrix` first. Use a single process and keep the executable in its build tree. It starts the Python driver and native worker in `experiments/po_tmatrix`. Run `--tmatrix --help` for flags. Add `--dry-run` to see the grids and the raw block size `T_bytes` without allocating or writing the matrix. Allow additional space for workspace, metadata and averaging.
+
+### Physical inputs and grids
+
+The dense implementation supports homogeneous regular hexagonal prisms with a real refractive index. The default is the SciIce column. The tracer handles both polarizations together and uses $D_{6h}$ rotations and mirrors to trace $N_t N_\varphi/24$ incident directions.
+
+| Options | Meaning |
+|---|---|
+| `--ka X` or `--k-eq X` | Required size $X=2\pi r_{eq}/\lambda$, with equal-volume radius $r_{eq}$. |
+| `--particle 1 H D` | Ratio of height to vertex diameter, rescaled to the requested size. Default `1 1 0.7`. |
+| `--ri N 0`, `--wavelength-um W` | Relative index and wavelength in the medium in micrometres. Defaults `1.3116 0` and `0.532`. |
+| `--depth N` or `--max-reflections N` | Reflection depth, default 8. |
+| `--backend cpu` or `--backend cuda`, `--threads N` | Defaults to the binary backend. Build the matching worker for an override. Tracing uses `OMP_NUM_THREADS` or 8 by default. |
+| `--lin`, `--lout` | Incident and outgoing vector spherical harmonic orders. |
+| `--nt`, `--nphi`, `--nout` | Incident polar and azimuth counts, then outgoing polar count. The outgoing azimuth count is `2*nout`. |
+
+The initial grids come from independent reference runs. For intermediate sizes the next larger row supplies the defaults. Above 80 specify all five values in dense mode. The incident orders reflect the individual tests and can vary nonmonotonically.
+
+| Upper ka | lin | lout | nt | nphi | nout |
+|---:|---:|---:|---:|---:|---:|
+| 10 | 160 | 20 | 256 | 516 | 26 |
+| 20 | 120 | 38 | 216 | 432 | 43 |
+| 40 | 232 | 72 | 300 | 600 | 76 |
+| 80 | 296 | 132 | 360 | 720 | 140 |
+
+Use `3 <= lout <= lin < nt`, even `nt`, `nphi > 2*lin` divisible by 12, and `nout > lout`. Check harmonic orders, quadrature and reflection depth separately. Repeat these checks when changing aspect ratio or index. This mode does not certify a tolerance.
+
+### Output and memory
+
+A new `--output DIR` receives the blocks `T.npz`, settings and times `run.json`, and `mueller.csv`. The CSV lists the angle from 0 to 180 degrees in one-degree steps and M11, M12, M21, M22, M33, M34, M43 and M44 in µm²/sr. Reciprocity relations are not imposed on these entries. The CPU stores `complex128` and CUDA stores `complex64`.
+
+- `--build-only` saves the matrix and skips averaging. `--mean-only` computes the mean and skips the matrix file. Both allocate the full matrix.
+- CUDA uses `--batch 64` incidences and `--chunk 1536` directions per averaging batch. Reduce them to save workspace. `--pilot N` processes the first N incidences for timing, allocating full blocks and writing neither matrix nor mean.
+- The uniform SO(3) mean integrates the scattering-plane rotation analytically by matching Fourier orders. The other angles use quadrature exact for the finite expansion. Truncation and physical-optics errors remain.
+
+### CUDA and SSD streaming
+
+`--stream` uses a fixed SciIce column with `n=1.3116`, wavelength 0.532 µm and `H/D=1/0.7`. It uses compressed spectral blocks, azimuth cutoff `--max-m` and a separate grid scaled from ka=400. Its default depth is 34. Estimate storage first.
+
+```bash
+exe=gpu/bin/mbs_po_gpu_float_ds_contour
+$exe --tmatrix --stream --ka 400 --output results/S400
+$exe --tmatrix --stream --ka 400 --output results/S400 --run
+```
+
+Without `--run` the planner prints three disk scenarios. Repeat the same command with `--run` to resume. Keep the whole directory. `--passes` selects 1 to 8 passes. `--sector-ram-gib` budgets RAM for sector codes (24 GiB), and `--reserve-gib` sets the free disk reserve (33 GiB). More passes trade additional tracing for smaller temporary files. This format is separate from `T.npz`. Check order, cutoff and quantization errors independently.
+
+See the [implementation guide](../experiments/po_tmatrix/README.md) for formulas, compression controls, validation and file formats.
 
 ## Physical model
 

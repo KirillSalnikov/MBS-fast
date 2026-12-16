@@ -1,0 +1,310 @@
+// FP64 coherent PO on a grid fixed to the particle. Binary stdin and stdout.
+#include "HandlerPO.h"
+#include "HandlerPO_fast.h"
+#include "Hexagonal.h"
+#include "Scattering.h"
+#include "TracerPO.h"
+#include "po_simd.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <omp.h>
+#include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
+
+using Row = std::array<double, 8>;
+struct Detector {
+    double x, y, z, fx, fy, fz;
+};
+
+class Field : public HandlerPO {
+  public:
+    using HandlerPO::HandlerPO;
+#ifdef PO_DETECTOR_SIMD
+    po_simd::Wave wave() const {
+        return {m_waveIndex, m_wi2, m_eps1, m_eps2, m_complWave, -m_invComplWave};
+    }
+#endif
+    Row evaluate(const PreparedOrientation &o, const Point3d &d, const Point3d &f) const {
+        Row j = {};
+        for (const auto &b : o.beams) {
+            const auto &e = b.edgeData;
+            if (!e.valid) {
+                auto a = ApplyPreparedFallback(b, d, f);
+                for (int k = 0; k < 4; ++k) {
+                    j[2 * k] += real(a[k / 2][k % 2]);
+                    j[2 * k + 1] += imag(a[k / 2][k % 2]);
+                }
+                continue;
+            }
+            auto q = diffract_inline(e.x, e.y, e.nVertices, e.slope_yx, e.edge_valid_x, e.slope_xy,
+                                     e.edge_valid_y, b.horAx, b.horAy, b.horAz, b.verAx, b.verAy,
+                                     b.verAz, b.bdx, b.bdy, b.bdz, d.x, d.y, d.z, b.beam_area,
+                                     m_waveIndex, m_wi2, m_eps1, m_eps2, m_complWave, -m_invComplWave);
+            q *= fast_exp_im(-m_waveIndex * (d.x * b.cenx + d.y * b.ceny + d.z * b.cenz));
+            double r[4];
+            rotate_jones_inline(b.pNTx, b.pNTy, b.pNTz, b.pNPx, b.pNPy, b.pNPz, b.pnxDTx, b.pnxDTy,
+                                b.pnxDTz, b.pnxDPx, b.pnxDPy, b.pnxDPz, f.x, f.y, f.z, d.x, d.y, d.z,
+                                r[0], r[1], r[2], r[3]);
+            const double a[4] = {b.jp00r, b.jp00i, b.jp01r, b.jp01i};
+            const double c[4] = {b.jp10r, b.jp10i, b.jp11r, b.jp11i};
+            for (int v = 0; v < 4; v += 2)
+                for (int p = 0; p < 4; p += 2) {
+                    double x = r[v] * a[p] + r[v + 1] * c[p], y = r[v] * a[p + 1] + r[v + 1] * c[p + 1];
+                    j[2 * v + p] += real(q) * x - imag(q) * y;
+                    j[2 * v + p + 1] += imag(q) * x + real(q) * y;
+                }
+        }
+        return j;
+    }
+};
+
+// Tracing mutates the particle and its beam list. Each OpenMP worker owns
+// both when different incidences share the same detector grid.
+struct Worker {
+    Hexagonal particle;
+    TracerPO tracer;
+    Field field;
+    std::vector<Beam> rays;
+    PreparedOrientation o;
+    std::vector<unsigned char> shapes;
+    bool use_simd = false;
+
+    Worker(int argc, char **argv)
+        : particle(::complex(std::atof(argv[3]), 0), std::atof(argv[2]), std::atof(argv[1])),
+          tracer(&particle, std::atoi(argv[5]), ""),
+          field(&particle, &tracer.m_incidentLight, 0, std::atof(argv[4])) {
+        field.isCoh = true;
+        if (argc == 7)
+            field.m_beamCutoffImportanceRel = std::atof(argv[6]);
+        tracer.SetHandler(&field);
+    }
+
+    void prepare(double beta, double gamma, bool simd, bool report) {
+        particle.Rotate(beta, gamma, 0);
+        rays.clear();
+        tracer.m_scattering->FormShadowBeam(rays);
+        tracer.m_scattering->ScatterLight(beta, gamma, rays);
+        field.PrepareBeams(rays, 1., o);
+        if (report)
+            std::fprintf(stderr, "%zu %zu\n", rays.size(), o.beams.size());
+#ifdef PO_DETECTOR_SIMD
+        use_simd = simd;
+        if (simd) {
+            shapes.resize(o.beams.size());
+            for (size_t i = 0; i < o.beams.size(); ++i) {
+                const auto &e = o.beams[i].edgeData;
+                if (!e.valid || e.nVertices < 3 || e.nVertices > 32) {
+                    use_simd = false;
+                    break;
+                }
+                shapes[i] = po_simd::classify(e, field.wave().k);
+            }
+        }
+#endif
+    }
+
+    void evaluate(double beta, double gamma, const Detector *grid, size_t points, Row *output,
+                  bool parallel, bool simd, bool report) {
+        prepare(beta, gamma, simd, report);
+        propagate(beta, gamma, grid, points, output, parallel);
+    }
+
+    void propagate(double beta, double gamma, const Detector *grid, size_t points, Row *output,
+                   bool parallel) const {
+        const double cb = cos(beta), sb = sin(beta), cg = cos(gamma), sg = sin(gamma);
+        // R_y(beta) R_z(gamma) maps the incident (e_theta,e_phi,d) to (-x,y,-z).
+        auto rot = [&](double x, double y, double z) {
+            return Point3d(cb * (cg * x - sg * y) + sb * z, sg * x + cg * y,
+                           -sb * (cg * x - sg * y) + cb * z);
+        };
+        int first = 0;
+#ifdef PO_DETECTOR_SIMD
+        const auto wave = field.wave();
+        if (use_simd) {
+            first = (int(points) / 8) * 8;
+            const int tile = 8;
+#pragma omp parallel for schedule(static) if (parallel)
+            for (int q = 0; q < first; q += tile * 8) {
+                po_simd::Directions dir[tile] = {};
+                po_simd::Jones acc[tile] = {};
+                const int n = std::min(tile, (first - q) / 8);
+                for (int k = 0; k < n; ++k)
+                    for (int i = 0; i < 8; ++i) {
+                        const auto &g = grid[q + 8 * k + i];
+                        dir[k].set(i, rot(g.x, g.y, g.z), rot(g.fx, g.fy, g.fz));
+                    }
+                for (size_t i = 0; i < o.beams.size(); ++i) {
+                    const auto &beam = o.beams[i];
+                    switch (shapes[i]) {
+                    case 2:
+                        for (int k = 0; k < n; ++k)
+                            acc[k].accumulate<2>(beam, dir[k], wave);
+                        break;
+                    case 4:
+                        for (int k = 0; k < n; ++k)
+                            acc[k].accumulate<4>(beam, dir[k], wave);
+                        break;
+                    default:
+                        for (int k = 0; k < n; ++k)
+                            acc[k].accumulate(beam, dir[k], wave);
+                    }
+                }
+                for (int k = 0; k < n; ++k)
+                    for (int i = 0; i < 8; ++i)
+                        for (int h = 0; h < 8; ++h)
+                            output[q + 8 * k + i][h] = acc[k].j[h][i];
+            }
+        }
+#endif
+#pragma omp parallel for schedule(static) if (parallel && first == 0)
+        for (int q = first; q < int(points); ++q) {
+            auto &g = grid[q];
+            output[q] = field.evaluate(o, rot(g.x, g.y, g.z), rot(g.fx, g.fy, g.fz));
+        }
+    }
+};
+
+#ifdef __linux__
+// Shared grid, incident angles and one or two alternating output buffers.
+// The producer needs one credit on stdin before using a slot. Return its
+// index on stdout after the OpenMP barrier. Only one process writes a slot.
+static int mapped(int argc, char **argv, int fd, bool simd) {
+    struct stat s;
+    if (fd < 3 || fstat(fd, &s) || s.st_size < 32)
+        return 8;
+    void *base = mmap(nullptr, s.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED)
+        return 8;
+    const auto *meta = static_cast<const uint64_t *>(base);
+    const size_t count = meta[0], points = meta[1], batch = meta[2], slots = meta[3];
+    if (!count || count > 10000000 || !points || points > 10000000 || !batch || batch > count ||
+        (slots != 1 && slots != 2))
+        return 8;
+    const size_t bytes =
+        32 + 16 * count + sizeof(Detector) * points + sizeof(Row) * batch * points * slots;
+    if (bytes != size_t(s.st_size))
+        return 8;
+    const double *inc = reinterpret_cast<const double *>(meta + 4);
+    const Detector *grid = reinterpret_cast<const Detector *>(inc + 2 * count);
+    Row *out = reinterpret_cast<Row *>(static_cast<char *>(base) + 32 + 16 * count +
+                                       sizeof(Detector) * points);
+    // For few incidences and many detectors, parallelize both stages.
+    // Bound the number of simultaneous deep ray trees independently of SMT.
+    const int nt = simd ? omp_get_max_threads() : 1;
+    const bool wide =
+        nt > 1 && batch > 1 && points >= 16384 && (batch < size_t(nt) || batch * points > (1u << 20));
+    const int workers = wide ? std::min({int(batch), nt, 6}) : (batch >= size_t(nt) ? nt : 1);
+    std::vector<std::unique_ptr<Worker>> pool;
+    for (int i = 0; i < workers; ++i)
+        pool.emplace_back(new Worker(argc, argv));
+    for (size_t start = 0; start < count; start += batch) {
+        const int slot = (start / batch) % slots;
+        if (std::getc(stdin) != slot)
+            return 9;
+        Row *dst = out + slot * batch * points;
+        const int n = int(std::min(count - start, batch));
+        if (wide) {
+            for (int i = 0; i < n; i += workers) {
+                const int active = std::min(workers, n - i);
+#pragma omp parallel for num_threads(active)
+                for (int j = 0; j < active; ++j) {
+                    const double *ab = inc + 2 * (start + i + j);
+                    pool[j]->prepare(M_PI - ab[0], -ab[1], simd, false);
+                    // PreparedOrientation owns its data. Release deep ray trees
+                    // before touching the much larger mapped detector output.
+                    if (pool[j]->rays.capacity() > 4096)
+                        std::vector<Beam>().swap(pool[j]->rays);
+                }
+                for (int j = 0; j < active; ++j) {
+                    const double *ab = inc + 2 * (start + i + j);
+                    pool[j]->propagate(M_PI - ab[0], -ab[1], grid, points, dst + (i + j) * points,
+                                       true);
+                }
+            }
+        } else if (workers == 1) {
+            for (int i = 0; i < n; ++i) {
+                const double *ab = inc + 2 * (start + i);
+                pool[0]->evaluate(M_PI - ab[0], -ab[1], grid, points, dst + i * points, true, simd,
+                                  false);
+            }
+        } else {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
+            for (int i = 0; i < n; ++i) {
+                const double *ab = inc + 2 * (start + i);
+                pool[omp_get_thread_num()]->evaluate(M_PI - ab[0], -ab[1], grid, points,
+                                                     dst + i * points, false, simd, false);
+            }
+        }
+        if (std::putc(slot, stdout) == EOF || std::fflush(stdout))
+            return 9;
+    }
+    return munmap(base, s.st_size) ? 8 : 0;
+}
+#endif
+
+int main(int argc, char **argv) {
+    const bool report = std::getenv("PO_REPORT_BEAMS") != nullptr;
+    const bool simd = std::getenv("PO_CPU_SCALAR") == nullptr;
+#ifdef __linux__
+    if ((argc == 8 || argc == 9) && !std::strcmp(argv[argc - 2], "--mmap"))
+        return mapped(argc - 2, argv, std::atoi(argv[argc - 1]), simd);
+#endif
+    if (argc != 6 && argc != 7)
+        return 2;
+    // The optional batch hint changes scheduling only. The binary protocol
+    // remains a detector grid followed by headers with a zero grid length.
+    const char *hint = std::getenv("PO_CPU_INPUTS");
+    const int count = hint ? std::atoi(hint) : 1;
+    if (count < 1 || count > 4096)
+        return 2;
+    const int workers = simd && !report && count >= omp_get_max_threads() ? omp_get_max_threads() : 1;
+    std::vector<std::unique_ptr<Worker>> pool;
+    for (int i = 0; i < workers; ++i)
+        pool.emplace_back(new Worker(argc, argv));
+    static_assert(sizeof(Detector) == 6 * sizeof(double), "binary layout");
+    std::vector<Detector> grid;
+    std::vector<Row> output;
+    std::vector<std::array<double, 3>> headers(workers > 1 ? count : 1);
+    while (std::fread(headers[0].data(), sizeof(double), 3, stdin) == 3) {
+        const double n = headers[0][2];
+        if (n > 0) {
+            if (!(n <= 10000000 && n == std::floor(n)))
+                return 3;
+            grid.resize(static_cast<size_t>(n));
+            if (std::fread(grid.data(), sizeof(Detector), grid.size(), stdin) != grid.size())
+                return 4;
+        }
+        if (grid.empty())
+            return 5;
+        if (workers > 1 && headers.size() * grid.size() > (1u << 20))
+            return 3;
+        for (size_t i = 1; i < headers.size(); ++i)
+            if (std::fread(headers[i].data(), sizeof(double), 3, stdin) != 3 || headers[i][2] != 0)
+                return 4;
+        output.resize(headers.size() * grid.size());
+        if (workers == 1) {
+            pool[0]->evaluate(M_PI - headers[0][0], -headers[0][1], grid.data(), grid.size(),
+                              output.data(), true, simd, report);
+        } else {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
+            for (int i = 0; i < count; ++i) {
+                pool[omp_get_thread_num()]->evaluate(M_PI - headers[i][0], -headers[i][1], grid.data(),
+                                                     grid.size(), output.data() + i * grid.size(),
+                                                     false, simd, false);
+            }
+        }
+        if (std::fwrite(output.data(), sizeof(Row), output.size(), stdout) != output.size())
+            return 6;
+        std::fflush(stdout);
+    }
+    return std::ferror(stdin) ? 7 : 0;
+}

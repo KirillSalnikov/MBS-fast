@@ -1,0 +1,551 @@
+"""Finite-band SO(3) mean using the azimuthal difference bands of a PO matrix."""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import packet_basis as packets
+import path_basis as paths
+import torch
+from bands import filename, input_packets, matrix_info, mode_ids
+from face_basis import load_basis, matrices
+from gpu_project import gpu, idx, stamp
+from polar import meridian
+from run import csv
+from scipy.linalg import eigh_tridiagonal
+from scipy.special import roots_legendre
+
+
+def device_indices(groups):
+    """Upload all index lists in one transfer, preserving the per-mode views."""
+    indices = idx(np.concatenate(list(groups.values())))
+    return dict(zip(groups, indices.split([len(v) for v in groups.values()])))
+
+
+def input_blocks(t, order, groups, width):
+    """One packed polar basis. Reuse its columns for every incident band."""
+    host = meridian(t, order).transpose(2, 1, 0)
+    stride = 2 * len(t)
+    buf = np.empty(host.size, np.complex64)
+    pos = 0
+    for ids in groups.values():
+        end = pos + stride * len(ids)
+        buf[pos:end].reshape(len(t), 2, -1)[:] = host[ids].transpose(2, 1, 0)
+        pos = end
+    del host
+    data = gpu(buf)
+    parts = data.split([stride * len(ids) for ids in groups.values()])
+    return {key: input_packets(v.view(stride, -1), width).mH for key, v in zip(groups, parts)}
+
+
+def rotation_eigensystem(degree):
+    m = np.arange(-degree, degree + 1)
+    w, u = eigh_tridiagonal(
+        np.zeros(len(m)), 0.5 * np.sqrt((degree - m[:-1]) * (degree + m[:-1] + 1))
+    )
+    return m, w, u
+
+
+def rotations(lout, t):
+    # Bound staging memory, including at the largest degrees. Hundreds of
+    # tiny blocking host transfers would serialize on a shared device.
+    result = []
+    pending = []
+    size = 0
+    for l in range(1, lout + 1):
+        m, w, u = rotation_eigensystem(l)
+        r = ((-1j) ** m[:, None] * u).astype(np.complex64)
+        phase = np.exp(1j * w[:, None] * t).astype(np.complex64)
+        pending.append((l, r, phase))
+        size += r.nbytes + phase.nbytes
+        if size >= 16 * 2**20 or l == lout:
+            data = gpu(np.concatenate([v.ravel() for _, a, b in pending for v in (a, b)]))
+            pos = 0
+            for degree, a, b in pending:
+                middle = pos + a.size
+                end = middle + b.size
+                sl = slice(2 * (degree**2 - 1), 2 * degree * (degree + 2))
+                result.append((sl, data[pos:middle].view(a.shape), data[middle:end].view(b.shape)))
+                pos = end
+            pending.clear()
+            size = 0
+    return result
+
+
+class TableBudget:
+    """Keep up to a fixed number of bytes of immutable tables on the device."""
+
+    def __init__(self, mib):
+        if mib < 0:
+            raise ValueError("negative resident table budget")
+        self.remaining = mib << 20
+        self.host = self.device = 0
+
+    def keep(self, array):
+        data = torch.from_numpy(array)
+        if array.nbytes <= self.remaining:
+            self.remaining -= array.nbytes
+            self.device += array.nbytes
+            return data.cuda()
+        self.host += array.nbytes
+        return data
+
+
+class RotationBlocks:
+    """Real eigenvectors shared by every q and every block of Gauss nodes.
+
+    Only the diagonal factor (-i)^m is complex. Materialize one degree of
+    the unitary change of basis at a time, with no dense complex CPU copy.
+    """
+
+    def __init__(self, lout, budget, chunk=16 << 20):
+        self.blocks = []
+        self.axis = gpu(((-1j) ** (np.arange(-lout, lout + 1) % 4))[:, None])
+        self.lout = lout
+        pending, specs, size = [], [], 0
+        for degree in range(1, lout + 1):
+            _, w, u = rotation_eigensystem(degree)
+            real = np.ascontiguousarray(u, dtype=np.float32).ravel()
+            specs.append((degree, w, size, size + real.size))
+            pending.append(real)
+            size += real.size
+            if size * real.itemsize >= chunk or degree == lout:
+                self.blocks.append((budget.keep(np.concatenate(pending)), specs))
+                pending, specs, size = [], [], 0
+
+    def nodes(self, t):
+        # Eigenvalues have been computed in double precision. Keep the
+        # node-dependent phases separate from the much larger eigenvectors.
+        w = np.concatenate([w for _, specs in self.blocks for _, w, _, _ in specs])
+        phase = np.empty((len(w), len(t)), np.complex64)
+        for i in range(0, len(w), 8192):
+            phase[i : i + 8192] = np.exp(1j * w[i : i + 8192, None] * t)
+        self.phase = gpu(phase)
+        return self
+
+    def __iter__(self):
+        for table, specs in self.blocks:
+            chunk = table.cuda()
+            for degree, w, start, stop in specs:
+                lo, hi = degree**2 - 1, degree * (degree + 2)
+                signs = self.axis[self.lout - degree : self.lout + degree + 1]
+                u = chunk[start:stop].view(len(w), len(w)) * signs
+                yield slice(2 * lo, 2 * hi), u, self.phase[lo:hi]
+                del u
+            del chunk
+
+
+def rotate(raw, operators):
+    for sl, u, phase in operators:
+        tmp = u.mH @ raw[sl].view(len(u), -1)
+        tmp.view(len(u), 2, -1, 2).mul_(phase[:, None, :, None])
+        raw[sl] = (u @ tmp).view_as(raw[sl])
+        del u, tmp
+
+
+class RollMean:
+    """The two roll projectors v_s v_s^H have rank one. Store only one scalar per row."""
+
+    def __init__(self, om):
+        self.om = om
+        L = int(om[0, -1])
+        self.terms = []
+        by_m = device_indices({m: np.flatnonzero(om[1] == m) for m in range(-L, L + 1)})
+        vectors = {s: gpu(np.array([1.0, -1j * s]) / np.sqrt(2)) for s in (-1, 1)}
+        for k in range(-L - 1, L + 2):
+            pairs = []
+            n = 0
+            for s in (-1, 1):
+                ids = by_m.get(k - s)
+                if ids is not None:
+                    v = vectors[s]
+                    pairs.append((ids, v, slice(n, n + len(ids))))
+                    n += len(ids)
+            self.terms.append((pairs, torch.zeros((n, n), device="cuda", dtype=torch.complex64)))
+
+    def add(self, raw):
+        for pairs, gram in self.terms:
+            mat = torch.cat([raw.index_select(0, rows) @ v for rows, v, _ in pairs])
+            gram.addmm_(mat, mat.mH)
+
+    def finish(self):
+        basis = gpu(meridian(np.deg2rad(np.arange(181)), int(self.om[0, -1])))
+        cov = torch.zeros((181, 2, 2, 2, 2), device="cuda", dtype=torch.complex64)
+        for pairs, gram in self.terms:
+            for rows, v, sl in pairs:
+                left = basis[:, :, rows]
+                for cols, u, st in pairs:
+                    right = basis[:, :, cols]
+                    temp = (left.reshape(-1, len(rows)) @ gram[sl, st]).view(181, 2, -1)
+                    a = (temp @ right.mH)[:, :, None, :, None]
+                    cov += a * v.conj()[None, None, :, None, None] * u
+        return mueller(cov)
+
+
+def mueller(cov):
+    g = cov.cpu().numpy().reshape(181, 4, 4).astype(complex)
+    A, B, C, D = g.diagonal(axis1=1, axis2=2).real.T
+    x, y = g[:, 0, 3], g[:, 1, 2]
+    return np.stack(
+        (
+            0.5 * (A + B + C + D),
+            0.5 * (A - B + C - D),
+            0.5 * (A + B - C - D),
+            0.5 * (A - B - C + D),
+            (x + y).real,
+            (x - y).imag,
+            -(x + y).imag,
+            (x - y).real,
+        ),
+        axis=1,
+    )
+
+
+class AngleRollMean:
+    """Contract the polar functions before the Gram matrix at fixed roll k.
+
+    Each block covers consecutive k with one m of halo on either side.
+    k=m+s, s=+/-1. Only a 4x4 covariance per requested angle survives.
+    """
+
+    def __init__(self, om, group=32, *, budget=None):
+        L = int(om[0, -1])
+        theta = np.deg2rad(np.arange(181))
+        if budget is None:
+            basis = meridian(theta, L).transpose(2, 0, 1)
+        else:
+            basis = meridian(theta, L, positive_limit=L)
+        self.groups = []
+        ids = mode_ids(om)
+        by_m = {m: np.sort(np.concatenate((ids[m, 0], ids[m, 1]))) for m in range(-L, L + 1)}
+        for left in range(-L - 1, L + 2, group):
+            right = min(left + group, L + 2)
+            ms = range(left - 1, right + 1)
+            width = max(len(by_m.get(m, ())) for m in ms)
+            take = np.zeros((len(ms), width), dtype=np.int64)
+            phase = None
+            if budget is None:
+                functions = np.zeros((len(ms), 362, width), np.complex64)
+            else:
+                functions = np.zeros((len(ms), 181, 2, width // 2), np.float32)
+                phase = np.zeros((len(ms), 1, 2, width // 2), np.complex64)
+            for i, m in enumerate(ms):
+                if m in by_m:
+                    rows = by_m[m]
+                    take[i, : len(rows)] = rows
+                    if budget is None:
+                        functions[i, :, : len(rows)] = basis[rows].reshape(len(rows), 362).T
+                        continue
+                    # Strip the known powers of i from polarization 0.
+                    # Negative m changes only the two row signs. The other
+                    # polarization is the pair (-i*b, i*a) for either sign.
+                    degree = np.arange(max(1, abs(m)), L + 1)
+                    ph = np.array([[1], [-1j]]) * ((-1j) ** (degree % 4))
+                    values = basis[degree, abs(m)].transpose(2, 1, 0)
+                    functions[i, ..., : len(degree)] = (values * ph.conj()).real
+                    if m < 0:
+                        ph *= (-1) ** abs(m) * np.array([[-1], [1]])
+                    phase[i, 0, :, : len(degree)] = ph
+            table = gpu(functions) if budget is None else budget.keep(functions)
+            self.groups.append((idx(take.ravel()), table, None if phase is None else gpu(phase)))
+        self.minus = gpu([[0.5, -0.5j], [0.5j, 0.5]])
+        self.plus = gpu([[0.5, 0.5j], [-0.5j, 0.5]])
+        self.cov = torch.zeros((181, 4, 4), device="cuda", dtype=torch.complex128)
+
+    def add(self, raw):
+        n = raw.shape[1]
+        for rows, table, phase in self.groups:
+            if phase is None:
+                basis = table
+            else:
+                g, _, _, half = table.shape
+                basis = phase.new_empty((g, 181, 2, 2 * half))
+                torch.mul(table.cuda(), phase, out=basis[..., ::2])
+                torch.mul(basis[:, :, 1, ::2], -1j, out=basis[:, :, 0, 1::2])
+                torch.mul(basis[:, :, 0, ::2], 1j, out=basis[:, :, 1, 1::2])
+                basis = basis.view(g, 362, -1)
+            g, _, width = basis.shape
+            coeff = raw.index_select(0, rows).view(g, width, 2 * n)
+            z = torch.bmm(basis, coeff).view(g, 181, 2, n, 2)
+            # Rows shifted by two correspond to k+1 and k-1 respectively.
+            y = z[2:] @ self.minus + z[:-2] @ self.plus
+            v = y.permute(1, 2, 4, 0, 3).reshape(181, 4, -1)
+            self.cov.add_(v @ v.mH)
+            del basis, coeff, z, y, v
+
+    def finish(self):
+        return mueller(self.cov)
+
+
+class StreamBasis:
+    """Build the expensive node-independent data just once per invocation."""
+
+    def __init__(self, resident_mib=0):
+        self.budget = TableBudget(resident_mib)
+        self.rotation = self.roll = None
+
+    def prepare(self, om, t):
+        degree = int(om[0, -1])
+        if self.rotation is None:
+            self.rotation = RotationBlocks(degree, self.budget)
+            self.roll = AngleRollMean(om, budget=self.budget)
+        elif self.rotation.lout != degree:
+            raise ValueError("stream basis belongs to a different output order")
+        self.roll.cov.zero_()
+        return self.rotation.nodes(t), self.roll
+
+
+def device_tiles(data, begin, tiles, chunk):
+    """Copy complete (m_out, m_in) tiles, keeping only one slab in VRAM."""
+    i = 0
+    while i < len(tiles):
+        first = tiles[i].offset
+        j = i + 1
+        while j < len(tiles) and tiles[j].offset + tiles[j].n * tiles[j].k - first <= chunk:
+            j += 1
+        last = tiles[j - 1]
+        end = last.offset + last.n * last.k
+        block = gpu(data[first - begin : end - begin])
+        for tile in tiles[i:j]:
+            offset = tile.offset - first
+            yield tile, block[offset : offset + tile.n * tile.k].view(tile.n, tile.k)
+        del block
+        i = j
+
+
+def unpack_output(raw, rows, width):
+    """Only inverse-transform outgoing amplitudes, once per q, before the rotation."""
+    for ids in rows:
+        a = raw.index_select(0, ids)
+        blocks = a.view(-1, width, 2, *a.shape[1:])
+        blocks.copy_(torch.fft.ifft(blocks, dim=1, norm="ortho"))
+        raw.index_copy_(0, ids, a)
+
+
+def angular_mean_bands(
+    d, lin=None, *, direct_packets=True, angle_roll=False, node_range=None, stream=None
+):
+    start = stamp()
+    c, om, im, files = matrix_info(d)
+    if lin is None:
+        lin = c["lin"]
+    lo = c["lout"]
+    face = load_basis(d, c)
+    U = {key: gpu(u) for key, (_, u) in matrices(om, face).items()} if face is not None else None
+    if not lo <= lin <= c["lin"]:
+        raise ValueError("input cutoff out of range")
+    limit = lin + lo
+    mu, w = roots_legendre(2 * (limit // 2 + 1))
+    n = len(mu) // 2
+    a, b = (0, n) if node_range is None else node_range
+    if not 0 <= a < b <= n:
+        raise ValueError("invalid half-range quadrature bounds")
+    n = b - a
+    t = np.arccos(mu[a:b])
+    weight = gpu(-2j * c["wavelength_um"] * np.sqrt(w[a:b]))
+    out = device_indices(mode_ids(om))
+    inp = mode_ids(im[:, : 2 * lin * (lin + 2)])
+    packed = c["format"] == paths.FORMAT
+    # A shorter requested order may split the final input packet. In this
+    # case restore the original basis before selecting the leading columns.
+    direct = direct_packets and c["format"] == packets.FORMAT and lin == c["lin"]
+    output_width = c.get("packet_output_width", 1)
+    packet_rows = []
+    if direct and output_width > 1:
+        stride = 2 * output_width
+        rows = torch.cat(
+            [
+                ids[: len(ids) // stride * stride]
+                for (m, h), ids in out.items()
+                if abs(m) <= c.get("max_m", lo)
+            ]
+        )
+        packet_rows = rows.split(8192) if len(rows) else []
+    incoming = input_blocks(t, lin, inp, c["packet_width"] if direct else 1)
+    if packed:
+        ic = mode_ids(im)
+        reduced = {}
+        for key in files:
+            h = key[1]
+            for m, vectors in paths.read_modes(d, key, c, im, ic):
+                if abs(m) > lin:
+                    continue
+                ncols = len(incoming[m, h])
+                reduced[m, h] = gpu(vectors[:ncols]).mH @ incoming[m, h]
+        incoming = reduced
+        del reduced
+    if stream is None:
+        operators = rotations(lo, t)
+        roll = AngleRollMean(om) if angle_roll else RollMean(om)
+    else:
+        operators, roll = stream.prepare(om, t)
+    setup = stamp() - start
+    excite = rotation = power = 0.0
+    # After the azimuthal rotation of the output the amplitude carries
+    # exp(i*(m_out-m_in)*phi). Orthogonality cancels cross-band products.
+    # The reflected negative band gives the same eight mirror-even entries.
+    # The polar quadrature still needs all degrees up to Lout. In azimuth
+    # every band above this bound is exactly zero in the stored operator.
+    qmax = (lin + (max(face) if face is not None else c.get("max_m", lo))) // 6
+    for q, decoded in packets.prefetch(
+        d, c, files, qmax, restore=not direct, bounded=stream is not None
+    ):
+        a = stamp()
+        raw = torch.zeros((om.shape[1], n, 2), device="cuda", dtype=torch.complex64)
+        for key, (_, pieces) in files.items():
+            begin, end, tiles = pieces[q]
+            if end == begin:
+                continue
+            if decoded is not None:
+                data = decoded(key)
+            elif packed:
+                data = paths.read_band(d, key, c, begin, end)
+            else:
+                data = np.fromfile(
+                    filename(d, key), np.complex64, count=end - begin, offset=8 * begin
+                )
+            chunk = len(data) if stream is None else (32 << 20) // data.itemsize
+            for tile, z in device_tiles(data, begin, tiles, chunk):
+                if abs(tile.source) > lin:
+                    del z
+                    continue
+                cols = incoming[tile.source, key[1]]
+                rows = out[tile.m, key[1]]
+                response = z[:, : len(cols)] @ cols
+                if U is not None:
+                    response = U[tile.m, key[1]] @ response
+                raw[rows] = response.view(len(rows), n, 2)
+                del z, response
+            del data
+        if packet_rows:
+            unpack_output(raw, packet_rows, output_width)
+        raw *= weight[None, :, None] * (np.sqrt(2.0) if q else 1.0)
+        b = stamp()
+        rotate(raw, operators)
+        e = stamp()
+        roll.add(raw)
+        del raw
+        end = stamp()
+        excite += b - a
+        rotation += e - b
+        power += end - e
+        if q % 10 == 0 or q == qmax:
+            print(
+                f"q={q}/{qmax} elapsed {end - start:.2f}s excite {excite:.2f}s rotate {rotation:.2f}s power {power:.2f}s",
+                flush=True,
+            )
+    del operators
+    if stream is not None:
+        del stream.rotation.phase
+    del incoming
+    a = stamp()
+    ans = roll.finish()
+    if not np.isfinite(ans).all() or (node_range is None and np.min(ans[:, 0]) <= 0):
+        raise FloatingPointError("bad average")
+    return ans, {
+        "lin": lin,
+        "lout": lo,
+        "setup": setup,
+        "excite": excite,
+        "rotate": rotation,
+        "power": power,
+        "angles": stamp() - a,
+        "total": stamp() - start,
+        "peak": torch.cuda.max_memory_allocated(),
+        "stream_host_tables": stream.budget.host if stream is not None else 0,
+        "stream_gpu_tables": stream.budget.device if stream is not None else 0,
+    }
+
+
+def blocked_mean(d, lin=None, block=128, stop_after=None, *, resident_mib=None):
+    """Checkpoint contributions from disjoint Gauss nodes at the original order."""
+    import hashlib
+
+    if block <= 0:
+        raise ValueError("node block must be positive")
+    c, _, _, _ = matrix_info(d)
+    if c["format"] != packets.FORMAT:
+        raise ValueError("resumable mean requires checksummed packets")
+    if lin is None:
+        lin = c["lin"]
+    nq = (lin + c["lout"]) // 2 + 1
+    tag = hashlib.sha256((d / "matrix.json").read_bytes()).hexdigest()[:20]
+    folder = d / f"mean-{lin}-{tag}"
+    folder.mkdir(exist_ok=True)
+    total = np.zeros((181, 8), float)
+    stats = []
+    count = 0
+    stream = None if resident_mib is None else StreamBasis(resident_mib)
+    for lo in range(0, nq, block):
+        hi = min(lo + block, nq)
+        f = folder / f"nodes-{lo}-{hi}.npz"
+        if not f.is_file():
+            if stop_after is not None and count >= stop_after:
+                return None, None
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+            ans, info = angular_mean_bands(
+                d, lin, angle_roll=True, node_range=(lo, hi), stream=stream
+            )
+            tmp = f.with_suffix(".part")
+            with tmp.open("wb") as saved:
+                np.savez(saved, avg=ans, info=json.dumps(info))
+            tmp.replace(f)
+            count += 1
+        with np.load(f) as data:
+            total += data["avg"]
+            stats.append(json.loads(str(data["info"])))
+        print(f"averaged {hi}/{nq} incoming polar nodes", flush=True)
+    if not np.isfinite(total).all() or np.min(total[:, 0]) <= 0:
+        raise FloatingPointError("bad average")
+    return total, {
+        "blocks": stats,
+        "total": sum(item["total"] for item in stats),
+        "peak": max(item["peak"] for item in stats),
+        "lin": lin,
+        "lout": c["lout"],
+    }
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("folder", type=Path)
+    p.add_argument("--lin", type=int)
+    p.add_argument(
+        "--angle-roll",
+        action="store_true",
+        help="project to 181 angles before accumulating covariance",
+    )
+    p.add_argument(
+        "--node-block", type=int, help="resume in blocks of polar nodes, implies --angle-roll"
+    )
+    p.add_argument("--stop-after", type=int, help="stop after this many additional node blocks")
+    p.add_argument(
+        "--resident-mib",
+        type=int,
+        help="stream rotation/angle tables, retaining this many MiB on GPU (0 for full streaming)",
+    )
+    args = p.parse_args()
+    if args.stop_after is not None and (not args.node_block or args.stop_after < 1):
+        p.error("--stop-after requires --node-block and a positive count")
+    if args.resident_mib is not None and args.resident_mib < 0:
+        p.error("--resident-mib must be nonnegative")
+    torch.set_num_threads(1)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    if args.node_block:
+        ans, stats = blocked_mean(
+            args.folder, args.lin, args.node_block, args.stop_after, resident_mib=args.resident_mib
+        )
+        if ans is None:
+            print("partial average saved")
+            raise SystemExit(0)
+    else:
+        stream = None if args.resident_mib is None else StreamBasis(args.resident_mib)
+        ans, stats = angular_mean_bands(
+            args.folder, args.lin, angle_roll=args.angle_roll, stream=stream
+        )
+    prefix = "mean" if args.lin is None else f"mean-{args.lin}"
+    csv(args.folder / ("mueller.csv" if args.lin is None else f"mueller-{args.lin}.csv"), ans)
+    (args.folder / (prefix + ".json")).write_text(json.dumps(stats, indent=2) + "\n")
+    print(json.dumps(stats), flush=True)

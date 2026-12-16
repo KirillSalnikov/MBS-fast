@@ -114,7 +114,7 @@
 
 \title{MBS-fast Manual}
 \author{}
-\date{August 12, 2026}
+\date{December 17, 2026}
 
 \begin{document}
 \maketitle
@@ -393,6 +393,114 @@ Prefer the split \texttt{cpu/} and \texttt{gpu/} builds for normal work.
     \AttributeTok{{-}{-}grid}\NormalTok{ 0 180 600 1 }\AttributeTok{{-}{-}threads}\NormalTok{ 64 }\AttributeTok{{-}{-}close} \AttributeTok{{-}o}\NormalTok{ check\_0\_180}
 \end{Highlighting}
 \end{Shaded}
+
+\clearpage
+\section{T-matrix mode}\label{tmatrix}
+
+\subsection{Build and first run}
+Place \texttt{--tmatrix} first. This coherent physical-optics mode produces a reusable
+scattering operator and its uniform orientation mean. It accepts a homogeneous
+regular hexagonal prism with a real refractive index. Both polarizations share
+a trace. Rotations and mirrors of $D_{6h}$ reduce the incident grid to
+$N_t N_\varphi/24$ directions.
+
+\begin{verbatim}
+make tmatrix-cpu -j8
+cpu/bin/mbs_po_mpi --tmatrix --ka 20 --threads 8 --output results/T20
+
+make tmatrix-gpu GPU_ARCH=86 -j8
+exe=gpu/bin/mbs_po_gpu_float_ds_contour
+$exe --tmatrix --ka 40 --output results/T40 --dry-run
+$exe --tmatrix --ka 40 --output results/T40
+\end{verbatim}
+
+Build the chosen target from the repository root. Architecture 86 is for RTX 3090 Ti.
+On Linux use Python 3.10+, NumPy and SciPy 1.15+. The GPU version requires
+CUDA-enabled PyTorch and CUDA 12 with \texttt{libcudart.so.12}.
+Use one process. Keep the executable in the build tree with
+\texttt{experiments/po\_tmatrix}. The binary selects its own backend by default.
+To override, build the matching worker and set \texttt{--backend cpu} or
+\texttt{--backend cuda}. For tracing, set \texttt{--threads} or use
+\texttt{OMP\_NUM\_THREADS}, with a fallback of 8.
+
+\subsection{Geometry and sampling}
+Use \texttt{--ka} or \texttt{--k-eq} for $2\pi r_{\rm eq}/\lambda$ where $r_{\rm eq}$
+is the equal-volume radius. The ratio of height to vertex diameter from
+\texttt{--particle 1 H D} is preserved during scaling. The default SciIce column
+uses $H/D=1/0.7$, \texttt{--ri 1.3116 0} and \texttt{--wavelength-um 0.532}
+for the wavelength $\lambda$ in the medium in micrometres. Reflection depth
+\texttt{--depth} (also \texttt{--max-reflections}) defaults to 8.
+
+\begin{center}
+\begin{tabular}{rrrrrr}
+\toprule
+Upper $ka$ & \texttt{--lin} & \texttt{--lout} & \texttt{--nt} & \texttt{--nphi} & \texttt{--nout}\\
+\midrule
+10 & 160 & 20 & 256 & 516 & 26\\
+20 & 120 & 38 & 216 & 432 & 43\\
+40 & 232 & 72 & 300 & 600 & 76\\
+80 & 296 & 132 & 360 & 720 & 140\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The next larger reference size supplies intermediate defaults. Above 80 specify all
+five parameters. The incident and outgoing orders satisfy
+$3\le L_{\rm out}\le L_{\rm in}<N_t$. The incident polar count $N_t$ must be even.
+The incident azimuth count $N_\varphi>2L_{\rm in}$ must be divisible by 12.
+The outgoing grid has $N_{\rm out}>L_{\rm out}$ polar nodes and $2N_{\rm out}$ azimuths.
+
+\subsection{Projection and mean}
+For normalized tangential vector harmonics $\Phi$ the rectangular operator is
+\[
+ \mathbf T = \frac{i}{2\lambda}\int_{S^2}\!\!\int_{S^2}
+ \Phi_{\rm out}(\hat s)^\dagger\,\mathbf J(\hat s,\hat d)\,
+ \Phi_{\rm in}(\hat d)\,d\Omega_s\,d\Omega_d .
+\]
+Here $\hat d$ and $\hat s$ are the incident and observation directions, $\mathbf J$
+is the Jones amplitude in micrometres with radial factor $e^{ikr}/r$,
+$k=2\pi/\lambda$, $r$ is distance from the origin, $d\Omega$ denotes solid angle
+and $\dagger$ denotes the conjugate transpose. Each order $L$ includes
+$2L(L+2)$ modes through degree $L$ counting both polarizations.
+
+The uniform mean over $\mathrm{SO}(3)$ integrates the scattering-plane rotation
+analytically by matching Fourier orders. The remaining angles use quadrature
+exact for the finite expansion. No more rays are traced. Check harmonic orders,
+grids and depth independently. The table gives starting grids without certifying a
+tolerance. The \texttt{--fullauto} adaptive controller is a separate workflow.
+
+\clearpage
+\subsection{Output and memory}
+A new \texttt{--output DIR} receives the blocks \texttt{T.npz}, settings and times
+\texttt{run.json} and the average \texttt{mueller.csv}. The latter lists the
+angle in one-degree steps from $0^\circ$ to $180^\circ$, followed by
+$M_{11},M_{12},M_{21},M_{22},M_{33},M_{34},M_{43},M_{44}$ in $\mu{\rm m}^2/{\rm sr}$.
+
+\begin{itemize}
+\item \texttt{--build-only} skips averaging. \texttt{--mean-only} skips saving
+the matrix. Both allocate it in memory. \texttt{--dry-run} reports
+\texttt{T\_bytes} for the blocks alone. CPU stores \texttt{complex128}, GPU
+stores \texttt{complex64}.
+\item CUDA uses \texttt{--batch 64} incident directions and \texttt{--chunk 1536}
+directions per averaging batch. Reduce these to save workspace. To time only the
+first $N$ incidences use \texttt{--pilot N}.
+\end{itemize}
+
+\subsection{Streaming on SSD}
+\begin{verbatim}
+exe=gpu/bin/mbs_po_gpu_float_ds_contour
+$exe --tmatrix --stream --ka 400 --output results/S400
+$exe --tmatrix --stream --ka 400 --output results/S400 --run
+\end{verbatim}
+
+The first call estimates storage. The second builds or resumes compressed sectors.
+Keep the entire directory. This CUDA path requires \texttt{libzstd.so.1} and uses
+the fixed SciIce column, depth 34 by default and a separate grid scaled from
+$ka=400$. Use \texttt{--sector-ram-gib} to budget sector codes in RAM (24 GiB),
+\texttt{--reserve-gib} to leave free disk space (33 GiB) and \texttt{--passes}
+to choose 1 to 8 passes. Additional passes trade more tracing for less temporary
+storage. Check compression and the \texttt{--max-m} cutoff separately.
+See \texttt{--tmatrix --stream --help} for all options.
 
 \section{Physical model}\label{physical-model}
 
