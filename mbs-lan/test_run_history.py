@@ -77,6 +77,48 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual(json.loads(z.read('parameters.json'))['shape'],'column')
                 self.assertEqual(json.loads(z.read('run.json'))['host'],'cpu')
 
+    def test_guest_results_are_numeric_files_only(self):
+        self.job.update(state='converged',started=1,command='private-command')
+        self.history.sync(lambda:[self.job])
+        key=self.history.records()[0]['key']
+        with self.connect() as db,db:
+            db.execute("UPDATE run_history SET archive='partial' WHERE key=?", (key,))
+        with zipfile.ZipFile(self.history.path(key),'w') as archive:
+            archive.writestr('result/mueller_fullauto.dat',b'final matrix')
+            archive.writestr('accepted/mueller_fullauto.dat',b'old matrix')
+            archive.writestr('result/mueller_fullauto_integrals.tsv',b'integrals')
+            archive.writestr('result/all_mueller_confidence.csv',b'confidence')
+            archive.writestr('result/controller_command.json',b'private-command')
+            archive.writestr('stdout.log',b'private-log')
+            archive.writestr('input.dat',b'private-input')
+        rows=self.history.records({key})
+        self.assertIn('matrix',rows[0]['results'])
+        out=io.BytesIO()
+        self.history.export_results(rows,out)
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(set(z.namelist()),{'runs.json','runs.csv','mueller_fullauto.dat',
+                             'mueller_fullauto_integrals.tsv','all_mueller_confidence.csv'})
+            self.assertEqual(z.read('mueller_fullauto.dat'),b'final matrix')
+            for n in ('runs.csv','runs.json'):
+                self.assertNotIn(b'private-command',z.read(n))
+                self.assertNotIn(str(self.path).encode(),z.read(n))
+
+    def test_accepted_and_adda_results(self):
+        from run_history import result_members
+        with zipfile.ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('result/mueller_fullauto.dat',b'original')
+            z.writestr('result/all_mueller_confidence.csv',b'original confidence')
+            z.writestr('accepted/mueller_fullauto.dat',b'accepted')
+            z.writestr('result/user_acceptance.json',json.dumps(
+                {'matrix':'/results/test/operator_accepted_6pct/mueller_fullauto.dat'}))
+            self.assertEqual(result_members(z),{'matrix':'accepted/mueller_fullauto.dat'})
+        with zipfile.ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('result/log',b'log')
+            self.assertEqual(result_members(z),{})
+            z.writestr('result/mueller',b'ADDA')
+            z.writestr('result/CrossSec',b'cross sections')
+            self.assertEqual(result_members(z),{'matrix':'result/mueller','integrals':'result/CrossSec'})
+
     def test_native_attempt_mismatch(self):
         (self.root/'status.json').write_text(json.dumps({'jobs':{self.job['id']:dict(
             started=8,state='converged',output=str(self.path))}}))

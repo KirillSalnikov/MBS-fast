@@ -2,6 +2,9 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import csv
+from functools import lru_cache
+import re
+import shutil
 import hashlib
 import io
 import json
@@ -25,6 +28,61 @@ FIELDS = ('key','host','id','batch','batch_id','method','shape','particle_name',
 MATRIX = {'result/mueller','result/mueller_fullauto.dat','accepted/mueller_fullauto.dat'}
 
 
+# Only numerical outputs belong in guest exports. Commands, input geometry and
+# controller logs stay in the authenticated archive.
+SUMMARY_FIELDS = tuple(k for k in FIELDS if k not in ('output','command','reason'))
+TABLES = ('mueller_forward.dat','mueller_backward.dat','all_mueller_confidence.csv',
+          'normalized_mueller_confidence.csv','parameters_accuracy.csv','integral_confidence.tsv')
+
+
+def result_members(z):
+    names = {m.filename for m in z.infolist() if m.file_size}
+    # A previous operator-approved snapshot can coexist with a newer final result.
+    # Prefer the final output unless an explicit receipt selects the snapshot.
+    approved = 'accepted/mueller_fullauto.dat'
+    native = 'result/mueller_fullauto.dat'
+    if approved in names and 'result/user_acceptance.json' in names:
+        try:
+            receipt = json.loads(z.read('result/user_acceptance.json'))
+            if isinstance(receipt,dict) and str(receipt.get('matrix')).endswith('/operator_accepted_6pct/mueller_fullauto.dat'):
+                native = approved
+        except ValueError:
+            pass
+    if 'result/mueller' in names:
+        return {'matrix':'result/mueller', **({'integrals':'result/CrossSec'} if 'result/CrossSec' in names else {})}
+    if native not in names:
+        if approved not in names:
+            return {}
+        native = approved
+    result = {'matrix':native}
+    integrals = native.replace('.dat','_integrals.tsv')
+    if integrals in names:
+        result['integrals'] = integrals
+    if native != approved or (result_equal(z, native, 'result/mueller_fullauto.dat')):
+        for name in TABLES:
+            if 'result/'+name in names:
+                result[name] = 'result/'+name
+    return result
+
+
+def result_equal(z, first, second):
+    if second not in z.namelist():
+        return False
+    a,b = z.getinfo(first),z.getinfo(second)
+    return (a.file_size,a.CRC) == (b.file_size,b.CRC)
+
+
+@lru_cache(maxsize=4096)
+def available_results(path, inode, modified):
+    with zipfile.ZipFile(path) as z:
+        return tuple(result_members(z))
+
+
+def result_name(row):
+    fields = [row['method'],row.get('shape'),row.get('size'),row.get('wave'),row['key']]
+    return '_'.join(re.sub('[^0-9A-Za-z._-]', '_', str(v))[:40] for v in fields)
+
+
 def encode(obj):
     return json.dumps(obj, ensure_ascii=False, indent=2).encode()
 
@@ -37,13 +95,13 @@ def fetch_files(run):
     return base64.b64decode(payload['data'], validate=True), payload['skipped']
 
 
-def csv_data(rows):
+def csv_data(rows, fields=FIELDS):
     out = io.StringIO(newline='')
     writer = csv.writer(out)
-    writer.writerow(FIELDS)
+    writer.writerow(fields)
     for row in rows:
         values = []
-        for field in FIELDS:
+        for field in fields:
             v = row.get(field)
             if isinstance(v, (list, dict)):
                 v = json.dumps(v, ensure_ascii=False)
@@ -102,7 +160,11 @@ class RunHistory:
 
     def records(self, keys=None):
         with self.connect() as db:
-            rows = db.execute('SELECT key,data,archive,note,retry FROM run_history').fetchall()
+            query = 'SELECT key,data,archive,note,retry FROM run_history'
+            if keys is not None and len(keys)==1:
+                rows = db.execute(query+' WHERE key=?',tuple(keys)).fetchall()
+            else:
+                rows = db.execute(query).fetchall()
         result = []
         for key,data,status,note,retry in rows:
             if keys is not None and key not in keys:
@@ -110,8 +172,12 @@ class RunHistory:
             row = json.loads(data)
             if status:
                 try:
-                    row['archive_bytes'] = self.path(key).stat().st_size
-                except FileNotFoundError:
+                    path = self.path(key)
+                    stat = path.stat()
+                    row['archive_bytes'] = stat.st_size
+                    if row['state'] in ('converged','incomplete'):
+                        row['results'] = available_results(path,stat.st_ino,stat.st_mtime_ns)
+                except (OSError,zipfile.BadZipFile):
                     status, note = '', ''
             if not status:
                 status = 'pending' if row['state'] in FINISHED and row.get('output') else 'none'
@@ -199,6 +265,20 @@ class RunHistory:
                 except Exception:
                     logging.exception('History refresh failed')
                 time.sleep(1)
+
+    def export_results(self, rows, out):
+        summary = [{k:row.get(k) for k in SUMMARY_FIELDS} for row in rows]
+        with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=1) as dest:
+            dest.writestr('runs.csv',csv_data(summary,SUMMARY_FIELDS))
+            dest.writestr('runs.json',encode(summary))
+            for row in rows:
+                if not row.get('results'):
+                    continue
+                prefix = result_name(row)+'/' if len(rows)>1 else ''
+                with zipfile.ZipFile(self.path(row['key'])) as source:
+                    for member in result_members(source).values():
+                        with source.open(member) as src, dest.open(prefix+Path(member).name,'w') as dst:
+                            shutil.copyfileobj(src,dst)
 
     def export(self, rows, out):
         with zipfile.ZipFile(out,'w',allowZip64=True) as z:

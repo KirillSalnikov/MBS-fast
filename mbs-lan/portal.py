@@ -14,6 +14,7 @@ import threading
 import tempfile
 import time
 import uuid
+import zipfile
 
 from starlette.background import BackgroundTask
 from fastapi import FastAPI, HTTPException, Request
@@ -410,6 +411,32 @@ def history_list():
     return history.records()
 
 
+@app.get('/api/history/{key}/matrix')
+@app.get('/api/history/{key}/integrals')
+@app.get('/api/history/{key}/results')
+def history_result(key:str,request:Request):
+    kind=request.url.path.rsplit('/',1)[-1]
+    rows=history.records({key})
+    if not rows or not rows[0].get('results'):
+        raise HTTPException(404,'У этого запуска нет сохранённой итоговой матрицы.')
+    row=rows[0]
+    if kind=='results':
+        return history_package(rows,results_only=True)
+    try:
+        with zipfile.ZipFile(history.path(key)) as z:
+            member=run_history.result_members(z).get(kind)
+            if not member:
+                raise HTTPException(404,'Итоговая таблица отсутствует.')
+            data=z.read(member)
+    except (OSError,zipfile.BadZipFile):
+        raise HTTPException(503,'Не удалось прочитать сохранённый результат.')
+    name=run_history.result_name(row)+'_'+Path(member).name
+    if not Path(member).suffix:
+        name+='.txt'
+    return Response(data,media_type='application/octet-stream',
+                    headers={'Content-Disposition':f'attachment; filename="{name}"'})
+
+
 @app.get('/api/history/{key}/download')
 def history_download(key:str,request:Request):
     checked(request)
@@ -428,15 +455,19 @@ def history_download(key:str,request:Request):
     return history_package(rows)
 
 
-def history_package(rows):
+def history_package(rows,results_only=False):
     with tempfile.NamedTemporaryFile(dir=history.folder,suffix='.zip',delete=False) as out:
         path=Path(out.name)
         try:
-            history.export(rows,out)
+            export=history.export_results if results_only else history.export
+            export(rows,out)
         except Exception:
             path.unlink(missing_ok=True)
             raise
-    return FileResponse(path,media_type='application/zip',filename='mbs_history.zip',
+    filename='mbs_history.zip'
+    if results_only:
+        filename=run_history.result_name(rows[0])+'.zip' if len(rows)==1 else 'mbs_results.zip'
+    return FileResponse(path,media_type='application/zip',filename=filename,
                         background=BackgroundTask(path.unlink))
 
 
@@ -444,19 +475,21 @@ def history_package(rows):
 async def history_export(request:Request):
     from urllib.parse import parse_qs
     from starlette.concurrency import run_in_threadpool
-    checked(request)
     fields=parse_qs((await request.body()).decode('ascii','replace'))
     keys=set(fields.get('key',[]))
     kind=fields.get('format',[''])[0]
-    if not keys or kind not in ('csv','zip'):
+    if kind in ('csv','zip'):
+        checked(request)
+    if not keys or kind not in ('csv','zip','results','summary'):
         raise HTTPException(422,'Выберите запуски и формат.')
     rows=await run_in_threadpool(history.records,keys)
     if len(rows)!=len(keys):
         raise HTTPException(409,'Данные обновились. Обновите список запусков.')
-    if kind=='csv':
-        return Response(run_history.csv_data(rows),media_type='text/csv',
+    if kind in ('csv','summary'):
+        fields=run_history.FIELDS if kind=='csv' else run_history.SUMMARY_FIELDS
+        return Response(run_history.csv_data(rows,fields),media_type='text/csv',
                         headers={'Content-Disposition':'attachment; filename="mbs_history.csv"'})
-    return await run_in_threadpool(history_package,rows)
+    return await run_in_threadpool(history_package,rows,kind=="results")
 
 
 @app.get('/api/stopped')

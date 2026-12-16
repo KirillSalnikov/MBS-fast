@@ -105,3 +105,11 @@ aside{overflow-y:auto}
 #history td:nth-child(6) small{white-space:normal;max-width:100px}
 #history td:last-child{min-width:100px}
 @media(min-width:761px){#history th,#history td{padding-inline:7px}}
+.historyLinks{display:flex;flex-wrap:wrap;gap:2px 14px}
+.historyLinks .historyGet{padding:3px 0}
+#history td .historyLinks{flex-direction:column;align-items:flex-start}
+.matrixGet{margin-top:5px;padding:5px 10px;border-radius:6px;background:#eeeaff}
+#historyMatrixOnly[aria-pressed=true],.matrixGet:hover{background:#5b4bc0;color:white;text-decoration:none}
+#historyMatrixOnly{margin-right:auto}
+#historyLogin{font-size:.84rem}
+#history td:last-child{min-width:120px}

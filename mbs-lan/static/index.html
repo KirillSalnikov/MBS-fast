@@ -60,7 +60,7 @@
 <section id="queue" hidden><article><div class="sectionline"><h2>Задачи</h2><span class="muted" id="qcount"></span></div><div class="queueAccess" id="queueAccess"><span>Для изменения порядка и снятия ожидающих задач войдите как администратор.</span> <button type="button" class="secondary" id="queueLogin">Войти</button></div><div class="filters"><label>Статус<select id="qstate"><option value="active">Текущие и ожидающие</option><option value="">Все статусы</option><option value="running">В работе</option><option value="waiting">Ожидают запуска</option><option value="converged">Сошлись</option><option value="failed">С ошибкой</option><option value="transferred">Перенесены на другой сервер</option></select></label><label>Сервер<select id="qhost"><option value="">Все серверы</option></select></label><label>Поиск<input id="qsearch" placeholder="Форма, размер, сервер, версия"></label></div><div class="scrolltable"><table><thead><tr><th>Расчёт</th><th>Сервер / GPU</th><th>Сборка MBS-fast</th><th>Состояние и очередь</th><th>Время расчёта</th><th>Ошибка</th><th>Раунд</th><th title="Базовый уровень, затем поправки в порядке глубины. Значения приведены на один независимый набор.">Ориентации на набор</th><th>n / φ</th></tr></thead><tbody id="qrows"></tbody></table></div><div id="qpages" class="pager"></div></article></section>
 <section id="history" hidden>
 <article>
-<div class="sectionline historyTitle"><h2>Запуски</h2><span class="muted" id="historyCount" role="status">Загрузка…</span></div>
+<div class="sectionline historyTitle"><h2>Запуски</h2><button class="secondary" type="button" aria-pressed="false" id="historyMatrixOnly">С матрицей</button><span class="muted" id="historyCount" role="status">Загрузка…</span></div>
 <div class="filters" id="historyFilters">
 <label>Поиск<input type="search" id="historyQuery" placeholder="Серия, частица, размер, ID"></label>
 <label>Метод<select id="historyMethod"></select></label>
@@ -71,17 +71,17 @@
 </div>
 <div class="historyTools">
 <div id="historyScope"></div>
-<button type="button" class="secondary" id="historyLogin">Войти для выгрузки</button>
-<div id="historyExports" hidden>
+<div id="historyExports">
 <button type="button" class="secondary" data-export="csv">Таблица CSV</button>
-<button type="button" class="primary" data-export="zip">Скачать ZIP</button>
+<button type="button" class="primary" data-export="results">Итоги ZIP</button>
+<button type="button" class="secondary" data-export="zip" hidden>Полный ZIP</button>
 </div></div>
 <div class="scrolltable"><table><thead><tr>
 <th><input id="historyAll" type="checkbox" aria-label="Выбрать все отфильтрованные запуски"></th>
 <th>Запуск</th><th>Расчёт</th><th>Сервер</th><th>Состояние</th><th>Время</th><th>Файлы</th>
 </tr></thead><tbody id="historyRows"></tbody></table></div>
 <div id="historyPages" class="pager"></div>
-<small>ZIP содержит сводку и сохранённые результаты. Для активных задач и запусков без полученных файлов доступны записи истории. Параметры и журналы входят в архив администратора.</small>
+<small>«Итоги ZIP» включает сводку и доступные матрицы, интегралы и таблицы точности. В полном архиве администратора также есть параметры запуска и журналы.</small> <button type="button" class="jobLink" id="historyLogin">Войти для доступа к журналам</button>
 </article></section>
 <section id="matrix" hidden aria-label="База матриц">
   <div class="matrixWorkspace">
