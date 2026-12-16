@@ -3,6 +3,9 @@
 struct WorkForecast {
     double seconds=0,packetSaving=0;
     double teamSaving=0,teamAfterPacket=0;
+    double childSaving=0,childAfterPacket=0;
+    size_t childJobs=0;
+    bool childQuote=false;
     size_t teamJobs=0,teamPacketJobs=0,reusedDepthPairs=0;
     size_t jobs=0,measuredWidthJobs=0,packetRateJobs=0,coveredScrambles=0;
     bool profiled=true,packetRates=false;
@@ -20,7 +23,9 @@ struct WorkForecast {
         else out.packetRateJobs=0;
         out.teamSaving=!matchTeam?0.:useRates?teamAfterPacket:teamSaving;
         out.teamJobs=!matchTeam?0:useRates?teamPacketJobs:teamJobs;
-        out.seconds-=out.teamSaving;
+        out.childSaving=!matchTeam?0.:useRates?childAfterPacket:childSaving;
+        if(!matchTeam)out.childJobs=0;
+        out.seconds-=out.teamSaving+out.childSaving;
         return out;
     }
 };
@@ -192,7 +197,54 @@ class AdditionalWork {
     struct LeadingCoverage {int count=0;bool stopped=false;};
     std::map<std::tuple<int,int,int,double>,LeadingCoverage> leadingCoverage;
     std::map<int,std::unique_ptr<AdditionalWork>> phiWork;
-    void NativeCost(WorkForecast& result,int count,int depth,int paired,size_t rows,int role,int offset)const{
+    // Per-role orientation intervals of the staged estimator. Index only
+    // canonical angular rows backed by the same prefix on all eight seeds.
+    // These are estimates of work, never evidence to authorize a cache hit.
+    using NativeInterval=std::tuple<int,int,int>; // depth, count, role
+    std::map<NativeInterval,std::vector<unsigned char>> childCoverage;
+    bool forecastChildren=false;
+    bool HasNativeGrid(int n,int depth,int role,const std::vector<double>& x){
+        const NativeInterval key{depth,n,role};
+        auto saved=childCoverage.find(key);
+        if(saved==childCoverage.end()){
+            if(e.theta.size()>coverageBudget->limit-coverageBudget->bytes)return false;
+            const auto signature=Hash(e.ExecutionHash()+(role==1?" staged-fast-child-v1":
+                role==2?" off-child-v1":" staged-balanced-child-v1"));
+            std::vector<unsigned char> mask;
+            for(size_t s=0;s<seeds.size();++s){
+                bool any=false;
+                for(const auto& item:e.SamplingCandidates(n,seeds[s],depth,0)){
+                    const auto& j=*item.second;
+                    if(j.paired||j.pairedDepth||j.phi!=e.phi||j.block!=e.kernel.block||
+                       j.warp!=e.kernel.warp||j.pipeline!=e.kernel.pipeline||j.mirrored!=e.mirror||
+                       j.hasControls!=e.controls||j.executionHash!=signature||j.inputAngles.empty()||
+                       (j.folder!=e.root+"/jobs/c"+j.identity&&j.folder!=e.root+"/jobs/v"+j.identity))continue;
+                    if(mask.empty())mask.resize(e.theta.size());
+                    any=true;
+                    for(double theta:j.inputAngles){
+                        auto at=std::lower_bound(e.theta.begin(),e.theta.end(),theta);
+                        if(at!=e.theta.end()&&*at==theta)mask[at-e.theta.begin()]|=1u<<s;
+                    }
+                }
+                if(!any){std::vector<unsigned char>().swap(mask);break;}
+            }
+            coverageBudget->bytes+=mask.size();
+            saved=childCoverage.emplace(key,std::move(mask)).first;
+        }
+        const auto& m=saved->second;
+        if(m.empty()||m.size()!=e.theta.size())return false;
+        for(double theta:x){
+            auto at=std::lower_bound(e.theta.begin(),e.theta.end(),theta);
+            if(at==e.theta.end()||*at!=theta||m[at-e.theta.begin()]!=255)return false;
+        }
+        return true;
+    }
+    int NativePrefix(int n,int depth,int role,const std::vector<double>& x){
+        if(HasNativeGrid(n,depth,role,x))return n;
+        if(n>=128&&n%2==0&&HasNativeGrid(n/2,depth,role,x))return n/2;
+        return n>=256&&n%4==0&&HasNativeGrid(n/4,depth,role,x)?n/4:0;
+    }
+    void NativeCost(WorkForecast& result,int count,int depth,int paired,size_t rows,int role,int offset,int reused=0)const{
         auto profile=profiles.find(Depth{depth,paired,role});
         // The off child runs the same physical command. Reuse its timings,
         // never its samples, for a small uncorrected production block.
@@ -223,6 +275,7 @@ class AdditionalWork {
                 ++result.packetRateJobs;result.packetSaving+=cost-packetCost;
             }
         }
+        double teamCost=cost,combined=packetCost;
         if(!offset&&!paired&&rows<=128&&p.team.smallerTeam){
             const double rate=p.team.Estimate(count);
             if(rate>0.&&rate<p.trace&&std::isfinite(cost)){
@@ -230,27 +283,38 @@ class AdditionalWork {
                 const double adjusted=p.setup+cpu+diffraction-p.overlap*std::min(cpu,diffraction);
                 // The independent packet fit already includes CPU time.
                 // Use the cheaper of the two, never two additive discounts.
-                if(adjusted<cost){++result.teamJobs;result.teamSaving+=cost-adjusted;}
-                if(adjusted<packetCost){++result.teamPacketJobs;result.teamAfterPacket+=packetCost-adjusted;}
+                if(adjusted<cost){teamCost=adjusted;++result.teamJobs;result.teamSaving+=cost-adjusted;}
+                if(adjusted<packetCost){combined=adjusted;++result.teamPacketJobs;result.teamAfterPacket+=packetCost-adjusted;}
             }
+        }
+        if(reused>0&&std::isfinite(cost)){
+            // Keep at least half the cost even at complete coverage. This
+            // also reserves time for small suffixes and separate prefixes.
+            const double fraction=std::min(.50,.80*double(reused)/count);
+            result.childSaving+=fraction*std::max(0.,teamCost-p.setup);
+            result.childAfterPacket+=fraction*std::max(0.,combined-p.setup);
+            ++result.childJobs;
         }
         if(diffraction<linear)++result.measuredWidthJobs;
         result.seconds+=cost;
     }
-    void CorrectedCost(WorkForecast& result,int count,int depth,int paired,size_t rows,int offset)const{
+    void CorrectedCost(WorkForecast& result,int count,int depth,int paired,size_t rows,int offset,const std::vector<double>* x){
         const Engine::CutoffSampleCounts samples(count);
         const int m=samples.correction;
         if(e.StagedCutoff()){
             // Charge both fast runs conservatively when the prefix is embedded.
             // The balanced difference disappears identically at equal counts;
             // there is then no balanced worker to supply a timing profile.
-            NativeCost(result,count,depth,paired,rows,1,offset);
-            NativeCost(result,m,depth,paired,rows,1,offset);
-            NativeCost(result,samples.off,depth,paired,rows,2,offset);
-            if(!samples.BalancedTermsCancel()){
-                NativeCost(result,m,depth,paired,rows,3,offset);
-                NativeCost(result,samples.off,depth,paired,rows,3,offset);
-            }
+            // This changes only the quote used for fresh production.
+            // Keep the worker count and each setup charge intact, including
+            // both fast terms when the smaller term could be embedded.
+            const auto price=[&](int n,int role){
+                const int saved=x&&!offset&&!paired&&rows>=2&&rows<=128&&n>=64?
+                    NativePrefix(n,depth,role,*x):0;
+                NativeCost(result,n,depth,paired,rows,role,offset,saved);
+            };
+            price(count,1);price(m,1);price(samples.off,2);
+            if(!samples.BalancedTermsCancel()){price(m,3);price(samples.off,3);}
             return;
         }
         // Conservatively charge all three legs, including B_m when a verified
@@ -336,6 +400,9 @@ public:
         const bool matchTeam=measureWidths&&e.ShareCutoffSlices()&&e.local&&e.incremental&&
             e.angularCache&&e.QueueEnabled()&&!ignoreSaved&&!uniform&&e.extendCutoffChild&&
             e.seeds.size()==8&&std::equal(seeds.begin(),seeds.end(),e.seeds.begin());
+        forecastChildren=matchTeam&&e.kernel.pipeline&&e.cutoffPolicy=="staged-trace"&&
+            !e.phiCutoffPilot&&!e.finalAudit&&e.selectedCutoff=="off"&&!e.theta.empty()&&
+            std::is_sorted(e.theta.begin(),e.theta.end());
         for(const auto& item:e.cache){const Job& j=item.second;
             if(productionProfilesOnly&&std::find(e.seeds.begin(),e.seeds.end(),j.seed)==e.seeds.end())continue;
             const int role=j.executionHash==recipe?0:j.executionHash==balancedRecipe?1:j.executionHash==offRecipe?2:j.executionHash==stagedBalancedRecipe?3:-1;
@@ -785,8 +852,12 @@ public:
         }
         // Same requested rows, cache lookups and native legs in both quotes.
         // Store only the time delta, without copying the angular plan twice.
-        auto saved=forecasts.find(requests);if(saved!=forecasts.end())return saved->second.Quote(packets,matchTeam);
-        WorkForecast result;std::map<Slot,std::vector<double>> planned;
+        const bool children=matchTeam&&forecastChildren;
+        auto saved=forecasts.find(requests);
+        if(saved!=forecasts.end()&&(!children||saved->second.childQuote))
+            return saved->second.Quote(packets,matchTeam);
+        WorkForecast result;result.childQuote=children;
+        std::map<Slot,std::vector<double>> planned;
         auto covered=[&](const Engine::WorkRequest& r,unsigned seed,double angle){
             if(Covered(r.count,r.offset,r.depth,r.pairedDepth,seed,angle))return true;
             const auto it=planned.find(Key(r.count,r.offset,r.depth,r.pairedDepth,seed));
@@ -824,7 +895,7 @@ public:
                 if(!exact){
                     const bool corrected=e.balancedCorrection&&r.count>=512&&r.depth>=6
                         &&(e.phiCutoffPilot||std::find(e.seeds.begin(),e.seeds.end(),seed)!=e.seeds.end());
-                    if(corrected)CorrectedCost(result,r.count,r.depth,r.pairedDepth,missing.size(),r.offset);
+                    if(corrected)CorrectedCost(result,r.count,r.depth,r.pairedDepth,missing.size(),r.offset,result.childQuote?&missing:nullptr);
                     else NativeCost(result,r.count,r.depth,r.pairedDepth,missing.size(),0,r.offset);
                 }
                 // Prefetch prepares paired and standalone jobs separately;
@@ -862,7 +933,9 @@ public:
                 for(int offset=0;offset<r.count;offset+=block)leaf(Engine::WorkRequest{std::min(block,r.count-offset),offset,r.depth,r.pairedDepth,r.angles});
             }
         }
-        forecasts.emplace(requests,result);return result.Quote(packets,matchTeam);
+        if(saved==forecasts.end())forecasts.emplace(requests,result);
+        else saved->second=result;
+        return result.Quote(packets,matchTeam);
     }
 };
 bool ShareMiddleWindow(const Engine& e,const std::vector<int>& depths,const Budgets& counts,const std::vector<size_t>& ids){

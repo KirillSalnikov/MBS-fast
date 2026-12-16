@@ -77,11 +77,13 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         for(size_t id:ids){
             for(size_t l=0;l<current.size();++l)if(proposed[l][id]>current[l][id]){++growing;break;}
         }
-        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v17\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
+        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v18\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
             +",\"producer_team_jobs\":"+Number(original.teamJobs)
             +",\"production_depth_pairs_cached\":"+Number(original.reusedDepthPairs)
             +",\"producer_team_discount_seconds\":"+Number(original.teamSaving)
+            +",\"native_prefix_discount_jobs\":"+Number(original.childJobs)
+            +",\"native_prefix_discount_seconds\":"+Number(original.childSaving)
             +",\"physical_gpus\":"+Number(RoundPhysicalGpus(e))+",\"selected_growing_rows\":"+Number(growing)
             +",\"covered_base_scrambles\":"+Number(original.coveredScrambles)
             +",\"selected_worker_seconds\":"+(original.profiled?Number(original.seconds):"null")+",\"advisory_worker_seconds\":"+Number(budget)
@@ -569,7 +571,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             e.unknownRound.workerSeconds=e.nativeWorkerSeconds;e.unknownRound.nativeBlocks=e.nativeCommitted;
         }
     }
-    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v17\",\"applied\":"+std::string(accepted?"true":"false")
+    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v18\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
@@ -582,6 +584,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"producer_team_jobs\":"+Number(accepted?forecast.teamJobs:original.teamJobs)
         +",\"production_depth_pairs_cached\":"+Number(accepted?forecast.reusedDepthPairs:original.reusedDepthPairs)
         +",\"producer_team_discount_seconds\":"+Number(accepted?forecast.teamSaving:original.teamSaving)
+        +",\"native_prefix_discount_jobs\":"+Number(accepted?forecast.childJobs:original.childJobs)
+        +",\"native_prefix_discount_seconds\":"+Number(accepted?forecast.childSaving:original.childSaving)
         +",\"covered_base_scrambles\":"+Number(accepted?forecast.coveredScrambles:original.coveredScrambles)
         +",\"trace_pack_required_only\":"+(tracePack.requiredOnly?"true":"false")
         +",\"trace_pack_from_leading_cohort\":"+(tracePack.leading?"true":"false")

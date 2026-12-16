@@ -151,6 +151,57 @@ void TraceSharingBatch(const std::string& root){
             "same-prefix batch failed to widen within the existing jobs and time budget");
     for(size_t id:ids)Require(wide[0][id]==(id<size_t(newRows)?512:256),"compatible rows lost ranked order");
 }
+void NativePrefixCost(const std::string& root){
+    for(int test=0;test<16;++test){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+        e.coherent=e.automaticJoinedRosette=e.productivePadding=e.kernel.pipeline=e.nonconvexGeometry=true;
+        e.dispatchThreads=8;e.gpus={"0"};e.workQueuePolicy="on";e.extendCutoffChild=true;
+        e.balancedCorrection=true;e.cutoffPolicy="staged-trace";e.selectedCutoff="off";
+        e.orientationBlock=65536;e.phi=64;
+        const std::vector<double> x{e.theta[0],e.theta[1],e.theta[2]};
+        if(test==5)e.extendCutoffChild=false;
+        if(test==6)e.depthSharing=true;
+        if(test==7)e.finalAudit=true;
+        if(test==8)e.gpus.push_back("1");
+        size_t key=0;
+        for(unsigned seed:e.seeds)for(int role=1;role<=3;++role){
+            if(test==14&&role==2)continue;
+            const bool last=seed==e.seeds.back()&&role==1;
+            if(last&&test==3)continue;
+            const int count=role!=1?64:test==1?1024:test==2?4096:2048;
+            Job j;e.SetSampling(j,count,seed,8,role==1?x:std::vector<double>{e.theta[6],e.theta[7]},false);
+            j.executionHash=Hash(e.ExecutionHash()+(role==1?" staged-fast-child-v1":
+                    role==2?" off-child-v1":" staged-balanced-child-v1"));
+            j.identity="prefix"+Number(++key);j.folder=e.root+"/jobs/c"+j.identity;
+            j.preparationThreads=8;j.traceSeconds=count*.01;
+            j.seconds=j.traceSeconds+.25;
+            if(last&&test==4)j.inputAngles.pop_back();
+            if(last&&test==9)j.offset=j.count;
+            if(last&&test==10)j.phi*=2;
+            if(last&&test==11)j.folder=e.root+"/jobs/d"+j.identity;
+            if(last&&test==12)j.executionHash=Hash("incompatible setup");
+            if(last&&test==15)j.pairedDepth=6;
+            e.CacheJob(j);
+        }
+        AdditionalWork timing(e,e.seeds.data(),false,false,false,test==13?0:8*1024*1024);
+        const std::vector<Engine::WorkRequest> req={{4096,0,8,0,x}};
+        const auto all=timing.Forecast(req);
+        const auto fit=timing.Forecast(req,false,true);
+        const auto rate=timing.Forecast(req,true,true);
+        const auto again=timing.Forecast(req);
+        Require(all.jobs==fit.jobs&&all.seconds==again.seconds&&!again.childJobs&&
+                again.childSaving==0&&all.profiled==fit.profiled,"native prefix altered production demand");
+        if(test<3||test==14){
+            const double fraction=test==1?.2:test==2?.5:.4;
+            Require(fit.childJobs==8&&std::abs(fit.childSaving-8*4096*.01*fraction)<1e-8&&
+                    std::abs(fit.seconds+fit.childSaving-all.seconds)<1e-8&&
+                    fit.seconds==rate.seconds&&fit.seconds>all.seconds*.5,"invalid prefix discount");
+            if(test==14)Require(!fit.profiled&&fit.unknownJobs==8,"missing correction became priced");
+        }else Require(fit.childJobs==0&&fit.seconds==all.seconds,"incomplete native prefix priced as reusable");
+        Require(timing.CoverageIndexBytes()<=timing.CoverageIndexLimit(),"unbounded native prefix index");
+    }
+    std::cout<<"PASS complete eight-seed native prefixes, bounded pricing and ordinary quotes\n";
+}
 void CurrentProducerCost(const std::string& root){
     for(int test=0;test<11;++test){
         ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
@@ -1673,6 +1724,7 @@ int main(int argc,char** argv){try{
     UnchangedCases(root+"/nonlocal",false);UnchangedCases(root+"/already2x",true);
     ShortPacketPressure(root+"/short_pressure");
     WaitDrivenCohorts(root+"/wait_cohorts");
+    NativePrefixCost(root+"/native-cost");
     CurrentProducerCost(root+"/team");
     MeasuredPacketCost(root+"/measured_packets");
     RequiredPacketRates(root+"/required_packets");
