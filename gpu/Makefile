@@ -83,6 +83,16 @@ endif
 # Double-single vertex-phase arithmetic: fused (default) or legacy (the
 # general two-word operators used before; kept for A/B comparisons).
 GPU_DS_PHASE ?= fused
+GPU_DS_APERTURE ?= reference
+ifeq ($(GPU_DS_APERTURE),contour)
+ifneq ($(GPU_PHASE_TRIG)/$(GPU_DS_PHASE)/$(GPU_PHASE_EDGES),double_single/fused/polygon)
+$(error GPU_DS_APERTURE=contour requires double_single, fused phases and polygon edges)
+endif
+GPU_PHASE_DEFINES += -DMBS_GPU_PO_CONTOUR
+GPU_PHASE_SUFFIX := $(GPU_PHASE_SUFFIX)_contour
+else ifneq ($(GPU_DS_APERTURE),reference)
+$(error GPU_DS_APERTURE must be reference or contour)
+endif
 ifeq ($(filter fused legacy,$(GPU_DS_PHASE)),)
 $(error GPU_DS_PHASE must be fused or legacy)
 endif
@@ -234,6 +244,10 @@ float_ds:
 	$(MAKE) GPU_PRECISION=float GPU_PHASE_TRIG=double_single GPU_FAST_MATH=0 TARGET=bin/mbs_po_gpu_float_ds all
 
 fp32_ds: float_ds
+
+.PHONY: fp32_ds_contour
+fp32_ds_contour:
+	$(MAKE) GPU_PRECISION=float GPU_PHASE_TRIG=double_single GPU_DS_APERTURE=contour GPU_FAST_MATH=0 all
 
 # The double-single profile with the previous vertex-phase arithmetic, under
 # its own binary name, for A/B comparisons with the fused default.

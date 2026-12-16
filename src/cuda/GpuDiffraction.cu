@@ -218,6 +218,11 @@ struct GpuBeam
 template <int MaxVertices>
 struct GpuCompactBeam
 {
+#ifdef MBS_GPU_PO_CONTOUR
+    // Five normalized polygon moments, or the two scaled half-edge
+    // vectors and signed area of a centred parallelogram.
+    struct { float mx, my, mxx, myy, mxy; int paired; } contour;
+#endif
     GpuCompactBeam() {}
 
     GpuReal x[MaxVertices], y[MaxVertices];
@@ -240,6 +245,12 @@ struct GpuCompactBeam
     GpuReal jp10r, jp10i, jp11r, jp11i;
 };
 
+#ifdef MBS_GPU_PO_CONTOUR
+namespace PoContour {
+template <int Max>
+inline void pack(const PreparedBeam &, double, double, GpuCompactBeam<Max> &);
+}
+#endif
 using GpuBeam4 = GpuCompactBeam<4>;
 using GpuBeam8 = GpuCompactBeam<8>;
 
@@ -551,6 +562,9 @@ static inline void pack_prepared_gpu_compact_beam(const PreparedBeam &pb,
     b.ceny = pb.ceny * coordinateScale;
     b.cenz = pb.cenz * coordinateScale;
     b.beam_area = pb.beam_area * scale2;
+#ifdef MBS_GPU_PO_CONTOUR
+    PoContour::pack(pb, coordinateScale, scale2, b);
+#endif
     b.pNTx = pb.pNTx; b.pNTy = pb.pNTy; b.pNTz = pb.pNTz;
     b.pNPx = pb.pNPx; b.pNPy = pb.pNPy; b.pNPz = pb.pNPz;
     b.pnxDTx = pb.pnxDTx; b.pnxDTy = pb.pnxDTy; b.pnxDTz = pb.pnxDTz;
@@ -1340,6 +1354,10 @@ __device__ inline bool compute_beam_integral_ds_fused_gpu(const BeamT &b,
 }
 #endif
 
+#ifdef MBS_GPU_PO_CONTOUR
+#include "PoContour.cuh"
+#endif
+
 template <int MaxVertices, bool UnitWave = false,
           bool NativePhase = false, typename BeamT>
 __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
@@ -1366,6 +1384,12 @@ __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
     if (nv > MaxVertices)
         return false;
 #ifdef MBS_GPU_DS_FUSED_PHASE
+#ifdef MBS_GPU_PO_CONTOUR
+    if (UnitWave && !NativePhase && !legacySign && singularCorrection
+        && PoContour::po_integral(b, nv, complWaveR, complWaveI, invComplWaveR, invComplWaveI,
+                                  A, B, commonPhase, usedSmallPhase, fr, fi))
+        return true;
+#endif
     if (UnitWave && !NativePhase)
         return compute_beam_integral_ds_fused_gpu<MaxVertices>(
             b, nv, waveIndex, eps1, complWaveR, complWaveI,

@@ -1,4 +1,7 @@
 #include "ReturnedBeams.h"
+#include "ScatteringConvex.h"
+#include "Bullet.h"
+#include "Droxtal.h"
 #include "BulletRosette.h"
 #include "ScatteringNonConvex.h"
 #include "PreparedReuse.h"
@@ -23,7 +26,6 @@
 #include "Sobol.h"
 #include "cuda/GpuSupport.h"
 #ifdef USE_CUDA
-#include "ScatteringConvex.h"
 #include "cuda/GpuConvexQueue.h"
 #include "cuda/GpuTraceCapacity.h"
 #include "BigIntegerUtils.hh"
@@ -6004,6 +6006,40 @@ void TracerPOTotal::TraceFromEulerAdaptiveGamma(int nBeta, int nGammaMax,
                               betaSym, gammaSym);
 }
 
+// Only enabled relative cutoffs can make a paired lower pass differ from
+// the ordered subset of the upper pass. Both storage formats support replay.
+template<class Range>
+static bool PrepareIndependentLowerIfNeeded(HandlerPO &handler, Range &beams,
+                                          int depth, double weight, PreparedOrientation &lower)
+{
+    const bool useJ = (handler.m_beamCutoffJRel >= 0 ? handler.m_beamCutoffJRel : handler.m_targetEps) > 0;
+    const bool useArea = (handler.m_beamCutoffAreaRel >= 0 ? handler.m_beamCutoffAreaRel : handler.m_targetEps) > 0;
+    const bool useImportance = handler.m_beamCutoffImportanceRel > 0;
+    if (!useJ && !useArea && !useImportance) return false;
+
+    double upperMax[3] = {}, lowerMax[3] = {};
+    for (const Beam &beam : beams)
+    {
+        if (beam.lastFacetId == __INT_MAX__) continue;
+        const double j = useJ || useImportance ? beam.J.Norm() : 0.;
+        const double a = useArea || useImportance ? beam.Area() : 0.;
+        const double values[3] = {useJ ? j : 0., useArea ? a : 0., useImportance ? j*a : 0.};
+        for (int k = 0; k < 3; ++k)
+        {
+            upperMax[k] = std::max(upperMax[k], values[k]);
+            if (beam.nActs <= depth) lowerMax[k] = std::max(lowerMax[k], values[k]);
+        }
+    }
+    if (std::equal(upperMax, upperMax+3, lowerMax)) return false;
+
+    std::vector<Beam> lowerRaw;
+    for (const Beam &beam : beams)
+        if (beam.nActs <= depth || beam.lastFacetId == __INT_MAX__)
+            lowerRaw.push_back(beam);
+    handler.PrepareBeams(lowerRaw, weight, lower);
+    return true;
+}
+
 void TracerPOTotal::TraceWeightedOrientations(
     const std::vector<WeightedOrientation> &orientations,
     const std::string &label, double betaSym, double gammaSym)
@@ -6374,9 +6410,18 @@ void TracerPOTotal::TraceWeightedOrientations(
         {PreparedBlock released=std::move(block);}
         seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
     };
-    // The single-depth PO pass consumes terminal rays sequentially. Paired
-    // depths need the mutable raw upper/lower lists for cutoff comparisons.
+    // Deep convex traces can contain thousands of very small apertures.
+    // Store their live vertices only, in the same order as the vector path.
     const char *compactSetting = std::getenv("MBS_PO_COMPACT_RETURNED_BEAMS");
+    const bool deep = m_scattering->GetMaxReflections() >= 12;
+    const bool deepFaceted = deep
+        && (dynamic_cast<const Bullet *>(m_particle) || dynamic_cast<const Droxtal *>(m_particle));
+    // Eight-face prisms have fewer candidate facets. Keep their direct
+    // clipping path and amortize compact storage only in parallel runs.
+    const bool deepPrism = deep && preparationThreads >= 2 && m_particle->nFacets == 8
+        && dynamic_cast<const Hexagonal *>(m_particle);
+    const bool compactConvex = dynamic_cast<ScatteringConvex *>(m_scattering)
+        && (compactSetting ? std::strcmp(compactSetting, "1") == 0 : deepFaceted || deepPrism);
     const bool compactRosette = !m_pairedDepth && handlerPO->isCoh
         && dynamic_cast<const BulletRosette *>(m_particle)
         && (!compactSetting || std::strcmp(compactSetting, "0") != 0);
@@ -6625,6 +6670,8 @@ void TracerPOTotal::TraceWeightedOrientations(
             packed.profileRoots=profileOrientation;
             packed.traceLanes = traceLanes;
             packed.shareTeam = shareRootTeam;
+            ScatteringConvex *convex = compactConvex
+                ? dynamic_cast<ScatteringConvex *>(localScatter) : nullptr;
             ScatteringNonConvex *nonconvex = compactRosette
                 ? dynamic_cast<ScatteringNonConvex *>(localScatter) : nullptr;
             double localRotationSeconds = 0.0;
@@ -6744,9 +6791,10 @@ void TracerPOTotal::TraceWeightedOrientations(
 #endif
                 {
                     if (!shadowOff) localScatter->FormShadowBeam(localBeams);
-                    packedOutput = nonconvex != nullptr;
-                    ok = packedOutput ? nonconvex->ScatterLightPacked(localBeams, packed)
-                                   : localScatter->ScatterLight(0, 0, localBeams);
+                    packedOutput = convex || nonconvex;
+                    if (convex) ok = convex->ScatterLightPacked(localBeams, packed, deepFaceted);
+                    else if (nonconvex) ok = nonconvex->ScatterLightPacked(localBeams, packed);
+                    else ok = localScatter->ScatterLight(0, 0, localBeams);
                     if(profileOrientation && packed.TraceGroupCount()){
                         #pragma omp atomic update
                         traceGroups+=packed.TraceGroupCount();
@@ -6766,23 +6814,9 @@ void TracerPOTotal::TraceWeightedOrientations(
                     // Relative output thresholds depend on the beam set. If
                     // their maxima differ, prepare the lower raw subset on
                     // its own before upper preparation mutates polarization.
-                    std::vector<Beam> lowerRaw;bool reusePrepared=true;
-                    if(m_pairedDepth){double upperMax[3]={},lowerMax[3]={};
-                        for(const auto& beam:localBeams){
-                            if(beam.lastFacetId==__INT_MAX__)continue;
-                            const double j=beam.J.Norm(),a=beam.Area();
-                            const double value[3]={j,a,j*a};
-                            for(int k=0;k<3;++k){upperMax[k]=std::max(upperMax[k],value[k]);if(beam.nActs<=m_pairedDepth)lowerMax[k]=std::max(lowerMax[k],value[k]);}}
-                        for(int k=0;k<3;++k)reusePrepared=reusePrepared&&upperMax[k]==lowerMax[k];
-                        // The common path reuses prepared upper beams. Avoid
-                        // copying their large raw polygons into an unused
-                        // vector; only the different-cutoff-maxima path needs
-                        // an independent lower set before upper mutation.
-                        if(!reusePrepared){
-                            for(const auto& beam:localBeams)
-                                if(beam.nActs<=m_pairedDepth||beam.lastFacetId==__INT_MAX__)
-                                    lowerRaw.push_back(beam);
-                            localHandler.PrepareBeams(lowerRaw,weight,block.lower[i]);}}
+                    const bool reusePrepared = !m_pairedDepth || !(packedOutput
+                        ? PrepareIndependentLowerIfNeeded(localHandler, packed, m_pairedDepth, weight, block.lower[i])
+                        : PrepareIndependentLowerIfNeeded(localHandler, localBeams, m_pairedDepth, weight, block.lower[i]));
                     double beforeOutput = localHandler.m_outputEnergy;
                     if (packedOutput)
                     {
@@ -6879,7 +6913,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 <<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu+(shareRootTeam?0:helperCpuSeconds+rayPrepareCpu):-1)
                 <<" rss_before_MiB="<<rssBefore/1024.<<" rss_after_MiB="<<ReadProcessRssKb()/1024.
                 <<" hwm_MiB="<<ReadProcessStatusKb("VmHWM:")/1024.
-                <<" compact_returned_beams="<<(compactRosette?1:0)
+                <<" compact_returned_beams="<<((compactRosette||compactConvex)?1:0)
                 <<" scratch_estimate_MiB="<<scratchEstimate/1048576.<<" scratch_budget_MiB="<<scratchBudget/1048576.
                 <<" task_semantics=assigned_including_cache_or_failed_skip cpu_clock_scope=thread_region_including_barrier"
                 <<" scratch_policy="<<(fineSchedule?"admission_estimate_not_growth_limit":"legacy");

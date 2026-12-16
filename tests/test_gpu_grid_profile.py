@@ -16,6 +16,20 @@ def make_profile(*args):
         capture_output=True, text=True, timeout=30)
 
 class GridProfiles(unittest.TestCase):
+    def test_isolated_contour_profile(self):
+        baseline = make_profile()
+        contour = make_profile("GPU_DS_APERTURE=contour")
+        for result in (baseline, contour):
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("MBS_GPU_PO_CONTOUR", baseline.stdout)
+        for flags in contour.stdout.splitlines()[:2]:
+            self.assertIn("-DMBS_GPU_PO_CONTOUR", flags)
+        for column in (2, 3):
+            self.assertNotEqual(baseline.stdout.splitlines()[column],
+                                contour.stdout.splitlines()[column])
+        for option in ("GPU_DS_PHASE=legacy", "GPU_PHASE_TRIG=precise", "GPU_PHASE_EDGES=local"):
+            self.assertNotEqual(make_profile("GPU_DS_APERTURE=contour", option).returncode, 0)
+
     def test_isolated_legacy_grid(self):
         default = make_profile()
         legacy = make_profile("GPU_DS_PHASE=legacy")

@@ -537,6 +537,9 @@ void PrintVersion()
     // Fused vertex-phase arithmetic (docs/DS_FUSED_PHASE.md); a distinct
     // token keeps it from being bridged to checkpoints of the previous kernel.
     std::cout << " vertex-phase-fused";
+#ifdef MBS_GPU_PO_CONTOUR
+    std::cout << " aperture-contour-v1";
+#endif
 #endif
 #elif defined(MBS_GPU_PHASE_FP32)
     std::cout << " phase-build-mixed phase-trig-fp32";

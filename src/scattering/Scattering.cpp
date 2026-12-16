@@ -212,13 +212,17 @@ bool Scattering::ScatterLightWithLimitRetry(
     return ok;
 }
 
-IdType Scattering::Scattering::RecomputeTrackId(const IdType &oldId, int facetId)
+bool Scattering::NeedsTraceTrackIds() const
 {
-    if (DisableTraceTrackIds() && !m_trackIdsRequired)
-        return 0;
-    if (!m_trackIdsRequired && !ForceTraceTrackIds()
-        && std::fabs(imag(m_particle->GetRefractiveIndex())) <= DBL_EPSILON)
-        return 0;
+    if (m_trackIdsRequired) return true;
+    if (DisableTraceTrackIds()) return false;
+    return ForceTraceTrackIds()
+        || !(std::fabs(imag(m_particle->GetRefractiveIndex())) <= DBL_EPSILON);
+}
+
+IdType Scattering::RecomputeTrackId(const IdType &oldId, int facetId)
+{
+    if (!NeedsTraceTrackIds()) return 0;
 
     const unsigned long base =
         static_cast<unsigned long>(m_particle->nFacets + 1);

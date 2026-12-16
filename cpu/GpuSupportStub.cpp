@@ -42,6 +42,11 @@ bool QueryVisibleGpuMemoryTransient(int device,long long& freeBytes,long long& t
     return QueryVisibleGpuMemory(device,freeBytes,totalBytes,error);
 }
 
+bool MatchingVisibleGpuPair(const std::string&, const std::string&) {
+    // A CPU-only controller cannot verify a CUDA device mapping for replay.
+    return false;
+}
+
 bool VisibleGpuAllowsSharedProcesses(int){
     return false;
 }

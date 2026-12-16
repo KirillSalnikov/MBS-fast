@@ -161,6 +161,7 @@ protected:
     bool PushBeamToTree(Beam &beam, int facetId, int level, Location location);
 
 
+    bool NeedsTraceTrackIds() const;
     IdType RecomputeTrackId(const IdType &oldId, int facetId);
 
     void OrderVertices2f(std::vector<Point2f> &vertices,
