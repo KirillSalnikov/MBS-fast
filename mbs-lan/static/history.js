@@ -92,21 +92,100 @@ const runLogView=(()=>{
    if(e.target.checked)selected.add(key);else selected.delete(key);
    scope();
  };
- $('historyRows').onclick=e=>{
-   if(!e.target.closest('[data-details]'))return;
-   const row=data.find(r=>r.key===e.target.closest('tr').dataset.run);
-   openInspect(name(row),row.host+' · '+row.id);
+ function factsList(values){
+   const lines=Object.entries(values).filter(([,v])=>v!=null&&v!=='—').map(([k,v])=>
+     '<dt>'+esc(k)+'</dt><dd>'+esc(Array.isArray(v)?v.join(' / '):v)+'</dd>');
+   return lines.length?'<dl class="paramsList">'+lines.join('')+'</dl>':'';
+ }
+ const range=(pair,digits=0)=>pair?.length===2?(pair[0]===pair[1]?fmt(pair[0],digits):pair.map(v=>fmt(v,digits)).join(' – ')):null;
+ const percent=v=>v==null?null:fmt(v*100,5)+' %';
+ const yesNo=v=>v==null?null:v?'Да':'Нет';
+ function metrics(items){
+   return '<div class="integralgrid runMetrics">'+items.filter(([,v])=>v!=null&&v!=='—').map(([k,v])=>
+     '<div><small>'+esc(k)+'</small><strong>'+esc(v)+'</strong></div>').join('')+'</div>';
+ }
+ function orientationTable(d,row){
+   if(row.method==='adda')return '<h3>Диполи и ориентации ADDA</h3>'+factsList({
+     'Вычислений частицы (β, γ)':d.evaluations,'Число шагов α':d.alpha_steps,'Усреднение сошлось':yesNo(d.average_converged),
+     'Диполей на длину волны (DPL)':d.dpl,'Всего диполей':d.dipoles,'Итераций решателя':d.iterations});
+   const peaks=d.peak_counts??(d.accepted?null:row.counts);
+   const levels=d.levels||peaks?.map(x=>[x,x]);
+   if(!levels?.length)return '<p class="hint">Число ориентаций не сохранено.</p>';
+   const seeds=d.seeds;
+   const body=levels.map((limits,i)=>{
+     const label=i?'Поправка '+i:'Базовый';
+     return '<tr><td>'+label+'</td><td>'+range(limits)+'</td>'+
+       (seeds?'<td>'+range(limits.map(n=>n*seeds))+'</td>':'')+'</tr>';
+   }).join('');
+   return '<h3>Ориентации N на один угол θ</h3><div class="scrolltable"><table class="runLevels"><thead><tr><th>Уровень</th><th>'+
+     (d.levels?'На набор':'Максимум на набор')+'</th>'+(seeds?'<th>За '+fmt(seeds,0)+' наборов</th>':'')+
+     '</tr></thead><tbody>'+body+'</tbody></table></div>'+
+     (d.levels?.some(([lo,hi])=>lo!==hi)?'<small>Показаны минимум и максимум по рассчитанным углам. На разных углах число ориентаций различается.</small>':'');
+ }
+ function renderSummary(row,d){
+   const saved=hasMatrix(row),done=row.state==='converged';
+   const title=d.accepted?'Принято по порогу оператора':done&&d.total?'Итоговые параметры':row.state==='running'?'Текущие параметры':'Последние сохранённые параметры';
+   const target=d.epsilon!=null?percent(d.epsilon):row.target_percent!=null?fmt(row.target_percent,5)+' %':null;
+   const phi=range(d.phi)||fmt(d.peak_phi??(d.accepted?null:row.phi),0);
+   const n=d.n??(d.accepted?null:row.n);
+   let html='<div class="sectionline"><h3>'+title+'</h3>'+
+     (saved&&d.total?'<a class="historyGet" href="/api/history/'+row.key+'/final" download="parameters_'+row.key+'.json">↓ Параметры JSON</a>':'')+'</div>';
+   html+=metrics([['Ошибка',percent(d.error??row.error)],['Допуск',target],['Глубина n',row.method==='adda'?null:n],
+     [d.phi?'Азимуты φ':'Максимум φ',phi],['Раунд',d.round??row.round],['Время',duration(row.elapsed_seconds)]]);
+   if(d.depth_selection_fallback)html+='<p class="warn">Достигнут предел глубины. Точность по глубине не подтверждена.</p>';
+   if(d.total){
+     html+='<h3>Углы θ · '+range(d.theta,7)+'°</h3>'+
+       metrics([['Всего в матрице',fmt(d.total,0)],['Рассчитано напрямую',fmt(d.computed,0)],['Без прямого расчёта',fmt(d.without_direct,0)]]);
+     if(d.direct!=null){
+       html+='<div class="angleSources"><div aria-hidden="true"><span style="width:'+100*d.direct/d.total+'%"></span></div>'+
+         '<span>Прямых значений в матрице <b>'+fmt(d.direct,0)+'</b></span><span>Интерполировано <b>'+fmt(d.interpolated,0)+'</b></span></div>';
+       if(d.controls)html+='<p class="hint">Из рассчитанных углов <b>'+fmt(d.controls,0)+'</b> использованы для контроля. В этих строках матрицы записаны интерполированные значения.</p>';
+     }else html+='<p class="hint">В архиве нет полной разметки строк. Точное число интерполированных значений в матрице неизвестно.</p>';
+   }else if(!saved&&row.rows!=null)html+=factsList({'Рассчитано углов θ':row.rows});
+   if(saved||row.counts)html+=orientationTable(d,row);
+   const control=d.go_control||row.go_control;
+   const extra=factsList({'Максимум ошибки в матрице':d.worst?percent(d.worst.error)+' при θ = '+fmt(d.worst.theta,7)+'°':null,
+     'Статистическая ошибка 95 % относительно M11':percent(d.max_pointwise95_scaled_M11),
+     'Невязка на контрольных углах 95 %':percent(d.max_guard_residual95_scaled_M11),
+     'Подбор глубины':d.automatic_depth==null?null:d.automatic_depth?'Автоматический':'Задана вручную',
+     'Оценка ошибки по глубине 95 %':percent(d.depth_residual),
+     'Интервал проверки GO':control?range(control,6)+'°':null,
+     'Углов с оценкой статистической ошибки':fmt(d.checked,0),'Финальные проверки включены':yesNo(d.final_checks),
+     'Независимая оценка 95 %':percent(d.independent_combined_error95),
+     'Симметрии β / γ':d.symmetry,'Зеркальная симметрия γ':yesNo(d.mirror_gamma),
+     'Показатель преломления Re / Im':d.index});
+   if(extra)html+='<h3>Сходимость и модель</h3>'+extra;
+   const a=d.integrals;
+   if(a&&Object.keys(a).length){
+     const labels={Cext:'Cext',Csca:'Csca',Cabs:'Cabs',Qext:'Qext',Qsca:'Qsca',Qabs:'Qabs',projected_area:'Площадь проекции',angular_scattering_integral:'Интеграл рассеяния'};
+     html+='<h3>Интегральные характеристики</h3>'+(a.full_angular_coverage===0?'<small>Интеграл рассеяния дан только по сохранённому диапазону θ.</small>':'')+
+       metrics(Object.entries(labels).map(([k,label])=>[label,a[k]?.toLocaleString('ru-RU',{maximumSignificantDigits:7})]));
+   }
+   return html;
+ }
+ $('historyRows').onclick=async e=>{
+   const tr=e.target.closest('tr[data-run]');
+   if(!tr||e.target.closest('a, input, td:first-child')||(!e.target.closest('[data-details]')&&window.getSelection()?.toString()))return;
+   const row=data.find(r=>r.key===tr.dataset.run);
+   if(!row)return;
+   const seq=openInspect(name(row),row.host+' · '+row.id);
+   dialog.scrollTop=0;
    const facts={'Серия':row.batch,'Метод':methods[row.method],'Состояние':states[row.state],
      'Поставлен':dateTime(row.submitted),'Начало':dateTime(row.started),'Завершение':dateTime(row.finished),
-     'Длительность':duration(row.elapsed_seconds),'Длина волны, мкм':row.wave,'Углы θ, °':row.angles,
-     'Потоки или процессы MPI':row.threads,'Видеокарта':row.gpu,'Сборка':row.revision,
-     'Допуск, %':row.target_percent,'Ошибка, %':row.error!=null?100*row.error:null,
-     'Раунд':row.round,'Ориентации на набор':row.counts,'Строк матрицы':row.rows,'Комментарий':row.reason};
+     'Длина волны, мкм':row.wave,'Заданные углы θ, °':row.angles,
+     'Потоки или процессы MPI':row.threads,'Видеокарта':row.gpu,'Сборка':row.revision,'Комментарий':row.reason};
    $('inspectBody').innerHTML='<div class="sectionline"><b>'+esc(fileLabel(row))+'</b>'+links(row)+'</div>'+
+     '<section id="runSummary">Читаю итоговые параметры…</section>'+
      (row.archive_note?'<p class="hint">'+esc(row.archive_note)+'</p>':'')+
-     '<dl class="paramsList">'+Object.entries(facts).filter(([,v])=>v!=null&&v!=='—').map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(Array.isArray(v)?v.join(' / '):v)+'</dd>').join('')+'</dl>'+
+     '<h3>Запуск</h3>'+factsList(facts)+
      pathRow('Каталог результата',row.output)+(row.command?'<pre class="historyDetails">'+esc(row.command)+'</pre>':'')+
      '<details><summary>Запись запуска в JSON</summary><pre class="historyDetails">'+esc(JSON.stringify(row,null,2))+'</pre></details>';
+   let d={},warning='';
+   if(hasMatrix(row)){
+     try{d=await api('history/'+row.key+'/final')}
+     catch(err){warning='<p class="warn">'+esc(err.message)+'</p>'}
+   }
+   if(seq===inspectorSeq&&dialog.open)$('runSummary').innerHTML=warning+renderSummary(row,d);
  };
  $('historyLogin').onclick=()=>openLogin();
  $('historyExports').onclick=e=>{

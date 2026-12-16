@@ -125,3 +125,20 @@ aside{overflow-y:auto}
 #shapeCount.err { color:#b02733; }
 #shapePairs { background:#f3f5fc; border-radius:8px; padding:10px 12px; font-size:14px; line-height:1.45; }
 #geomRow { max-width:100%; min-width:0; }
+
+#historyRows tr[data-run]{cursor:pointer}
+#runSummary .sectionline{align-items:baseline;margin:0}
+#runSummary h3{margin:1rem 0 .45rem}
+#runSummary .paramsList{max-height:none;grid-template-columns:minmax(120px,42%) 1fr}
+.runMetrics{grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr));margin:.4rem 0 .65rem}
+.runMetrics strong{display:block;color:#193859;margin-top:.18rem}
+.angleSources{display:flex;flex-wrap:wrap;gap:.45rem 1.4rem;font-size:.88rem}
+.angleSources>div{flex-basis:100%;height:7px;background:#d3d9ee;border-radius:4px;overflow:hidden}
+.angleSources>div>span{display:block;height:100%;background:#167f79}
+.angleSources>span:before{display:inline-block;content:"";width:.65rem;height:.65rem;margin-right:.4rem;border-radius:2px;background:#167f79}
+.angleSources>span:last-child:before{background:#d3d9ee}
+#runSummary .runLevels{min-width:0;width:100%;font-variant-numeric:tabular-nums}
+.runLevels th,.runLevels td{padding:.45rem .7rem;text-align:right;white-space:normal}
+.runLevels :first-child:is(th,td){text-align:left}
+#runSummary .scrolltable{margin-bottom:.4rem}
+@media(max-width:600px){.runLevels th,.runLevels td{padding:.35rem;font-size:.78rem}.runMetrics{grid-template-columns:1fr 1fr}}

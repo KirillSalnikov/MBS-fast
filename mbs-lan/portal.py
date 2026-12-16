@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import monitor
 import run_history
+import history_final
 import calculation
 import direct
 import completion_report
@@ -390,6 +391,17 @@ def queue():
 def history_list():
     history.sync(queue)
     return history.records()
+
+
+@app.get('/api/history/{key}/final')
+def history_final_summary(key:str):
+    rows=history.records({key})
+    if not rows or 'matrix' not in (rows[0].get('results') or ()):
+        raise HTTPException(404,'Итоговая матрица ещё не сохранена.')
+    try:
+        return history_final.read(history.path(key))
+    except (OSError,ValueError,zipfile.BadZipFile):
+        raise HTTPException(503,'Не удалось прочитать параметры из архива.')
 
 
 @app.get('/api/history/{key}/matrix')

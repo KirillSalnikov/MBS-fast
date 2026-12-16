@@ -1,0 +1,77 @@
+import io
+import json
+import zipfile
+
+from history_final import summarize
+
+
+def summary(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf,'w') as z:
+        for name, value in files.items():
+            z.writestr(name,json.dumps(value) if isinstance(value,dict) else value)
+    with zipfile.ZipFile(buf) as z:
+        result = summarize(z)
+        json.dumps(result,allow_nan=False)
+        return result
+
+
+MATRIX = 'ScAngle 2pi*dcos M11\n0 1 4\n90 2 3\n180 1 1\n'
+HEADER = 'theta_deg,point_type,value_source,has_direct_calculation,max_combined95\n'
+ANNOTATED = (HEADER+'0,support,direct,1,0.01\n90,interpolated,interpolated,0,0.04\n'
+             '180,guard,interpolated,1,0.03\n')
+NATIVE = {'result/mueller_fullauto.dat':MATRIX,
+          'result/mueller_fullauto_annotated.csv':ANNOTATED,
+          'result/orientation_budget.csv':'theta_deg,N_level0,N_level1,phi_points\n0,32,8,4\n180,64,8,8\n',
+          'result/fullauto_status.json':{'target_depth':3,'round':9,'evaluated_theta':1},
+          'result/final_parameters.json':{'epsilon':.05,'selected_state':{'round':8,'target_depth':10,
+                                           'combined_error95':.04,'seeds':[11,23]}},
+          'result/mueller_fullauto_integrals.tsv':'Cext\tCsca\tfull_angular_coverage\n1\tnan\t0\n'}
+
+
+def test_direct_guard_is_computed_but_interpolated_in_output():
+    d=summary(NATIVE)
+    assert (d['total'],d['computed'],d['without_direct']) == (3,2,1)
+    assert (d['direct'],d['interpolated'],d['controls']) == (1,2,1)
+    assert d['levels']==[[32,64],[8,8]] and d['seeds']==2 and d['phi']==[4,8]
+    assert d['worst']=={'theta':90,'error':.04}
+    assert d['integrals']=={'Cext':1,'full_angular_coverage':0}
+    assert (d['round'],d['n'],d['error'])==(8,10,.04)
+
+
+def test_archive_without_matching_annotations():
+    d=summary({**NATIVE,'result/mueller_fullauto_annotated.csv':ANNOTATED.replace('90,','45,')})
+    assert d['computed']==2 and 'interpolated' not in d and 'worst' not in d
+
+
+def test_receipt_selects_different_snapshot():
+    files={**NATIVE,'accepted/mueller_fullauto.dat':'ScAngle M11\n0 8\n180 4\n',
+           'accepted/acceptance.json':{'observed_error':.055,'requested_threshold':.06,'round':2,
+                                       'angular_validation':{'direct':1,'requested':2}}}
+    assert summary(files)['accepted'] is False
+    d=summary({**files,'result/user_acceptance.json':{'matrix':'/private/operator_accepted_6pct/mueller_fullauto.dat'}})
+    assert d['accepted'] and (d['total'],d['computed'],d['round'],d['error'])==(2,1,2,.055)
+    assert not set(d).intersection({'n','levels','direct','interpolated'})
+    assert not d['integrals']
+
+
+def test_go_separate_poles_are_not_extra_angles():
+    d=summary({'result/mueller_fullauto.dat':MATRIX,
+               'result/mueller_fullauto_annotated.csv':HEADER+''.join(
+                   f'{a},finite_bin,direct_bin,1,\n' for a in [0,90,180]),
+               'result/precision_contract.json':{'go_check_range_deg':[5,175]},
+               'result/orientation_budget.csv':'kind,theta_deg,N_per_seed,seeds,total_orientations,depth\n'+
+                   ''.join(f'finite_bin,{a},512,8,4096,12\n' for a in [0,90,180])+
+                   'forward_delta,0,512,8,4096,12\nbackward_delta,180,512,8,4096,12\n'})
+    assert d['computed']==d['direct']==d['budget_rows']==3 and d['interpolated']==0
+    assert d['n']==12
+    assert d['go_control']==[5,175] and d['seeds']==8 and d['levels']==[[512,512]]
+
+
+def test_adda_counts_integrand_evaluations_separately():
+    d=summary({'result/mueller':'theta s11\n0 5\n180 2\n','result/CrossSec':'Cext = 3.2\n',
+               'result/log':'Dipoles/lambda: 20.25\nTotal number of occupied dipoles: 2176\nalpha: from 0 to 360 in 32 steps\n',
+               'result/log_orient_avg':'All inner integrations converged\nThe outer integration converged\nIn total 30 evaluations were used'})
+    assert d['computed']==2 and d['direct']==2 and d['interpolated']==0
+    assert d['average_converged'] and d['evaluations']==30 and d['integrals']=={'Cext':3.2}
+    assert d['dpl']==20.25 and d['dipoles']==2176 and d['alpha_steps']==32
