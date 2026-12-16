@@ -383,6 +383,50 @@ void PairedTraceWidths(const std::string& root){
                 !timing.PairedTraceWidth(16,16384,2)&&!timing.PairedTraceWidth(14,16384,7)&&
                 !timing.PairedTraceWidth(14,8193,2)&&!timing.PairedTraceWidth(14,65536,2),
                 "mismatched suffix capacity "+Number(variant));
+        if(variant>1)continue;
+        // All five supports have their previous fast and composite prefix.
+        // A paired estimate can fill a whole failing interpolation stencil
+        // before there are narrow timings at exactly this new length.
+        const std::vector<size_t> ids{25,26,27,28,29};
+        Budgets base(1,std::vector<int>(32,8192)),requested=base;
+        const std::vector<int> depths{14};
+        for(size_t id:ids)requested[0][id]=16384;
+        auto save=[&](Job j){
+            j.identity="failed_output_"+Number(++serial);j.folder=e.root+"/jobs/c"+j.identity;
+            e.CacheJob(j);
+        };
+        for(auto seed:e.seeds){
+            Job j;e.SetSampling(j,8192,seed,14,std::vector<double>(e.theta.begin()+25,e.theta.begin()+30),false);
+            j.assembled=true;save(j);
+            j.assembled=false;j.executionHash=Hash(recipe+" staged-fast-child-v1");save(j);
+        }
+        for(int test=0;test<=4;++test){
+            if(test==4){
+                Job j;e.SetSampling(j,8192,e.seeds.back(),14,{e.theta[25],e.theta[30]},false);
+                j.offset=8192;j.executionHash=Hash(recipe+" staged-fast-child-v1");save(j);
+            }
+            AdditionalWork trace(e,e.seeds.data());
+            auto selected=base;selected[0][25]=selected[0][26]=16384;
+            const auto prior=selected;
+            auto cost=[&](const Budgets& b){
+                WorkForecast w;w.profiled=true;w.jobs=40;w.seconds=5000.;
+                if(b[0][25]>8192&&b[0][27]>8192){
+                    w.seconds=test==1?6001.:5400.;
+                    if(test==2)++w.jobs;
+                }
+                return w;
+            };
+            const auto guard=base;
+            auto p=cost(selected);
+            const std::set<size_t> coupled=test==3?std::set<size_t>{29}:std::set<size_t>{};
+            const auto r=FillFailedOutputTraces(e,trace,base,requested,&guard,depths,ids,{{.08,ids}},
+                coupled,selected,p,cost,1800.,BaseTraceFill{},TracePackDecision{});
+            if(!test&&!variant){
+                Require(selected==requested&&r.Ids()=="[27,28,29]"&&r.measuredRows==3&&
+                        r.cohorts==1&&p.seconds==5400.,"missing paired output group");
+            }else Require(selected==prior&&r.ids.empty()&&!r.measuredRows&&p.seconds==5000.,
+                          "unsafe paired output group "+Number(variant)+"/"+Number(test));
+        }
     }
 }
 void RequiredBaseTraces(const std::string& root){

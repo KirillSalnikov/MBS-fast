@@ -595,6 +595,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"required_base_trace_rows\":"+Number(fill.rows)+",\"required_base_trace_windows\":"+fill.windows
         +",\"required_base_before_seconds\":"+Number(fill.before)+",\"required_base_after_seconds\":"+Number(fill.after)
         +",\"failed_output_trace_rows\":"+Number(outputFill.ids.size())+",\"failed_output_trace_cohorts\":"+Number(outputFill.cohorts)
+        +",\"failed_output_measured_rows\":"+Number(outputFill.measuredRows)
         +",\"failed_output_trace_ids\":"+outputFill.Ids()+",\"failed_output_trace_before_seconds\":"+Number(outputFill.before)
         +",\"failed_output_trace_apart_seconds\":"+Number(outputFill.apart)+",\"failed_output_trace_after_seconds\":"+Number(outputFill.after)
         +",\"unchanged_unpriced_upper_jobs\":"+Number(fill.unchangedUnpricedJobs)

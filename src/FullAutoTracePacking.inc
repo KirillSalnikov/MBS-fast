@@ -25,7 +25,7 @@ struct BaseTraceFill {
 // a set merely because a different tolerance happened to fail first.
 struct OutputTraceFill {
     std::vector<size_t> ids;
-    size_t cohorts=0;
+    size_t cohorts=0,measuredRows=0;
     double before=0,after=0,apart=0;
     std::string Ids()const{
         std::ostringstream s;s<<'[';
@@ -52,7 +52,7 @@ OutputTraceFill FillFailedOutputTraces(
     const double limit=1.20*origin;
     if(!(price.seconds<limit))return {};
     const int depth=depths.front();
-    struct Bin {size_t width=0,limit=0;bool doubles=true,anchor=false;};
+    struct Bin {size_t width=0,limit=0;bool doubles=true,anchor=false,measured=false;};
     std::map<int,Bin> bins;
     size_t occupied=0;
     for(size_t id:ids){
@@ -68,6 +68,22 @@ OutputTraceFill FillFailedOutputTraces(
         const int n=p.first;auto& b=p.second;
         if(n<1024||n>e.orientationBlock||!b.anchor||!b.doubles||b.width>=48)continue;
         b.limit=std::min(size_t(48),work.SpareTraceWidth(depth,n,b.width));
+        // A new CPU allocation can have replicated timings for *other*
+        // lengths before the first narrow run at this length. Use the same
+        // checks as for mandatory rows. Reserve all previously measured bins
+        // and never reshape a window with even one saved child on any seed.
+        if(!b.limit&&b.width<24){
+            const auto measured=std::min(size_t(24),std::max(work.ObservedSuffixWidth(depth,n,b.width),
+                std::max(work.NearbyTraceWidth(depth,n,b.width),work.PairedTraceWidth(depth,n,b.width))));
+            if(measured>b.width){
+                bool fresh=true;
+                for(size_t id:ids)if(selected[0][id]==n&&current[0][id]<n&&
+                    (!work.FreshTraceRow(depth,n,e.theta[id])||work.HasStartedTrace(depth,n,e.theta[id]))){
+                    fresh=false;break;
+                }
+                if(fresh){b.limit=measured;b.measured=true;}
+            }
+        }
         room=room||b.limit>b.width;
     }
     if(!room)return {};
@@ -127,6 +143,7 @@ OutputTraceFill FillFailedOutputTraces(
            both.seconds>price.seconds+.70*extra.seconds||
            both.seconds>.85*(price.seconds+extra.seconds))return false;
         out.ids.assign(extras.begin(),extras.begin()+ends[k-1]);
+        for(size_t id:out.ids)out.measuredRows+=bins.at(wanted[0][id]).measured;
         out.cohorts=k;out.before=price.seconds;out.after=both.seconds;out.apart=extra.seconds;
         price=both;selected.swap(together);return true;
     };
