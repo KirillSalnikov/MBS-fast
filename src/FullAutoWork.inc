@@ -2,6 +2,8 @@
 // accuracy criterion. Times are summed native worker seconds, not elapsed time.
 struct WorkForecast {
     double seconds=0,packetSaving=0;
+    double teamSaving=0,teamAfterPacket=0;
+    size_t teamJobs=0,teamPacketJobs=0;
     size_t jobs=0,measuredWidthJobs=0,packetRateJobs=0,coveredScrambles=0;
     bool profiled=true,packetRates=false;
     // Unknown work still prevents a whole-round time estimate. Retain
@@ -11,11 +13,14 @@ struct WorkForecast {
     bool CoversBase(int depth)const{
         return profiled||(unknownJobs&&firstUnknown>depth);
     }
-    WorkForecast Quote(bool useRates)const{
+    WorkForecast Quote(bool useRates,bool matchTeam=false)const{
         WorkForecast out=*this;
         out.packetRates=useRates;
         if(useRates)out.seconds-=packetSaving;
         else out.packetRateJobs=0;
+        out.teamSaving=!matchTeam?0.:useRates?teamAfterPacket:teamSaving;
+        out.teamJobs=!matchTeam?0:useRates?teamPacketJobs:teamJobs;
+        out.seconds-=out.teamSaving;
         return out;
     }
 };
@@ -108,6 +113,49 @@ class AdditionalWork {
             return 1.15*count*(fit.seconds+std::max(0.,double(rows)/fit.width-1.)*fit.consumer);
         }
     };
+    // A resumed job may have several times more producers than its original
+    // placement. Estimate only the CPU term using the current team's native
+    // traces. Require independent replication on all eight production seeds
+    // near the requested count; a single lucky fast pilot cannot set the rate.
+    struct ProducerTimings {
+        struct Sample {
+            double trace=0.,wall=0.,wait=0.,n=0.;
+            size_t jobs=0;
+        };
+        bool smallerTeam=false;
+        std::map<int,std::array<Sample,8>> counts;
+        mutable std::map<int,double> estimates;
+        void Observe(const Job& j,int threads,size_t seed){
+            if(j.count<64||j.pairedDepth||!j.pipeline||j.preparationThreads<=0||
+               j.inputAngles.size()>128||seed>=8||!(j.traceSeconds>0.)||
+               !std::isfinite(j.traceSeconds)||!(j.processingSeconds>0.)||
+               !std::isfinite(j.processingSeconds)||
+               !(j.preparedWaitSeconds>=0.&&j.preparedWaitSeconds<=j.processingSeconds))return;
+            if(j.preparationThreads<threads){smallerTeam=true;return;}
+            if(j.preparationThreads!=threads)return;
+            auto& s=counts[j.count][seed];
+            s.trace+=j.traceSeconds;s.n+=j.count;++s.jobs;
+            s.wall+=j.processingSeconds;s.wait+=j.preparedWaitSeconds;
+        }
+        double Estimate(int count)const{
+            if(!smallerTeam||counts.empty()||count<64)return 0.;
+            auto saved=estimates.find(count);if(saved!=estimates.end())return saved->second;
+            std::array<Sample,8> seeds{};
+            for(const auto& item:counts){
+                if(2LL*item.first<count||item.first>2LL*count)continue;
+                for(size_t i=0;i<8;++i){
+                    const auto& a=item.second[i];auto& b=seeds[i];
+                    b.jobs+=a.jobs;b.trace+=a.trace;b.n+=a.n;b.wall+=a.wall;b.wait+=a.wait;
+                }
+            }
+            double rate=0.,wall=0.,wait=0.;
+            for(const auto& s:seeds){
+                if(s.jobs<2)return estimates.emplace(count,0.).first->second;
+                rate=std::max(rate,s.trace/s.n);wall+=s.wall;wait+=s.wait;
+            }
+            return estimates.emplace(count,wait>=.4*wall?1.15*rate:0.).first->second;
+        }
+    };
     struct Profile {
         double trace=0,diffraction=0,setup=0,overlap=0;
         size_t observations=0;
@@ -116,6 +164,7 @@ class AdditionalWork {
         // Keep suffix timings out of the original zero-offset forecaster.
         // Only a second half of an exact doubled prefix can use this table.
         PacketRate secondHalf;
+        ProducerTimings team;
     };
     // Keep native timing recipes separate from physical cache identities.
     // Corrected parents are assembled; their actual workers have child hashes.
@@ -166,10 +215,23 @@ class AdditionalWork {
         if(!offset&&packet!=p.measuredPackets.end())
             diffraction=packet->second.Diffraction(rows,count*p.diffraction);
         const double cost=p.setup+trace+diffraction-p.overlap*std::min(trace,diffraction);
+        double packetCost=cost;
         if(!offset&&!paired&&!p.rate.samples.empty()){
             const double fitted=p.rate.Cost(count,rows);
             if(fitted>0.&&std::isfinite(cost)&&p.setup+fitted<cost){
-                ++result.packetRateJobs;result.packetSaving+=cost-(p.setup+fitted);
+                packetCost=p.setup+fitted;
+                ++result.packetRateJobs;result.packetSaving+=cost-packetCost;
+            }
+        }
+        if(!offset&&!paired&&rows<=128&&p.team.smallerTeam){
+            const double rate=p.team.Estimate(count);
+            if(rate>0.&&rate<p.trace&&std::isfinite(cost)){
+                const double cpu=count*std::max(.5*p.trace,rate);
+                const double adjusted=p.setup+cpu+diffraction-p.overlap*std::min(cpu,diffraction);
+                // The independent packet fit already includes CPU time.
+                // Use the cheaper of the two, never two additive discounts.
+                if(adjusted<cost){++result.teamJobs;result.teamSaving+=cost-adjusted;}
+                if(adjusted<packetCost){++result.teamPacketJobs;result.teamAfterPacket+=packetCost-adjusted;}
             }
         }
         if(diffraction<linear)++result.measuredWidthJobs;
@@ -271,6 +333,9 @@ public:
         const bool tracePacking=e.productivePadding&&(!e.controls||e.sharedMeans);
         const bool measureWidths=e.nonconvexGeometry&&e.config.useGpu&&e.coherent&&!e.go&&
             (!e.controls||tracePacking)&&e.gpus.size()==1;
+        const bool matchTeam=measureWidths&&e.ShareCutoffSlices()&&e.local&&e.incremental&&
+            e.angularCache&&e.QueueEnabled()&&!ignoreSaved&&!uniform&&e.extendCutoffChild&&
+            e.seeds.size()==8&&std::equal(seeds.begin(),seeds.end(),e.seeds.begin());
         for(const auto& item:e.cache){const Job& j=item.second;
             if(productionProfilesOnly&&std::find(e.seeds.begin(),e.seeds.end(),j.seed)==e.seeds.end())continue;
             const int role=j.executionHash==recipe?0:j.executionHash==balancedRecipe?1:j.executionHash==offRecipe?2:j.executionHash==stagedBalancedRecipe?3:-1;
@@ -278,6 +343,10 @@ public:
                 ||j.block!=e.kernel.block||j.pipeline!=e.kernel.pipeline||j.warp!=e.kernel.warp||j.mirrored!=e.mirror||j.hasControls!=e.controls)continue;
             if(j.seconds<=0||!std::isfinite(j.seconds))continue;
             auto& p=profiles[{j.depth,j.pairedDepth,role}];
+            if(matchTeam&&(!j.offset||j.offset==j.count)){
+                const auto seed=std::find(seeds.begin(),seeds.end(),j.seed);
+                if(seed!=seeds.end())p.team.Observe(j,e.dispatchThreads,seed-seeds.begin());
+            }
             // CPU/older logs can lack a split. Their measured total remains a
             // useful conservative trace profile, with no invented theta gain.
             if(j.traceSeconds+j.diffractionSeconds>0){p.trace+=j.traceSeconds/j.count;p.diffraction+=j.diffractionSeconds/j.count/j.inputAngles.size();
@@ -685,7 +754,7 @@ public:
         }
         int power=0;for(int n=1;n<=complete;){power=n;if(n>complete/2)break;n*=2;}return power;
     }
-    WorkForecast Forecast(const std::vector<Engine::WorkRequest>& requests,bool packets=false){
+    WorkForecast Forecast(const std::vector<Engine::WorkRequest>& requests,bool packets=false,bool matchTeam=false){
         if(!uniformPhi&&!e.thetaPhi.empty()){
             WorkForecast total;total.packetRates=packets;const auto groups=PhiRequests(e,requests);
             for(const auto& group:groups){PhiScope scope(e,group.first);auto& work=phiWork[group.first];if(!work){work.reset(new AdditionalWork(e,seeds.data(),ignoreCoverage,productionOnly,true));work->coverageBudget=coverageBudget;}const auto part=work->Forecast(group.second,packets);
@@ -696,7 +765,7 @@ public:
         }
         // Same requested rows, cache lookups and native legs in both quotes.
         // Store only the time delta, without copying the angular plan twice.
-        auto saved=forecasts.find(requests);if(saved!=forecasts.end())return saved->second.Quote(packets);
+        auto saved=forecasts.find(requests);if(saved!=forecasts.end())return saved->second.Quote(packets,matchTeam);
         WorkForecast result;std::map<Slot,std::vector<double>> planned;
         auto covered=[&](const Engine::WorkRequest& r,unsigned seed,double angle){
             if(Covered(r.count,r.offset,r.depth,r.pairedDepth,seed,angle))return true;
@@ -773,7 +842,7 @@ public:
                 for(int offset=0;offset<r.count;offset+=block)leaf(Engine::WorkRequest{std::min(block,r.count-offset),offset,r.depth,r.pairedDepth,r.angles});
             }
         }
-        forecasts.emplace(requests,result);return result.Quote(packets);
+        forecasts.emplace(requests,result);return result.Quote(packets,matchTeam);
     }
 };
 bool ShareMiddleWindow(const Engine& e,const std::vector<int>& depths,const Budgets& counts,const std::vector<size_t>& ids){

@@ -30,6 +30,9 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             std::sort(bucket.second.begin(),bucket.second.end());
     }
     const bool separatePhi=residualCounts&&!knots.empty()&&MixedResidualPhi(e);
+    // Restrict team-specific rates to the partition of NEW production work.
+    // Keep allocation, depth choice, recovery and accuracy gates independent.
+    const bool matchTeam=requiredPrefixes&&residualCounts&&!separatePhi&&e.ShareCutoffSlices();
     WorkForecast residualForecast;
     if(separatePhi){ResidualPhiScope scope(e,true);AdditionalWork residualWork(e,e.seeds.data());
         residualForecast=residualWork.Forecast(AuditRequests(e,depths,*residualCounts,ids,knots));}
@@ -41,7 +44,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         if(residualCounts&&!knots.empty()){
             auto requests=BudgetRequests(e,depths,counts,ids);
             const auto residual=AuditRequests(e,depths,*residualCounts,ids,knots);
-            requests.insert(requests.end(),residual.begin(),residual.end());return work.Forecast(requests,packets);}
+            requests.insert(requests.end(),residual.begin(),residual.end());return work.Forecast(requests,packets,matchTeam);}
         return work.Forecast(knots.empty()?BudgetRequests(e,depths,counts,ids):AuditRequests(e,depths,counts,ids,knots),packets);};
     auto estimate=[&](const Budgets& counts){return computePrice(counts,false);};
     const bool observe=e.unknownRoundFeedback&&!e.go&&e.executionRound>=0&&RoundPhysicalGpus(e)==1;
@@ -70,6 +73,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         }
         e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v16\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
+            +",\"producer_team_jobs\":"+Number(original.teamJobs)
+            +",\"producer_team_discount_seconds\":"+Number(original.teamSaving)
             +",\"physical_gpus\":"+Number(RoundPhysicalGpus(e))+",\"selected_growing_rows\":"+Number(growing)
             +",\"covered_base_scrambles\":"+Number(original.coveredScrambles)
             +",\"selected_worker_seconds\":"+(original.profiled?Number(original.seconds):"null")+",\"advisory_worker_seconds\":"+Number(budget)
@@ -567,6 +572,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"original_forecast_profiled\":"+(original.profiled?"true":"false")
         +",\"native_jobs_priced_from_measured_widths\":"+Number(accepted?forecast.measuredWidthJobs:original.measuredWidthJobs)
         +",\"native_jobs_priced_from_packet_rates\":"+Number(accepted?forecast.packetRateJobs:0)
+        +",\"producer_team_jobs\":"+Number(accepted?forecast.teamJobs:original.teamJobs)
+        +",\"producer_team_discount_seconds\":"+Number(accepted?forecast.teamSaving:original.teamSaving)
         +",\"covered_base_scrambles\":"+Number(accepted?forecast.coveredScrambles:original.coveredScrambles)
         +",\"trace_pack_required_only\":"+(tracePack.requiredOnly?"true":"false")
         +",\"trace_pack_from_leading_cohort\":"+(tracePack.leading?"true":"false")

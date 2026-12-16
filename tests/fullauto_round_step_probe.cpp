@@ -151,6 +151,52 @@ void TraceSharingBatch(const std::string& root){
             "same-prefix batch failed to widen within the existing jobs and time budget");
     for(size_t id:ids)Require(wide[0][id]==(id<size_t(newRows)?512:256),"compatible rows lost ranked order");
 }
+void CurrentProducerCost(const std::string& root){
+    for(int test=0;test<11;++test){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+        e.coherent=e.automaticJoinedRosette=e.productivePadding=e.kernel.pipeline=e.nonconvexGeometry=true;
+        e.dispatchThreads=12;e.gpus={"0"};e.workQueuePolicy="on";e.extendCutoffChild=true;
+        e.balancedCorrection=true;e.cutoffPolicy="staged-trace";e.selectedCutoff="off";
+        e.orientationBlock=65536;e.phi=64;
+        if(test==1)e.automaticJoinedRosette=false;
+        if(test==2)e.productivePadding=false;
+        if(test==3)e.gpus.push_back("1");
+        size_t k=0;
+        for(unsigned seed:e.seeds)for(int leg=0;leg<6;++leg){
+            const bool hot=leg>=4;
+            if(test==4&&leg==5&&seed==e.seeds[5])continue;
+            const int count=(test==5&&hot)?1024:256;
+            Job j;e.SetSampling(j,count,seed,8,{25.,26.},false);
+            j.identity="team"+Number(++k);j.folder=root+"/"+j.identity;
+            j.preparationThreads=hot?12:test==6?16:4;
+            j.traceSeconds=hot?4.:20.;
+            if(test==7&&hot&&seed==e.seeds[2])j.traceSeconds=19.;
+            j.diffractionSeconds=1.;j.seconds=j.processingSeconds=j.traceSeconds+1.;
+            j.preparedWaitSeconds=(hot&&test==8)?.1:j.traceSeconds-1.;
+            j.pipelineChunks=8;e.CacheJob(j);
+        }
+        AdditionalWork timing(e,e.seeds.data(),test==9);
+        std::vector<double> x={150.,151.};
+        if(test==10)for(int i=1;i<=128;++i)x.push_back(151.+i*.01);
+        const std::vector<Engine::WorkRequest> req={{256,0,8,0,x}};
+        const auto all=timing.Forecast(req);
+        const auto current=timing.Forecast(req,false,true);
+        const auto again=timing.Forecast(req);
+        Require(all.profiled&&all.jobs==8&&all.teamJobs==0&&current.jobs==all.jobs&&
+            all.seconds==again.seconds,"team price changed native coverage or the allocation forecast");
+        if(!test){
+            Require(current.teamJobs==8&&current.seconds<all.seconds*.7&&current.seconds>=.5*all.seconds&&
+                std::abs(current.seconds+current.teamSaving-all.seconds)<1e-10,"unbounded or missing producer adjustment");
+            auto q=timing.Forecast(req,true,true);
+            Require(q.seconds>0&&q.seconds==current.seconds,"overlapping packet and team estimates");
+        }else Require(current.teamJobs==0&&all.seconds==current.seconds,"invalid producer calibration");
+    }
+    WorkForecast fit;fit.seconds=40;fit.packetSaving=12;fit.teamSaving=16;fit.teamAfterPacket=4;
+    Require(fit.Quote(true,true).seconds==24&&fit.Quote(true).seconds==28&&fit.Quote(false,true).seconds==24,
+            "applied the producer adjustment twice");
+    std::cout<<"PASS current producer pricing, replication, CPU-only discount and unchanged coverage\n";
+}
+
 void MeasuredPacketCost(const std::string& root){
     ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
     e.nonconvexGeometry=true;e.balancedCorrection=false;e.gpus={"0"};e.workQueuePolicy="on";
@@ -1582,6 +1628,7 @@ int main(int argc,char** argv){try{
     UnchangedCases(root+"/nonlocal",false);UnchangedCases(root+"/already2x",true);
     ShortPacketPressure(root+"/short_pressure");
     WaitDrivenCohorts(root+"/wait_cohorts");
+    CurrentProducerCost(root+"/team");
     MeasuredPacketCost(root+"/measured_packets");
     RequiredPacketRates(root+"/required_packets");
     PricedStencil(root+"/priced_stencil");
