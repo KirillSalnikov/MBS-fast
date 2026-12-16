@@ -51,9 +51,10 @@ static void ConfigureUnion(Engine& e,const std::string& root,const std::string& 
         WriteGrid(e.MeanReferenceGrid(),e.theta);
     }
 }
-static void CompareWindow(const Job& used,const Job& direct){
-    Require(used.inputAngles==direct.inputAngles&&used.angles==direct.angles,"different theta grid");
+static void CompareWindow(const Job& used,const Job& direct,double angleTolerance=0){
+    Require(used.inputAngles==direct.inputAngles&&used.angles.size()==direct.angles.size(),"different theta grid");
     for(size_t r=0;r<used.angles.size();++r){
+        Require(std::abs(used.angles[r]-direct.angles[r])<=angleTolerance,"different theta value");
         for(int k=0;k<16;++k){
             Close(used.matrix.at(r)[k],direct.matrix.at(r)[k],"union Mueller differs");
             Close(used.matrix.at(r)[k]/used.matrix.at(r)[0],direct.matrix.at(r)[k]/direct.matrix.at(r)[0],"union ratio differs");
@@ -525,6 +526,120 @@ static void CheckSeedGrids(const std::string& path,const std::string& binary,boo
 }
 // Save the first half of a wide, unpruned initial run. Recovery and the
 // final prefix comparison must use it without changing early decisions.
+static void CheckWideRecovery(const std::string& root,const std::string& binary){
+    ArgPP args;RegisterCliOptions(args);RunConfig config;config.useGpu=false;
+    Directory(root);
+    const auto flag=root+"/yield_after_checkpoint";
+    // Interrupt every range in turn. The final restart may only assemble,
+    // even if the worker scheduler had already submitted the next range.
+    for(unsigned completed=0;completed<=4;++completed){
+        Engine e(args,config);
+        ConfigureUnion(e,root,binary,true);
+        e.nonconvexGeometry=e.local=e.incremental=e.angularCache=true;
+        e.kernel.pipeline=false;e.depthSharing=false;e.executionPhase="evaluating";
+        e.hostBudgetMb=2048;e.orientationBlock=2048;e.analyticMeanThreads=1;
+        e.workerPolicy="persistent";e.memoryMode=true;e.checkpointInterval=3600;
+        e.memoryStore.reset(new FullAutoMemoryStore::Store(root,8*1024*1024,root));
+        if(completed)Require(e.memoryStore->Restore(root+"/fullauto_checkpoint.bin")==e.signature+"\n",
+                             "wide level recovery identity changed");
+        e.memoryScope.reset(new FullAutoMemoryStore::Scope(*e.memoryStore));
+        Directory(root);Directory(root+"/jobs");
+        e.theta.clear();for(int k=0;k<=64;++k)e.theta.push_back(180.*k/64);
+        WriteGrid(root+"/requested_theta.csv",e.theta);WriteGrid(e.MeanReferenceGrid(),e.theta);
+        if(completed)e.WarmCache();
+        Require(e.cache.size()==completed,"incomplete range counted or completed range lost");
+        e.collecting=true;e.DirectStage(256,e.seeds.data(),1,14,e.theta);e.collecting=false;
+        if(!e.LevelHalfEnabled(14))return;
+        const auto level=e.pendingJobs.at(0);const auto command=e.pendingCommands.at(0);
+        if(completed<4){
+            std::ofstream(flag)<<"yield\n";bool stopped=false;
+            try{e.ExecuteWideLevel(level,command);}
+            catch(const CheckpointYield&){stopped=true;}
+            Require(::unlink(flag.c_str())==0&&stopped&&e.nativeCommitted==1&&e.nativeSubmitted==1,
+                    "did not yield at one native window");
+        }else{
+            e.forbidNativeWork=true;
+            const auto joined=e.ExecuteWideLevel(level,command);
+            e.UseLevelHalves(128,14,e.theta);
+            Require(e.cache.size()==8&&joined.count==256&&e.nativeSubmitted==0,
+                    "wide level re-executed after four saved ranges");
+            IntegralReader reader;
+            Require(reader.Resolve(joined.folder,14).area>0,"restored integral not available");
+        }
+    }
+    std::cout<<"PASS: four consecutive checkpoint restores without repeated orientations\n";
+}
+static void CheckWideLevel(const std::string& path,const std::string& binary,bool cv){
+    ArgPP args;RunConfig config;config.useGpu=false;
+    const auto init=[&](Engine& e,const std::string& folder){
+        ConfigureUnion(e,folder,binary,cv);
+        e.nonconvexGeometry=e.local=e.incremental=e.angularCache=true;
+        e.kernel.pipeline=false;e.depthSharing=false;e.executionPhase="evaluating";
+        e.hostBudgetMb=2048;e.orientationBlock=2048;
+        e.theta.clear();for(int k=0;k<=64;++k)e.theta.push_back(180.*k/64);
+        WriteGrid(e.root+"/requested_theta.csv",e.theta);
+        if(cv)WriteGrid(e.MeanReferenceGrid(),e.theta);
+    };
+    const std::string root=path+"/shared";
+    Engine begin(args,config);init(begin,root);
+    const int depth=14;
+    if(!begin.LevelHalfEnabled(depth))return;
+    begin.collecting=true;
+    begin.DirectStage(256,begin.seeds.data(),1,depth,begin.theta);
+    begin.collecting=false;
+    const auto level=begin.pendingJobs.at(0);
+    const auto command=begin.pendingCommands.at(0);
+    auto wide=level;wide.phi=begin.phi=32;wide.inputAngles.resize(1024);
+    begin.workerPolicy="persistent";
+    Require(begin.WideLevelRequest(wide,command),"wide checkpoint window rejected");
+    auto bad=command;bad.push_back("--sobol-offset");bad.push_back("64");
+    Require(!begin.WideLevelRequest(wide,bad),"shifted wide level admitted");
+    bad=command;*std::next(std::find(bad.begin(),bad.end(),"--cutoff-profile"))="fast";
+    Require(!begin.WideLevelRequest(wide,bad),"pruned wide level admitted");
+    wide.inputAngles.resize(1023);
+    Require(!begin.WideLevelRequest(wide,command),"small grid split into checkpoint windows");
+    begin.phi=level.phi;begin.workerPolicy="process";
+    // Keep the physical test affordable by using the same execution path
+    // on 65 angles. Stop after three real workers, then reopen the index.
+    std::vector<Job> parts;
+    std::vector<std::vector<std::string>> cmds;
+    for(int q=0;q<3;++q){
+        parts.push_back(begin.WidePart(level,64,q*64));
+        Directory(parts.back().folder);
+        cmds.push_back(begin.WidePartCommand(parts.back(),command));
+    }
+    begin.ExecutePrepared(parts,cmds,{0,1,2});
+    Engine resume(args,config);init(resume,root);resume.WarmCache();
+    Require(resume.cache.size()==3,"missing raw windows on recovery");
+    for(const auto& part:parts)Require(!resume.SameSampling(part,64,level.seed,depth,part.offset),"raw window leaked");
+    const auto result=resume.ExecuteWideLevel(level,command);
+    Require(resume.cache.size()==7&&result.assembled,"missing unpruned level");
+    Engine direct(args,config);init(direct,path+"/reference");direct.productivePadding=false;
+    const auto ref=direct.DirectStage(256,direct.seeds.data(),1,depth,direct.theta);
+    // The raw worker prints theta after a degrees/radians round trip.
+    // The assembled job prints the original input grid.
+    CompareWindow(result,ref.front(),1e-12);
+    const auto half=direct.DirectStage(128,direct.seeds.data(),1,depth,direct.theta);
+    Engine warm(args,config);init(warm,root);warm.WarmCache();warm.forbidNativeWork=true;
+    const auto replay=warm.DirectStage(256,warm.seeds.data(),1,depth,warm.theta);
+    CompareWindow(replay.front(),ref.front(),1e-12);
+    Require(warm.cache.size()==7,"premature half-level publication");
+    warm.UseLevelHalves(128,depth,warm.theta);
+    Require(warm.cache.size()==8,"missing half-level promotion");
+    const auto used=warm.Stage(128,warm.seeds.data(),1,depth,warm.theta);
+    CompareWindow(used.front(),half.front(),1e-12);
+    const auto& left=warm.cache.at(warm.WidePart(level,128,0).identity);
+    auto right=warm.Materialize(warm.cache.at(warm.WidePart(level,128,128).identity));
+    auto corrupted=right;corrupted.weightHash="changed";
+    bool rejected=false;
+    try{warm.WideLevelSourceHash(level,{level,{{&left}},command,0},&corrupted,nullptr);}
+    catch(const std::exception&){rejected=true;}
+    Require(rejected,"changed control weights promoted into a production level");
+    Job off=warm.WidePart(level,64,0);off.identity="other";off.folder=root+"/jobs/cother";
+    const auto exact=warm.CutoffWindowSource(off,64,warm.WidePartCommand(off,command));
+    Require(exact&&exact.parts.front()->identity==parts.front().identity,"first quarter unavailable to subsequent off leg");
+    std::cout<<"PASS: checkpoint windows, half promotion, unpruned correction and integrals cv="<<cv<<'\n';
+}
 static void CheckLevelHalf(const std::string& path,const std::string& binary,bool cv,bool pack){
     ArgPP args;RunConfig config;config.useGpu=false;
     const auto init=[&](Engine& e,const std::string& folder){
@@ -660,6 +775,14 @@ int main(int argc,char** argv){
                 CheckLevelHalf(std::string(argv[2])+"/"+Number(cv)+Number(pack),argv[3],cv,pack);
             return 0;
         }
+        if(argc==4&&std::string(argv[1])=="--wide-level"){
+            for(bool cv:{false,true})CheckWideLevel(std::string(argv[2])+"/"+Number(cv),argv[3],cv);
+            return 0;
+        }
+        if(argc==4&&std::string(argv[1])=="--wide-recovery"){
+            CheckWideRecovery(argv[2],argv[3]);
+            return 0;
+        }
         if(argc==4&&std::string(argv[1])=="--seed-grids"){
             for(bool cv:{false,true})CheckSeedGrids(std::string(argv[2])+"/"+Number(cv),argv[3],cv);
             return 0;
@@ -674,9 +797,12 @@ int main(int argc,char** argv){
         for(bool cv:{false,true})
             CheckMixedPrefixes(std::string(argv[1])+"/mixed"+Number(cv),argv[2],cv,true);
         CheckPrefixCompanion(std::string(argv[1])+"/companion",argv[2],true);
+        CheckWideRecovery(std::string(argv[1])+"/wide-recovery",argv[2]);
         CheckSliceGuards(std::string(argv[1])+"/guards",argv[2]);
-        for(bool cv:{false,true})
+        for(bool cv:{false,true}){
             CheckLevelHalf(std::string(argv[1])+"/halves"+Number(cv),argv[2],cv,cv);
+            CheckWideLevel(std::string(argv[1])+"/wide"+Number(cv),argv[2],cv);
+        }
         for(bool cv:{false,true})
             CheckSeedGrids(std::string(argv[1])+"/seeds"+Number(cv),argv[2],cv);
         for(bool cv:{false,true})for(int stop:{0,1,2,3})

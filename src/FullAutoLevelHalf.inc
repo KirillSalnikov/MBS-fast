@@ -62,15 +62,22 @@ void UseLevelHalves(int n,int depth,const std::vector<double>& x){
         if(missing.empty())continue;
         for(const auto& hit:SamplingCandidates(2*n,seed,depth)){
             const auto& j=*hit.second;
-            if(j.assembled||j.pairedDepth||!SameSampling(j,2*n,seed,depth)||
+            if(j.pairedDepth||!SameSampling(j,2*n,seed,depth)||
                j.folder!=root+"/jobs/j"+j.identity||j.inputAngles.size()<64)continue;
             bool needed=false;
             MatchingAngularRows(j.inputAngles,x,[&](size_t k){needed|=missing.count(j.inputAngles[k])!=0;});
             if(!needed)continue;
             const auto stem=j.folder+"/result/result_prefix128";
-            if(!Exists(stem+".dat"))continue;
+            if(!j.assembled&&!Exists(stem+".dat"))continue;
             const auto wf=WriteWeights(j.inputAngles);
             if(j.weightHash!=Hash(wf.empty()?"":Read(wf)))continue;
+            if(j.assembled){
+                if(!PromoteWideHalf(j))continue;
+                ++views;
+                MatchingAngularRows(j.inputAngles,x,[&](size_t k){rows+=missing.erase(j.inputAngles[k]);});
+                if(missing.empty())break;
+                continue;
+            }
             std::set<std::string> seen;ValidateStoredJob(j.folder,seen);
             const auto manifest=Read(j.folder+"/integral_outputs.fnv");
             for(const char* ext:{".dat","_integrals.tsv","_analytic_facets.tsv"}){

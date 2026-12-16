@@ -252,8 +252,11 @@ void ExecutePersistent(std::vector<Job>& result,std::vector<std::vector<std::str
                     +",\"chunk_cap\":"+Number(j.dispatchChunk)+",\"same_sampling\":true}");
                 NativeReturned(j);j.pid=-1;j.seconds=Seconds()-begun[index];slotJob[slot]=-1;RemovePath(j.folder+"/worker.pid");
                 if(memoryMode&&workerPolicy=="process")services[slot].reset();
-                // Feed the GPU before CPU validation and durable checkpoint I/O.
-                if(next<todo.size())launch(slot,todo[next++]);
+                // Feed the GPU before validation and checkpoint I/O, except
+                // for a requested single-worker handoff. A speculative next
+                // job would be discarded and could delay closing the worker.
+                if(next<todo.size()&&(slots!=1||!CheckpointYieldRequested()))
+                    launch(slot,todo[next++]);
                 return true;
         },[&](size_t index){
             DevTimeline::Mark("c_commit_begin");
@@ -261,6 +264,8 @@ void ExecutePersistent(std::vector<Job>& result,std::vector<std::vector<std::str
             DevTimeline::Mark("c_commit_end");
             checkpointSeconds+=committedSeconds;NativeCommitted(result[index],committedSeconds);
             MaybeMemoryCheckpoint();
+            // The operator may have withdrawn the request during validation.
+            if(slots==1&&slotJob[0]<0&&next<todo.size())launch(0,todo[next++]);
             if(onComplete){const double callbackBegin=Seconds();onComplete(index);callbackSeconds+=Seconds()-callbackBegin;}
         });
         indexWrites.Commit();

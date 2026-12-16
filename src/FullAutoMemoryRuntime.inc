@@ -247,11 +247,13 @@ void ExportMemoryPublic(bool force=false){
     // readers; never overwrite a directory an old pointer still describes.
     PruneMemoryMatrixGenerations(publishedFolder,previousFolder);
 }
+// This marker belongs to the scheduler, outside the in-memory file namespace.
+bool CheckpointYieldRequested()const{
+    return memoryMode&&checkpointInterval>0&&::access((root+"/yield_after_checkpoint").c_str(),F_OK)==0;
+}
 void MaybeMemoryCheckpoint(bool force=false){
     if(!memoryMode||checkpointInterval<=0)return;
-    // A queue can ask for the next safe handoff. This marker belongs to
-    // the scheduler, outside the in-memory file namespace and run identity.
-    const bool yield=!force && ::access((root+"/yield_after_checkpoint").c_str(),F_OK)==0;
+    const bool yield=!force&&CheckpointYieldRequested();
     if(!force&&!yield&&Seconds()-memoryCheckpointAt<checkpointInterval)return;
     // Called only on the controller thread between complete transactions.
     // A dispatched worker may still be running; its unfinished request has no

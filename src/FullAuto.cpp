@@ -2304,7 +2304,10 @@ struct Engine {
     }
     #include "FullAutoCutoffCorrection.inc"
     #include "FullAutoLevelHalf.inc"
+    #include "FullAutoWideLevel.inc"
     void ExecutePrepared(std::vector<Job>& result,std::vector<std::vector<std::string>>& commands,const std::vector<size_t>& todo,const std::function<void(size_t)>& onComplete={}){
+        if(balancedCorrection&&!correctionExecuting&&memoryMode&&checkpointInterval>0&&
+           ExecuteWideLevels(result,commands,todo,onComplete))return;
         if(balancedCorrection&&!correctionExecuting&&ExecuteCorrected(result,commands,todo,onComplete))return;
         if(forbidNativeWork&&!todo.empty()){
             const auto& job=result[todo.front()];

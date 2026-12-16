@@ -334,7 +334,8 @@ void PlanCutoffGrowth(std::vector<Job>& jobs,std::vector<std::vector<std::string
     launch.swap(pending);
     if(savedSamples)Log("cutoff_child_growth","{\"exact_windows_reused\":"+Number(aliases)+",\"half_windows_reused\":"+Number(growth.size()-quarters)+",\"quarter_windows_reused\":"+Number(quarters)+",\"saved_native_orientations\":"+Number(savedSamples)+"}");
 }
-Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarter=nullptr){
+Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarter=nullptr,
+                       const Job* unprunedLevel=nullptr){
     Job j=g.target;
     // A null suffix is a projection of a whole source onto fewer directions.
     // Both depths and the integral provenance then refer to that same source.
@@ -342,15 +343,16 @@ Job CommitCutoffGrowth(const CutoffGrowth& g,const Job* suffix,const Job* quarte
     const auto& parts=g.prefix.parts;
     Require(!parts.empty()&&(parts.size()==1||!j.pairedDepth),"incomplete or paired cutoff union");
     const auto& prefix=*parts.front();
+    const auto sourceHash=unprunedLevel?WideLevelSourceHash(*unprunedLevel,g,suffix,quarter):j.executionHash;
     for(const Job* p:parts)
         Require(p->hasControls==j.hasControls&&p->pairedDepth==j.pairedDepth&&p->offset==j.offset&&
-                p->seed==j.seed&&p->depth==j.depth&&p->executionHash==j.executionHash&&
+                p->seed==j.seed&&p->depth==j.depth&&p->executionHash==sourceHash&&
                 (p->count==(extend?prefix.count:j.count)||(extend&&!j.pairedDepth&&
                     p->count==(quarter?j.count/2:j.count)&&CanGrowCutoffQuarter(j,g.command))),
                 "incompatible native cutoff prefix");
     auto checkWindow=[&](const Job& part,int n){
         Require(n>0&&part.count==n&&part.offset==j.offset+n&&part.depth==j.depth&&
-                part.pairedDepth==j.pairedDepth&&part.seed==j.seed&&part.executionHash==j.executionHash&&
+                part.pairedDepth==j.pairedDepth&&part.seed==j.seed&&part.executionHash==sourceHash&&
                 part.hasControls==j.hasControls,"incompatible native cutoff suffix");
         if(part.inputAngles!=j.inputAngles){
             Require(ShareCutoffSlices()&&IsCutoffSlice(part)&&part.phi==j.phi&&part.block==j.block&&
