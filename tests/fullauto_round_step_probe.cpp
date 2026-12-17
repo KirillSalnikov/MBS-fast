@@ -548,7 +548,23 @@ void CorrectionTracePacking(const std::string& root){
     }
 }
 void SuffixEnvelopePacking(const std::string& root){
-    for(int test=0;test<=24;++test){
+    for(size_t capacity=0;capacity<=64;++capacity){
+        for(size_t limit=0;limit<=64;++limit){
+            std::set<size_t> seen;
+            size_t quoted=0;
+            const size_t accepted=FittingSuffixRows(capacity,[&](size_t k){
+                Require(k>=4 && k<=capacity && (!seen.empty()||k==capacity) &&
+                        seen.insert(k).second,"invalid or duplicate suffix quote");
+                if(k>limit)return false;
+                quoted=k;
+                return true;
+            });
+            const size_t expected=std::min(capacity,limit);
+            Require(accepted==(expected<4?0:expected)&&accepted==quoted&&seen.size()<=7,
+                    "lost a smaller admissible suffix after a rejected full-width quote");
+        }
+    }
+    for(int test=0;test<=32;++test){
         ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root+"/"+Number(test));
         e.coherent=e.automaticJoinedRosette=e.productivePadding=e.kernel.pipeline=e.nonconvexGeometry=true;
         e.controls=e.sharedMeans=e.balancedCorrection=e.extendCutoffChild=e.pricedSubround=true;
@@ -565,6 +581,7 @@ void SuffixEnvelopePacking(const std::string& root){
                 if(offset){
                     const bool large=x.size()>2;
                     j.seconds=j.traceSeconds=j.processingSeconds=.05*n*(test==5&&large?1.5:
+                        test==30&&large&&recipe==o?1.8:test==31&&large&&recipe==o?2.1:
                         test==22&&recipe==o?20.:1.);
                     j.preparedWaitSeconds=((test==6&&!large)||(test==7&&large&&recipe==b)||
                                            (test>=21&&large&&recipe==o)?.01:.90)*j.seconds;
@@ -575,6 +592,7 @@ void SuffixEnvelopePacking(const std::string& root){
             };
             const bool last=seed==e.seeds.back();
             store(4096,h,e.theta);store(4096,f,e.theta);
+            if(test>=25&&(test!=26||!last))store(512,h,e.theta);
             if(test!=1||!last)store(512,b,e.theta);
             if(test!=2||!last)store(64,o,e.theta);
             if(test!=3||!last)store(1024,f,e.theta);
@@ -594,6 +612,7 @@ void SuffixEnvelopePacking(const std::string& root){
         if(test==14)e.extendCutoffChild=false;
         if(test==23)e.maxTheta=5;
         if(test==24)e.maxTheta=7;
+        if(test==29)e.depthSharing=true;
         AdditionalWork timing(e,e.seeds.data());
         std::vector<size_t> ids;
         std::vector<std::pair<double,std::vector<size_t>>> rank;
@@ -605,6 +624,8 @@ void SuffixEnvelopePacking(const std::string& root){
             else rank.push_back({1./i,{i}});
         }
         initial[1][5]=512;
+        if(test>=25&&test<=29)initial[1][0]=test==27?8192:test==28?128:512;
+        if(test==32)initial[1][0]=initial[1][1]=512;
         const std::set<size_t> coupled={2};
         auto quote=[&](const Budgets& counts){
             std::vector<double> x;for(size_t i:ids)if(counts[0][i]==8192)x.push_back(e.theta[i]);
@@ -622,9 +643,12 @@ void SuffixEnvelopePacking(const std::string& root){
         if(test==20)price.seconds*=.50;
         const auto out=FillMeasuredSuffix(e,timing,current,required,required,current,{14,16},ids,rank,
             coupled,selected,price,quote);
-        if(!test||test==19||test==21||test==24){
+        if(!test||test==19||test==21||test==24||test==25||test==30||test==32){
             Require(out.count==8192&&out.anchors==2&&out.rows.size()==(test==24?5u:10u)&&out.envelope>0.&&
+                    out.attemptedRows==out.rows.size()&&
                     out.envelope<=out.reserved&&out.ordinary>0.,"suffix not bounded by the reserved cost");
+            Require(out.unchangedUpperAnchors==(test==32?2u:test==25?1u:0u),
+                    "lost track of independently scheduled depth checks");
             Require(selected[0][2]==4096&&selected[0][5]==4096&&selected[1]==initial[1]&&
                     (test!=19||selected[0][3]==4096),"replaced a coupled, partial or upper suffix");
             CheckBounds(current,required, Budgets{selected.front(),current.back()});

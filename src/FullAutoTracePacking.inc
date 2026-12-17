@@ -879,9 +879,23 @@ MeasuredTraceFill RefitBaseTraces(Engine& e,AdditionalWork& work,
 struct SuffixFill {
     std::vector<size_t> rows;
     int count=0;
-    size_t anchors=0;
+    size_t anchors=0,unchangedUpperAnchors=0,attemptedRows=0;
     double reserved=0.,envelope=0.,ordinary=0.;
 };
+// Try the entire ranked prefix first. Every accepted size has been
+// measured and priced explicitly, even if the estimates are not monotone.
+template<class Fits>
+size_t FittingSuffixRows(size_t capacity,const Fits& fits){
+    if(capacity<4)return 0;
+    if(fits(capacity))return capacity;
+    size_t accepted=3,upper=capacity;
+    while(accepted+1<upper){
+        const size_t take=accepted+(upper-accepted)/2;
+        if(fits(take))accepted=take;
+        else upper=take;
+    }
+    return accepted>3?accepted:0;
+}
 template<class Quote>
 SuffixFill FillMeasuredSuffix(Engine& e,AdditionalWork& work,
         const Budgets& current,const Budgets& wanted,const Budgets& required,
@@ -909,16 +923,27 @@ SuffixFill FillMeasuredSuffix(Engine& e,AdditionalWork& work,
                       work.ObservedSuffixWidth(depth,n,width),work.PairedTraceWidth(depth,n,width)})});
         while(cap>=width+4&&!work.SuffixEnvelope(depth,n,width,cap))--cap;
         if(cap<width+4)continue;
-        auto ready=[&](size_t id){
-            for(size_t l=1;l<current.size();++l)if(selected[l][id]!=current[l][id])return false;
+        size_t unchangedUpper=0;
+        auto ready=[&](size_t id,bool anchor){
             const double x=e.theta[id];
+            // A previously admitted correction at depth+2 uses *its own*
+            // lower request. The anchor stays in both groups. Only let it
+            // authorize a wider base trace when that lower request is
+            // already complete on every seed. New rows must still be
+            // independent. ShareCutoffSlices excludes paired depths.
+            for(size_t l=1;l<current.size();++l)if(selected[l][id]!=current[l][id]){
+                const int upper=selected[l][id];
+                if(!anchor||l!=1||upper<=current[l][id]||upper>current[0][id]||
+                   !work.HasBasePrefix(depth,upper,x,false))return false;
+                ++unchangedUpper;
+            }
             const int r=residual[0][id];
             return 2LL*current[0][id]==n&&r>0&&r<=current[0][id]&&
                 work.FreshTraceRow(depth,n,x)&&!work.HasStartedTrace(depth,n,x)&&
                 work.HasBasePrefix(depth,n/2,x,true)&&work.HasBasePrefix(depth,r,x,false)&&
                 work.HasStagedSuffixInputs(depth,n,{x});
         };
-        if(!std::all_of(item.second.begin(),item.second.end(),ready))continue;
+        if(!std::all_of(item.second.begin(),item.second.end(),[&](size_t id){return ready(id,true);}))continue;
         std::vector<double> angles;
         for(size_t id:item.second)angles.push_back(e.theta[id]);
         auto isolated=[&](){
@@ -938,16 +963,32 @@ SuffixFill FillMeasuredSuffix(Engine& e,AdditionalWork& work,
             if(required[0][id]!=n||wanted[0][id]<n||selected[0][id]!=current[0][id]||
                coupled.count(id)||!visited.insert(id).second)continue;
             if(visited.size()>128)break;
-            if(ready(id))extra.push_back(id);
+            if(ready(id,false))extra.push_back(id);
             if(extra.size()+width>=cap)break;
         }
         if(extra.size()<4)continue;
-        const double estimate=work.SuffixEnvelope(depth,n,width,width+extra.size());
-        if(!(estimate>0.)||estimate>narrow.seconds)continue;
+        // The widest observed grid may exceed the ordinary price cap by
+        // a single direction. Search only prefixes of the error ranking.
+        // Each candidate still needs its own complete three-leg estimate.
+        // Only the final candidate is quoted against the rest of the round.
+        const size_t attempted=extra.size();
+        WorkForecast wide;
+        double estimate=0.;
+        const size_t accepted=FittingSuffixRows(attempted,[&](size_t take){
+            const double cost=work.SuffixEnvelope(depth,n,width,width+take);
+            if(!(cost>0.&&cost<=narrow.seconds))return false;
+            angles.clear();
+            for(size_t id:item.second)angles.push_back(e.theta[id]);
+            for(size_t k=0;k<take;++k)angles.push_back(e.theta[extra[k]]);
+            const auto forecast=isolated();
+            if(!complete(forecast)||forecast.seconds>1.6*narrow.seconds)return false;
+            estimate=cost;wide=forecast;
+            return true;
+        });
+        if(!accepted)continue;
+        extra.resize(accepted);
         auto trial=selected;
-        for(size_t id:extra){trial[0][id]=n;angles.push_back(e.theta[id]);}
-        const auto wide=isolated();
-        if(!complete(wide)||wide.seconds>1.6*narrow.seconds)continue;
+        for(size_t id:extra)trial[0][id]=n;
         const auto combined=quote(trial);
         // The entire delta must come from the single isolated leaf. All
         // remaining jobs retain their existing price and reuse receipts.
@@ -959,6 +1000,7 @@ SuffixFill FillMeasuredSuffix(Engine& e,AdditionalWork& work,
         selected.swap(trial);
         SuffixFill out;
         out.rows=std::move(extra);out.count=n;out.anchors=width;
+        out.unchangedUpperAnchors=unchangedUpper;out.attemptedRows=attempted;
         out.reserved=narrow.seconds;out.envelope=estimate;out.ordinary=wide.seconds;
         return out;
     }

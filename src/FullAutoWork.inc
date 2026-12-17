@@ -922,7 +922,15 @@ public:
                 }
                 slowest=std::max(slowest,time);
                 if(item.first<width)continue;
-                if(!narrowRate||time<.67*narrowRate||slowest>1.40*narrowRate)return false;
+                if(!narrowRate||time<.67*narrowRate)return false;
+                // The short unpruned correction can saturate at a few
+                // angles. Price its full worst-case time even if it is
+                // slower than the narrow packet. The 15% leg cap and the
+                // unchanged all-leg bound below must still hold.
+                if(slowest>1.40*narrowRate){
+                    if(role!=2||slowest>2.*narrowRate)return false;
+                    busy=true;
+                }
                 if(busy)busyOff=slowest;
                 base+=narrowRate;wide+=slowest;return true;
             }
