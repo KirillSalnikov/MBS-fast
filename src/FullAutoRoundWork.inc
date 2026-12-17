@@ -9,6 +9,7 @@ struct RoundOutputPriority {double error;std::vector<size_t> nodes;};
 long long PrefixMinimumCount(const Engine&,size_t,size_t);
 #include "FullAutoMandatoryPacket.inc"
 #include "FullAutoTracePacking.inc"
+#include "FullAutoColumnTrace.inc"
 void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budgets& proposed,
         const std::vector<int>& depths,const std::vector<size_t>& ids,const Statistics& stats,
         const std::vector<size_t>& knots={},const std::vector<std::vector<size_t>>& cohorts={},const Budgets* residualCounts=nullptr,
@@ -78,7 +79,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         for(size_t id:ids){
             for(size_t l=0;l<current.size();++l)if(proposed[l][id]>current[l][id]){++growing;break;}
         }
-        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v22\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
+        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v23\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
             +",\"producer_team_jobs\":"+Number(original.teamJobs)
             +",\"production_depth_pairs_cached\":"+Number(original.reusedDepthPairs)
@@ -509,6 +510,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
     }
     BaseTraceFill fill;OutputTraceFill outputFill;IntermediateTraceFill middle;
     MeasuredTraceFill refit;CorrectionTraceFill correction;SuffixFill suffix;
+    ColumnPacket column;
     bool pricedStencilShortened=false;
     size_t repackedBaseRows=0,preservedMixedRows=0;double previousBaseSeconds=0.;
     if(accepted&&requiredPrefixes&&!separatePhi&&cohorts.empty()&&
@@ -593,7 +595,10 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
            !middle.rows&&matchTeam)
             suffix=FillMeasuredSuffix(e,work,current,wanted,*requiredPrefixes,*residualCounts,
                 depths,ids,rank,coupled,selected,forecast,quote);
-        active+=fill.rows+outputFill.cohorts+middle.rows+correction.cohorts+suffix.rows.size();
+        if(residualCounts&&!knots.empty()&&e.packColumnSuffix)
+            column=PackColumnTrace(e,work,current,wanted,*requiredPrefixes,*residualCounts,
+                depths,ids,rank,selected,forecast,quote,budget);
+        active+=fill.rows+outputFill.cohorts+middle.rows+correction.cohorts+suffix.rows.size()+column.rows.size();
     }
     if(accepted)proposed=selected;
     size_t growing=0;for(size_t id:ids){bool grows=false;for(size_t l=0;l<current.size();++l)grows=grows||proposed[l][id]>current[l][id];growing+=grows;}
@@ -606,7 +611,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             e.unknownRound.workerSeconds=e.nativeWorkerSeconds;e.unknownRound.nativeBlocks=e.nativeCommitted;
         }
     }
-    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v22\",\"applied\":"+std::string(accepted?"true":"false")
+    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v23\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
@@ -654,6 +659,15 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"measured_suffix_before_seconds\":"+Number(refit.before)
         +",\"measured_suffix_after_seconds\":"+Number(refit.after)
         +",\"measured_suffix_apart_seconds\":"+Number(refit.apart)
+        +",\"column_packet_start\":"+Number(column.start)
+        +",\"column_packet_anchors\":"+Number(column.anchors)
+        +",\"column_packet_added_rows\":"+Number(column.rows.size())
+        +",\"column_packet_added_theta_ids\":"+OutputTraceFill::FormatIds(column.rows)
+        +",\"column_packet_measured_width\":"+Number(column.measured)
+        +",\"column_packet_limit\":"+Number(column.limit)
+        +",\"column_packet_prior_seconds\":"+Number(column.before)
+        +",\"column_packet_linear_seconds\":"+Number(column.linear)
+        +",\"column_packet_estimated_seconds\":"+Number(column.predicted)
         +",\"suffix_envelope_count\":"+Number(suffix.count)
         +",\"suffix_envelope_anchors\":"+Number(suffix.anchors)
         +",\"suffix_envelope_anchors_with_correction\":"+Number(suffix.unchangedUpperAnchors)

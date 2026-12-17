@@ -1192,7 +1192,7 @@ struct Engine {
     std::string controlPolicy="auto";int thetaAuditCount=0;
     bool extendCutoffChild=false,reuseCutoffDepth=false,shareMiddleDepth=false;
     bool phiScoreFloor=false,unknownRoundFeedback=false,pricedSubround=false;
-    bool costedInterpolationKnots=false;
+    bool costedInterpolationKnots=false,packColumnSuffix=false;
 
     static bool PlanningOption(const char* name,bool fallback){
         const char* mode=std::getenv(name);
@@ -1202,6 +1202,8 @@ struct Engine {
         return value=="1";
     }
     void ConfigurePlanning(bool defaults){
+        packColumnSuffix=PlanningOption("MBS_FULLAUTO_PACK_COLUMN_SUFFIX",defaults)&&
+            config.useGpu&&coherent&&!go&&!nonconvexGeometry&&args.IsCatched("p")&&args.GetIntValue("p")==1;
         productivePadding=PlanningOption("MBS_FULLAUTO_PRODUCTIVE_PADDING",false)&&config.useGpu
             &&nonconvexGeometry&&coherent&&!go&&angularCache;
         extendCutoffChild=PlanningOption("MBS_FULLAUTO_EMBEDDED_PREFIX_GROWTH",defaults)&&coherent&&!go&&incremental&&angularCache;

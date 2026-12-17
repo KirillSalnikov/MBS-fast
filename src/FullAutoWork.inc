@@ -29,6 +29,7 @@ struct WorkForecast {
         return out;
     }
 };
+#include "FullAutoColumnRates.inc"
 class AdditionalWork {
     Engine& e;std::array<unsigned,8> seeds;bool ignoreCoverage,productionOnly,uniformPhi;
     // Repeated physical commands at two packet widths can bound the GPU
@@ -177,10 +178,70 @@ class AdditionalWork {
     using Depth=std::tuple<int,int,int>;
     using Slot=std::array<uint64_t,5>; // N, offset, depth, paired depth, seed
     std::map<Depth,Profile> profiles;
-    struct Coverage {std::vector<const Job*> candidates;std::unique_ptr<double[]> angles;size_t size=0;bool indexed=false;};
+    ColumnRates columnRates;
+    struct Coverage {
+        std::vector<const Job*> candidates;
+        std::unique_ptr<double[]> angles;
+        size_t size=0;bool indexed=false;
+        std::unique_ptr<unsigned char[]> owner;
+        const unsigned char* bits=nullptr;
+    };
     struct CoverageBudget {size_t bytes=0,limit;explicit CoverageBudget(size_t maximum):limit(maximum){}};
     std::shared_ptr<CoverageBudget> coverageBudget;
     std::map<Slot,Coverage> coverage;
+    // A long convex run can have thousands of identical, dense sampling
+    // grids. Keep one exact coordinate dictionary and reuse byte-identical
+    // masks across the eight seeds. No approximate grid lookup is permitted.
+    std::unique_ptr<double[]> coverageCoordinates;
+    size_t coordinateCount=0,lastCoordinate=0;
+    size_t Coordinate(double angle){
+        if(lastCoordinate<coordinateCount&&coverageCoordinates[lastCoordinate]==angle)return lastCoordinate;
+        const auto first=coverageCoordinates.get();
+        const auto p=std::lower_bound(first,first+coordinateCount,angle);
+        lastCoordinate=p!=first+coordinateCount&&*p==angle?size_t(p-first):coordinateCount;
+        return lastCoordinate;
+    }
+    bool GridCoverage(Coverage& value,Slot key,size_t available,size_t raw,bool fits){
+        if(e.nonconvexGeometry||!e.config.useGpu||!e.incremental||key[0]<4096||
+           key[0]!=uint64_t(e.orientationBlock)||value.candidates.empty())return false;
+        const size_t count=coordinateCount?coordinateCount:e.theta.size();
+        if(count<256||count>coverageBudget->limit/sizeof(double))return false;
+        const size_t bytes=(count+7)/8;
+        if((fits&&bytes>=raw*sizeof(double))||bytes>available)return false;
+        if(!coordinateCount){
+            if(count>(available-bytes)/sizeof(double)||!std::is_sorted(e.theta.begin(),e.theta.end())||
+               std::adjacent_find(e.theta.begin(),e.theta.end())!=e.theta.end()||
+               !std::all_of(e.theta.begin(),e.theta.end(),[](double x){return std::isfinite(x);}))return false;
+            coverageCoordinates.reset(new double[count]);
+            std::copy(e.theta.begin(),e.theta.end(),coverageCoordinates.get());
+            coordinateCount=count;coverageBudget->bytes+=count*sizeof(double);
+        }
+        std::unique_ptr<unsigned char[]> bits(new unsigned char[bytes]());
+        const double* first=coverageCoordinates.get();
+        for(const auto* j:value.candidates){
+            const double* at=first;
+            for(double angle:j->inputAngles){
+                if(at==first+count||*at!=angle){
+                    at=std::lower_bound(at,first+count,angle);
+                    if(at==first+count||*at!=angle)return false;
+                }
+                const size_t index=at++-first;
+                bits[index/8]|=static_cast<unsigned char>(1u<<(index%8));
+            }
+        }
+        // All slots in the map live until this forecaster is destroyed.
+        // Point to the first seed only after comparing every bit.
+        key[4]=seeds[0];
+        const auto peer=coverage.find(key);
+        if(peer!=coverage.end()&&peer->second.bits&&
+           std::equal(bits.get(),bits.get()+bytes,peer->second.bits))value.bits=peer->second.bits;
+        else{
+            value.owner=std::move(bits);value.bits=value.owner.get();
+            coverageBudget->bytes+=bytes;
+        }
+        std::vector<const Job*>().swap(value.candidates);
+        return true;
+    }
     struct RequestLess {
         bool operator()(const std::vector<Engine::WorkRequest>& a,const std::vector<Engine::WorkRequest>& b)const{
             for(size_t i=0;i<std::min(a.size(),b.size());++i){
@@ -380,9 +441,10 @@ class AdditionalWork {
             // Prebound the unmerged input, including duplicates, before any
             // angle allocation. A full budget retains the original exact
             // candidate lookup; neither case changes saved-work coverage.
-            const bool compact=forecastChildren&&(!fits||rawAngles>std::max(size_t(512),e.theta.size()/2))&&
-                CompactCoverage(value,coverageBudget->limit-coverageBudget->bytes);
-            if(fits&&!compact){
+            const bool compact=GridCoverage(value,key,coverageBudget->limit-coverageBudget->bytes,rawAngles,fits)||
+                (forecastChildren&&(!fits||rawAngles>std::max(size_t(512),e.theta.size()/2))&&
+                 CompactCoverage(value,coverageBudget->limit-coverageBudget->bytes));
+            if(fits&&!compact&&rawAngles<=(coverageBudget->limit-coverageBudget->bytes)/sizeof(double)){
                 if(rawAngles){
                     value.angles.reset(new double[rawAngles]);double* next=value.angles.get();
                     for(const Job* job:value.candidates)next=std::copy(job->inputAngles.begin(),job->inputAngles.end(),next);
@@ -393,6 +455,10 @@ class AdditionalWork {
                 std::vector<const Job*>().swap(value.candidates);
             }
             found=coverage.emplace(key,std::move(value)).first;
+        }
+        if(found->second.bits){
+            const auto idx=Coordinate(angle);
+            return idx<coordinateCount&&(found->second.bits[idx/8]&(1u<<(idx%8)));
         }
         if(found->second.indexed)return found->second.size&&std::binary_search(found->second.angles.get(),found->second.angles.get()+found->second.size,angle);
         for(const Job* job:found->second.candidates)if(std::binary_search(job->inputAngles.begin(),job->inputAngles.end(),angle))return true;
@@ -430,6 +496,9 @@ public:
         std::copy(seedSet,seedSet+8,seeds.begin());const auto recipe=e.ExecutionHash();
         const auto balancedRecipe=Hash(recipe+(e.StagedCutoff()?" staged-fast-child-v1":" balanced-child-v1")),offRecipe=Hash(recipe+" off-child-v1");
         const auto stagedBalancedRecipe=Hash(recipe+" staged-balanced-child-v1");
+        const bool column=!ignoreSaved&&!uniform&&ColumnRates::Eligible(e)&&
+            std::equal(seeds.begin(),seeds.end(),e.seeds.begin());
+        const int columnTeam=column?ColumnRates::Team(e):0;
         const bool tracePacking=e.productivePadding&&(!e.controls||e.sharedMeans);
         const bool measureWidths=e.nonconvexGeometry&&e.config.useGpu&&e.coherent&&!e.go&&
             (!e.controls||tracePacking)&&e.gpus.size()==1;
@@ -446,6 +515,10 @@ public:
                 ||j.block!=e.kernel.block||j.pipeline!=e.kernel.pipeline||j.warp!=e.kernel.warp||j.mirrored!=e.mirror||j.hasControls!=e.controls)continue;
             if(j.seconds<=0||!std::isfinite(j.seconds))continue;
             auto& p=profiles[{j.depth,j.pairedDepth,role}];
+            if(column&&j.depth==e.target-4&&role){
+                const auto seed=std::find(seeds.begin(),seeds.end(),j.seed);
+                columnRates.Observe(j,role,e.workerThreads,columnTeam,seed-seeds.begin());
+            }
             if(matchTeam&&(!j.offset||j.offset==j.count)){
                 const auto seed=std::find(seeds.begin(),seeds.end(),j.seed);
                 if(seed!=seeds.end())p.team.Observe(j,e.dispatchThreads,seed-seeds.begin());
@@ -475,6 +548,7 @@ public:
         for(auto& item:profiles){auto& p=item.second;p.trace/=p.observations;p.diffraction/=p.observations;p.setup/=p.observations;p.overlap/=p.observations;}
     }
     size_t CoverageIndexBytes()const{return coverageBudget->bytes;}
+    ColumnRates::Limit ColumnOffer()const{return columnRates.Offer();}
     size_t CoverageIndexLimit()const{return coverageBudget->limit;}
     // The first corrected level contains F_512 - F_64 + O_64. The
     // unpruned O leg can saturate at much smaller widths than the fast

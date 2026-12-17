@@ -202,6 +202,102 @@ void NativePrefixCost(const std::string& root){
     }
     std::cout<<"PASS complete eight-seed native prefixes, bounded pricing and ordinary quotes\n";
 }
+void ExactGridCoverage(const std::string& root){
+    ArgPP a;RunConfig c;c.useGpu=true;Engine e(a,c);Init(e,root);
+    e.theta.clear();for(int i=0;i<513;++i)e.theta.push_back(150.+i/64.);
+    e.orientationBlock=4096;
+    const double theta=e.theta[256],neighbour=std::nextafter(theta,180.);
+    int number=0;
+    for(unsigned seed:e.seeds)for(int off:{0,4096}){
+        auto x=e.theta;
+        if(seed==e.seeds.back()&&off==4096)x.erase(x.begin()+256);
+        Job j;e.SetSampling(j,4096,seed,6,x,false);j.offset=off;j.assembled=true;
+        j.identity="mask"+Number(++number);j.folder=e.root+"/"+j.identity;e.CacheJob(j);
+    }
+    for(size_t bytes:{size_t(0),size_t(4168),size_t(65536),size_t(1)<<23}){
+        AdditionalWork w(e,e.seeds.data(),false,false,false,bytes);
+        Require(!w.MissingTraceMask(6,4096,theta)&&w.MissingTraceMask(6,4096,neighbour)==255,
+                "grid lookup rounded an absent coordinate");
+        if(bytes>4168)Require(w.CoverageIndexBytes()==513*sizeof(double)+65,"shared coverage duplicates equal masks");
+        Require(w.CompletePrefix(8192,6,0,theta)==4096&&w.CompletePrefix(8192,6,0,e.theta.back())==8192,
+                "last seed or non-byte-aligned end of grid was lost");
+        Require(w.CoverageIndexBytes()<=bytes,"coverage exceeded its shared byte ceiling");
+    }
+    auto other=e.theta;other[256]=neighbour;
+    for(unsigned seed:e.seeds){
+        Job j;e.SetSampling(j,4096,seed,8,other,false);j.assembled=true;
+        j.identity="mask"+Number(++number);j.folder=e.root+"/"+j.identity;e.CacheJob(j);
+    }
+    AdditionalWork w(e,e.seeds.data());
+    Require(!w.MissingTraceMask(8,4096,neighbour)&&w.MissingTraceMask(8,4096,theta)==255,
+            "a cached, off-grid angle was rounded or discarded");
+    std::cout<<"PASS exact dense coordinates, last seed, mask reuse, off-grid and bounded fallback\n";
+}
+void ColumnTracePacking(const std::string& root){
+    const int n=65536;
+    for(int test=0;test<16;++test){
+        ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+        e.gpus={"0"};e.target=18;e.maxCount=n*8;e.maxTheta=128;e.dispatchThreads=16;
+        e.depthSharing=e.kernel.pipeline=e.coherent=e.packColumnSuffix=e.extendCutoffChild=true;
+        e.controls=e.sharedMeans=e.balancedCorrection=true;e.orientationBlock=4096;
+        e.workQueuePolicy="on";e.cutoffPolicy="staged";e.selectedCutoff="off";e.phi=32;
+        e.executionRound=12;e.roundLimit=64;
+        if(test==1)e.packColumnSuffix=false;
+        if(test==2)e.nonconvexGeometry=true;
+        if(test==3)e.phi=64;
+        if(test==4)e.sharedMeans=false;
+        std::vector<size_t> ids;
+        std::vector<std::pair<double,std::vector<size_t>>> rank;
+        for(size_t i=0;i<e.theta.size();++i){ids.push_back(i);rank.push_back({2.-i*.01,{i}});}
+        Budgets current(3,std::vector<int>(ids.size(),256)),residual=current;
+        current[0].assign(ids.size(),n);
+        current[0].back()=residual[0].back()=2*n; // completed longer audit prefix
+        if(test==5)residual[0][1]=2*n;
+        auto selected=current,required=current;
+        selected[0][0]=selected[0][1]=2*n;
+        for(auto& c:required[0])c=2*n;
+        required[0][2]=n;
+        if(test==6)rank.push_back({0.,{3,4}});
+        int serial=0;
+        auto store=[&](Job& j){
+            j.identity="rate"+Number(++serial);j.folder=e.root+"/"+j.identity;e.CacheJob(j);};
+        for(unsigned seed:e.seeds)for(int width:{2,8})for(int i=1;i<=4;++i){
+            if(width==8&&test!=7&&test!=8)continue;
+            std::vector<double> x(e.theta.begin(),e.theta.begin()+width);
+            for(int leg=0;leg<4;++leg){
+                if(test==9&&seed==e.seeds.back()&&leg==3&&i==4)continue;
+                Job j;e.SetSampling(j,leg==0?4096:leg==1?512:64,seed,14,x,false);
+                j.offset=4096*i;j.preparationThreads=test==10?8:16;
+                j.executionHash=Hash(e.ExecutionHash()+(leg==0?" staged-fast-child-v1":
+                    leg==3?" off-child-v1":" staged-balanced-child-v1"));
+                j.seconds=j.processingSeconds=(width==8&&test==8)?1.:test==15?.16:.125;
+                j.traceSeconds=test==11?.01:.10;store(j);
+            }
+        }
+        if(test==12||test==13){
+            Job j;e.SetSampling(j,64,e.seeds.back(),14,{e.theta[test==12?0:3],e.theta.back()},false);
+            j.executionHash=Hash(e.ExecutionHash()+" off-child-v1");j.offset=n;store(j);
+        }
+        const auto initial=selected;AdditionalWork work(e,e.seeds.data());
+        const auto quote=[&](const Budgets& b){
+            WorkForecast q;size_t rows=0;for(size_t i=0;i+1<ids.size();++i)rows+=b[0][i]>n;
+            q.jobs=6+(rows?5*8*(n/4096):0)+(test==14&&rows>2);
+            q.seconds=10.+rows*40.;return q;};
+        auto fc=quote(selected);auto out=PackColumnTrace(e,work,current,required,required,residual,
+            {14,16,18},ids,rank,selected,fc,quote,test==15?20.:1800.);
+        const bool ok=test==0||test==6||test==7||test==13;
+        Require(out.rows.size()==(ok?(test==7?14u:6u):0u),"invalid column packet gate or width "+Number(test));
+        for(size_t id:out.rows)Require(initial[0][id]==n&&selected[0][id]==2*n,
+                                       "column schedule log disagrees with work");
+        Require(selected[0][2]==n&&selected[0][0]==2*n&&selected[0][1]==2*n&&
+                selected[1]==initial[1]&&selected[2]==initial[2]&&fc.jobs==quote(initial).jobs,
+                "column fill changed a mandatory row, an upper level, or the number of job groups");
+        if(test==6||test==13)Require(selected[0][3]==n,"coupled or partially started interval was resized");
+        if(!ok)Require(selected==initial,"rejected packet changed the original selection");
+        CheckBounds(initial,required,selected);
+    }
+    std::cout<<"PASS measured convex column packets, complete stages, active intervals and slower widths\n";
+}
 void CurrentProducerCost(const std::string& root){
     for(int test=0;test<11;++test){
         ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
@@ -2185,6 +2281,8 @@ int main(int argc,char** argv){try{
     ShortPacketPressure(root+"/short_pressure");
     WaitDrivenCohorts(root+"/wait_cohorts");
     NativePrefixCost(root+"/native-cost");
+    ExactGridCoverage(root+"/grid-coverage");
+    ColumnTracePacking(root+"/column-packets");
     CurrentProducerCost(root+"/team");
     MeasuredPacketCost(root+"/measured_packets");
     RequiredPacketRates(root+"/required_packets");
