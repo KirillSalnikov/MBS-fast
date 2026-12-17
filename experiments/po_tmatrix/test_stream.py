@@ -216,6 +216,27 @@ class DiskTest(unittest.TestCase):
                 packets.ByteSector(5, scratch=root, reserve=1 << 60)
             self.assertFalse(list(root.iterdir()))
 
+    def test_release_partial_pages_and_revisit(self):
+        rng = np.random.default_rng(42)
+        values = rng.integers(-160, 160, (38001, 2), dtype=np.int16)
+        pieces = [(0, 7001, []), (7001, 26000, []), (26000, 38001, [])]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(packets.ByteSector, "flush_bytes", 4096):
+            root = Path(tmp)
+            src = packets.ByteSector(len(values), scratch=root, prefix=7001)
+            config = packets.initialize(root, {}, 4, 0.001)
+            for q in (2, 0, 1):
+                a, b, _ = pieces[q]
+                for i in reversed(range(a, b, 2657)):
+                    src.put(q, i, values[i:min(b, i + 2657)])
+            packets.write_sector(root, (1, 0), config, src, pieces, levels=True, workers=2)
+            packets.verify_sector(root, (1, 0), config, pieces)
+            actual = (root / "s1p0.pkt").read_bytes()
+            expected = b"".join(
+                packets.encode_levels(values[a:b].copy().ravel())[0].tobytes()
+                for a, b, _ in pieces
+            )
+            self.assertEqual(actual, expected)
+
     def test_rolling_sector_write(self):
         pieces = [(0, 7, []), (7, 7, []), (7, 12, []), (12, 21, []), (21, 21, [])]
         data = np.arange(42, dtype=np.int32).reshape(-1, 2) * 55 - 450

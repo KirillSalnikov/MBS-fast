@@ -11,6 +11,7 @@ import mmap
 import os
 import shutil
 import tempfile
+import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -226,9 +227,14 @@ class ByteSector:
     nonempty escape run is needed; the codes already encode its positions.
     """
 
+    # Keep one-pass scratch traffic out of the working set on large runs.
+    flush_bytes = 2 << 30
+
     def __init__(self, count, *, scratch=None, reserve=0, prefix=0):
         self.split = count if scratch is None else prefix
         self.scratch_bytes = 2 * (count - self.split)
+        self.pending_bytes = 0
+        self.scratch_fd = None
         if self.scratch_bytes:
             # Keep the mapping alive, but no named scratch file after an
             # interruption. Allocate first so ENOSPC cannot become SIGBUS.
@@ -239,6 +245,13 @@ class ByteSector:
                 self.tail = np.memmap(
                     stream, dtype=np.int8, mode="r+", shape=(count - self.split, 2)
                 )
+                if self.scratch_bytes > self.flush_bytes and hasattr(os, "posix_fadvise"):
+                    self.scratch_fd = os.dup(stream.fileno())
+                    weakref.finalize(self, os.close, self.scratch_fd)
+                    try:
+                        self.tail._mmap.madvise(mmap.MADV_RANDOM)
+                    except (AttributeError, OSError, ValueError):
+                        pass
         self.codes = np.empty((self.split, 2), dtype=np.int8)
         self.extra = {}
         self.nbytes = self.codes.nbytes + self.scratch_bytes
@@ -253,14 +266,34 @@ class ByteSector:
     def put(self, q, loc, v):
         dst = self.region(loc, loc + v.size // 2).reshape(v.shape)
         dst[:] = v
-        if v.dtype == np.int8:
+        if v.dtype != np.int8:
+            mask = (v < -127) | (v > 127)
+            if mask.any():
+                values = v[mask].astype("<i4", copy=False)
+                self.extra.setdefault(q, []).append((loc, values))
+                self.nbytes += values.nbytes
+                dst[mask] = -128
+        if self.scratch_fd is not None and loc >= self.split:
+            self.pending_bytes += dst.nbytes
+            if self.pending_bytes >= self.flush_bytes:
+                self.finish_batch()
+
+    def finish_batch(self):
+        if self.pending_bytes:
+            # The mapping is shared. Flush dirty bytes before dropping the
+            # PTEs and file cache. A later write may revisit the same page.
+            self.tail.flush()
+            self.release(0, self.scratch_bytes)
+            self.pending_bytes = 0
+
+    def release(self, start, end):
+        if self.scratch_fd is None:
             return
-        mask = (v < -127) | (v > 127)
-        if mask.any():
-            values = v[mask].astype("<i4", copy=False)
-            self.extra.setdefault(q, []).append((loc, values))
-            self.nbytes += values.nbytes
-            dst[mask] = -128
+        try:
+            self.tail._mmap.madvise(mmap.MADV_DONTNEED, start, end - start)
+            os.posix_fadvise(self.scratch_fd, start, end - start, os.POSIX_FADV_DONTNEED)
+        except (AttributeError, OSError, ValueError):
+            pass
 
     def pack(self, q, a, b):
         raw = self.region(a, b).reshape(-1).view(np.uint8)
@@ -269,7 +302,15 @@ class ByteSector:
             raw = np.concatenate([raw, *(v.view(np.uint8) for _, v in chunks)])
         # The writer consumes a bounded set of these buffers once. Keep
         # the view to avoid copying hundreds of MiB per compressed band.
-        return _compress(raw, trim=False), len(raw)
+        result = _compress(raw, trim=False), len(raw)
+        if self.scratch_fd is not None and a >= self.split:
+            # Adjacent bands may still be read by another thread.
+            page = mmap.PAGESIZE
+            start = (2 * (a - self.split) + page - 1) // page * page
+            end = 2 * (b - self.split) // page * page
+            if end > start:
+                self.release(start, end)
+        return result
 
     def pack_workers(self, pieces):
         """Bound live raw and compressed bands by half of available RAM."""
@@ -298,6 +339,7 @@ def write_sector(d, key, c, source, pieces, *, levels=False, workers=8, reserve=
     if isinstance(source, ByteSector) and source.scratch_bytes:
         # Scatter is complete. From here on the temporary mapping is only
         # visited once, in increasing band order, by the compression workers.
+        source.finish_batch()
         advise_scan(source.tail)
 
     def job(q):
@@ -334,6 +376,10 @@ def write_sector(d, key, c, source, pieces, *, levels=False, workers=8, reserve=
             meta.append([stream.tell(), len(packed), n, checksum])
             packed.tofile(stream)
             del packed, result
+            if isinstance(source, ByteSector) and source.scratch_fd is not None:
+                stream.flush()
+                os.fdatasync(stream.fileno())
+                advise_file(stream, meta[-1][0], meta[-1][1], os.POSIX_FADV_DONTNEED)
         stream.flush()
         os.fsync(stream.fileno())
     tmp.replace(d / (name + ".pkt"))
@@ -387,6 +433,8 @@ def verify_packets(stream, records, workers):
             n -= count
         if digest.hexdigest() != check:
             raise ValueError("packet checksum mismatch, retaining rings")
+        if rec[1] >= 16 << 20 and hasattr(os, "POSIX_FADV_DONTNEED"):
+            advise_file(stream, rec[0], rec[1], os.POSIX_FADV_DONTNEED)
 
     active = (r for r in records if r is not None)
     if workers == 1:

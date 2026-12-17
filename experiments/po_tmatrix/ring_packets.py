@@ -9,6 +9,7 @@ row chunks and a checksum for each compressed stream.
 import hashlib
 import json
 import mmap
+import os
 import shutil
 import struct
 from concurrent.futures import ThreadPoolExecutor
@@ -123,6 +124,14 @@ class Reader:
             if end - self.released >= 4 << 20:
                 try:
                     self.raw._mmap.madvise(mmap.MADV_DONTNEED, self.released, end - self.released)
+                    # Dropping mappings alone still charges the ring file
+                    # cache to the process group. These pages are consumed.
+                    if hasattr(os, "posix_fadvise"):
+                        with open(self.raw.filename, "rb") as stream:
+                            os.posix_fadvise(
+                                stream.fileno(), self.released, end - self.released,
+                                os.POSIX_FADV_DONTNEED,
+                            )
                 except (AttributeError, OSError, ValueError):
                     self.forward = False
                 self.released = end
