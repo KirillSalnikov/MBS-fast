@@ -36,7 +36,7 @@ public:
         CheckpointBytes cost;
         if(append&&epoch==checkpointEpoch){
             Reader header(old.fd,previous.end);header.offset=previous.index;
-            Require(header.Text(64)=="MBS_FULLAUTO_INDEX_V2"&&header.Text(4096)==root,"previous checkpoint header changed");
+            Require(header.Text(64)=="MBS_FULLAUTO_INDEX_V2"&&MatchesRoot(header.Text(4096)),"previous checkpoint header changed");
             if(header.Text(16*1024*1024)==metadata){
                 Require(header.Number()==epoch,"previous checkpoint epoch changed");
                 cost.reused=previous.live;
@@ -132,7 +132,7 @@ public:
             };
             bool havePrior=false;
             if(append){
-                Require(prior.Text(64)=="MBS_FULLAUTO_INDEX_V2"&&prior.Text(4096)==root,"previous checkpoint index changed");
+                Require(prior.Text(64)=="MBS_FULLAUTO_INDEX_V2"&&MatchesRoot(prior.Text(4096)),"previous checkpoint index changed");
                 prior.Text(16*1024*1024);Require(prior.Number()==checkpointEpoch,"previous checkpoint epoch changed");left=prior.Number();
                 if(left){advance();havePrior=true;}
             }

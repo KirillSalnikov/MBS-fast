@@ -29,6 +29,7 @@ void ConfigureMemoryStorage(){
     // append-only V2 snapshot can back the working set on local ext filesystems.
     memoryStore.reset(new FullAutoMemoryStore::Store(root,storeBytes,root,storeBytes>=16*1024*1024?storeBytes/4:0,
                        checkpointInterval>0&&FullAutoMemoryStore::ExtOutput(root)));
+    if(relocation.Active())memoryStore->RelocateFrom(relocation.sourceRoot);
     std::vector<std::pair<std::string,std::string>> ownedInputs;
     if(!marked){for(const auto& arg:base)if(memoryStore->Owns(arg)){
         struct stat st{};if(stat(arg.c_str(),&st)==0&&S_ISREG(st.st_mode)){
