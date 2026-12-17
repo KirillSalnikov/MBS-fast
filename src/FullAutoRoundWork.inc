@@ -79,7 +79,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         for(size_t id:ids){
             for(size_t l=0;l<current.size();++l)if(proposed[l][id]>current[l][id]){++growing;break;}
         }
-        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v23\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
+        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v24\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
             +",\"producer_team_jobs\":"+Number(original.teamJobs)
             +",\"production_depth_pairs_cached\":"+Number(original.reusedDepthPairs)
@@ -598,6 +598,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         if(residualCounts&&!knots.empty()&&e.packColumnSuffix)
             column=PackColumnTrace(e,work,current,wanted,*requiredPrefixes,*residualCounts,
                 depths,ids,rank,selected,forecast,quote,budget);
+        if(column.shortened)boundedPrefixStep=true;
         active+=fill.rows+outputFill.cohorts+middle.rows+correction.cohorts+suffix.rows.size()+column.rows.size();
     }
     if(accepted)proposed=selected;
@@ -611,7 +612,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             e.unknownRound.workerSeconds=e.nativeWorkerSeconds;e.unknownRound.nativeBlocks=e.nativeCommitted;
         }
     }
-    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v23\",\"applied\":"+std::string(accepted?"true":"false")
+    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v24\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
@@ -661,6 +662,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"measured_suffix_apart_seconds\":"+Number(refit.apart)
         +",\"column_packet_start\":"+Number(column.start)
         +",\"column_packet_anchors\":"+Number(column.anchors)
+        +",\"column_packet_shortened_rows\":"+Number(column.shortened)
+        +",\"column_packet_unpriced_upper_jobs\":"+Number(column.unpriced)
         +",\"column_packet_added_rows\":"+Number(column.rows.size())
         +",\"column_packet_added_theta_ids\":"+OutputTraceFill::FormatIds(column.rows)
         +",\"column_packet_measured_width\":"+Number(column.measured)

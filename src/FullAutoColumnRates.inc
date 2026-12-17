@@ -10,7 +10,11 @@ struct ColumnRates {
     static bool Eligible(const Engine& e){
         return e.packColumnSuffix&&e.config.useGpu&&!e.nonconvexGeometry&&e.coherent&&!e.go&&
             e.kernel.pipeline&&e.local&&e.incremental&&e.angularCache&&e.QueueEnabled()&&
-            e.extendCutoffChild&&e.depthSharing&&e.balancedCorrection&&e.selectedCutoff=="off"&&
+            // A failed depth-pair check forces independent corrections.
+            // The base trace is still a single-depth job. Require a known
+            // decision and keep every correction request unchanged.
+            e.extendCutoffChild&&(e.depthSharing||e.depthVerified)&&
+            e.balancedCorrection&&e.selectedCutoff=="off"&&
             e.cutoffPolicy=="staged"&&!e.phiCutoffPilot&&e.target>=10&&e.target<=18&&
             e.orientationBlock==4096&&e.thetaPhi.empty()&&e.phi>0&&e.phi<=32&&
             e.WorkerGpus().size()==1&&Team(e)>0&&e.seeds.size()==8&&
