@@ -16,7 +16,15 @@ async function api(path,body){const opts=body===undefined?{}:{method:'POST',head
 function guarded(f){return async(...args)=>{try{await f(...args)}catch(e){notice(e.message,true)}}}
 function meter(name,u,extra=''){const v=u==null?0:Math.min(100,Math.max(0,u));return '<div class="metric"><div><span>'+esc(name)+'</span><b>'+fmt(u)+'%</b></div><div class="bar"><i style="width:'+v+'%"></i></div>'+extra+'</div>'}
 function node(d){const good=d.online;let body='';if(d.last_good){const m=d.mem??{},use=m.MemTotal-m.MemAvailable;body=meter('CPU · '+fmt(d.threads,0)+' лог. потоков',d.cpu)+meter('ОЗУ · '+fmt(use/1024)+' / '+fmt(m.MemTotal/1024)+' ГиБ',100*use/m.MemTotal);
-body+=(d.gpus||[]).map(g=>'<div class="gpu">'+meter('GPU '+g.index+' · '+g.name,g.util,'<small>VRAM '+fmt(g.used/1024)+' / '+fmt(g.total/1024)+' ГиБ · '+fmt(g.temp,0)+' °C</small>')+'</div>').join('');
+const wg=d.gpu_engine;
+if(good&&wg&&!(d.gpus||[]).length&&Math.abs(d.last_good-wg.time)<=200){
+body+='<div class="gpu">'+meter('Windows · самый загруженный блок GPU',wg.util,'<small>Выделенная видеопамять '+fmt(wg.used/1024,2)+' ГиБ · '+esc(clock(wg.time))+' · '+fmt(wg.valid,0)+' из '+fmt(wg.total,0)+' замеров</small><small>Показана карта с наибольшим расходом видеопамяти. NVIDIA пока не отвечает.</small>')+'</div>';
+}else if(d.gpu_error)body+='<p class="chip off">'+esc(d.gpu_error)+'</p>';
+body+=(d.gpus||[]).map(g=>{
+const power=g.watts==null?'':'<small>Мощность '+fmt(g.watts,0)+(g.limit_watts>0?' / '+fmt(g.limit_watts,0):'')+' Вт</small>';
+const memory=g.used==null||g.total==null?'—':fmt(g.used/1024)+' / '+fmt(g.total/1024);
+return '<div class="gpu">'+meter('GPU '+g.index+' · '+g.name,g.util,power+'<small>VRAM '+memory+' ГиБ · '+fmt(g.temp,0)+' °C</small>')+'</div>';
+}).join('');
 const disks=d.disks??[],disk=disks.find(x=>x.path.includes('/campaigns/')||x.path.includes('/mirror/'))||disks[0];
 if(disk){body+='<div class="disk"><span>Диск расчётов</span><b>'+fmt(disk.free/2**30)+' ГиБ свободно</b></div><details><summary>Хранилища и сборка</summary>'+disks.map(x=>'<small>'+esc(x.path)+' · '+fmt(x.percent)+'% занято · '+fmt(x.free/2**30)+' / '+fmt(x.total/2**30)+' ГиБ свободно</small>').join('')+(d.btrfs||[]).map(x=>'<small>Btrfs '+esc(x.devices)+' · метаданные '+fmt(100*x.meta_used/x.meta_total)+'% ('+fmt(x.meta_used/2**30)+' / '+fmt(x.meta_total/2**30)+' ГиБ)</small>').join('')+'<small>Сборка сервера по умолчанию · '+esc((d.revision||'').slice(0,12))+'</small></details>'}
 } else body='<p class="muted">'+(d.refreshing?'Подключение по SSH…':'Свежие показания получить не удалось.')+'</p>';
@@ -228,7 +236,8 @@ return {...body,request_id:requestId}}
 async function launch(body){
 try{const r=await api('submit',body);invalidatePlan();lastBody='';$('qsearch').value=r.batch;$('qstate').value='';location.hash='queue';await queues();notice('Очередь сохранена. Состояние передачи видно у каждой задачи.')}catch(e){if(e.status===403){setAdmin(false);openLogin()}throw e}}
 function matches(j,q){const normalize=s=>s.toLowerCase().replace(/(\d),(?=\d)/g,'$1.');return normalize([j.id,j.method,j.particle_name,j.host,j.shape,j.size,j.geometry_label,j.wave,j.batch,j.batch_id,j.planned_revision,j.revision,j.transfer_from,j.transfer_to,shapes[j.shape]].join(' ')).includes(normalize(q))}
-const waitStates=['pending','waiting','submitted','queued','unavailable'];
+states.awaiting_checkpoint='Ожидает переноса чекпоинта';
+const waitStates=['pending','waiting','submitted','queued','unavailable','awaiting_checkpoint'];
 function queueReason(j){
  const m=/^host_memory_admission: available=(\d+) required=(\d+)/.exec(j.reason||'');
  return m?'Ожидает ОЗУ · доступно '+fmt(Number(m[1])/1024,1)+' из требуемых '+fmt(Number(m[2])/1024,1)+' ГиБ':j.reason||''
@@ -240,7 +249,7 @@ function queueTools(j){
   return '<button class="secondary" type="button" data-stop="'+esc(j.id)+'" data-host="'+esc(j.host)+'" '+(j.online?'':'disabled')+'>Остановить…</button>';
  }
  if(j.pending_edit)return position+'<small>Ожидает подтверждения: '+esc({front:'в начало',back:'в конец',cancel:'снять задачу'}[j.pending_edit])+'</small>';
- if(!isAdmin||!waitStates.includes(j.state))return position;
+ if(!isAdmin||!waitStates.includes(j.state)||j.state==='awaiting_checkpoint')return position;
  return position+'<div class="queueActions">'+[['front','В начало'],['back','В конец'],['cancel','Снять из очереди']].map(([action,label])=>'<button class="secondary" data-edit="'+action+'" data-host="'+esc(j.host)+'" data-key="'+esc(j.id)+'" type="button">'+label+'</button>').join('')+'</div>';
 }
 $('qrows').addEventListener('click',guarded(async event=>{
@@ -273,8 +282,11 @@ function queueFolder(j){
  return matrix+'<button type="button" class="secondary copyPath queueCopy" data-value="'+esc(j.output)+'" title="'+esc(j.output)+'">'+label+' · копировать</button>';
 }
 function queueTransfer(j){
- if(j.transfer_to && j.state==='transferred')return '<small>Перенесена на '+esc(j.transfer_to)+'</small>';
- return j.transfer_from?'<small>Перенесена с '+esc(j.transfer_from)+'</small>':'';
+ if(j.transfer_mode==='checkpoint')return '<small>С чекпоинта контроллера</small>';
+ if(j.transfer_mode==='verified_jobs')return '<small>С проверенных блоков</small>';
+ if(j.transfer_mode==='fresh')return j.refinement_mode==='fresh'?'':'<small>Новый запуск по сохранённым параметрам</small>';
+ if(j.transfer_to && j.state==='transferred')return hosts.some(h=>h.host===j.transfer_to)?'<small>Перенесена на '+esc(j.transfer_to)+'</small>':'';
+ return j.transfer_from&&hosts.some(h=>h.host===j.transfer_from)?'<small>Перенесена с '+esc(j.transfer_from)+'</small>':'';
 }
 function queueDepth(j){
  const values=fmt(j.n,0)+' / '+fmt(j.phi,0);
@@ -284,7 +296,7 @@ function queueDepth(j){
    (j.final_checks===false?' · без итоговой проверки':'')+'</small>';
 }
 function drawQueue(){const status=$('qstate').value,host=$('qhost').value,q=$('qsearch').value.toLowerCase().trim();
-const list=queue.filter(j=>(!host||host===j.host)&&matches(j,q)&&(!status||((status==='active'||status==='waiting')?(waitStates.includes(j.state)||(status==='active'&&j.state==='running')):status===displayState(j)))).sort((a,b)=>(b.state==='running')-(a.state==='running')||a.host.localeCompare(b.host)||(a.queue_position??Infinity)-(b.queue_position??Infinity)||(b.priority==='front')-(a.priority==='front')||(a.sequence||0)-(b.sequence||0));const n=40;page=Math.max(0,Math.min(page,Math.ceil(list.length/n)-1));$('qcount').textContent=list.length+' задач';$('qrows').innerHTML=list.slice(page*n,(page+1)*n).map(j=>'<tr><td><button class="jobLink" data-job="'+esc(j.id)+'" data-host="'+esc(j.host)+'">'+esc(j.particle_name||shapes[j.shape]||j.shape||j.id)+' · '+esc(j.geometry_label||fmt(j.size,3)+' мкм')+'</button><small>λ '+fmt(j.wave,4)+' мкм'+(j.angles?' · θ '+j.angles.map(x=>fmt(x,3)).join('–')+'°':'')+(j.refinement_mode==='fresh'?' · новый запуск по исходным параметрам':j.refinement_mode==='window'?' · из чекпоинта':'')+(j.batch?' · '+esc(j.batch)+' · '+(j.priority==='front'?'В начало':'В конец'):'')+'</small>'+queueFolder(j)+'</td><td>'+esc(j.host)+(j.direct?'<small>'+esc(j.method.toUpperCase())+' · '+fmt(j.threads,0)+(j.method==='adda'?' MPI':' потоков')+'</small>':'')+(j.gpu!=null?' / '+esc(j.gpu):'')+queueTransfer(j)+(j.online===false?'<small>Последний снимок</small>':'')+'</td><td>'+queueBuild(j)+'</td><td><span class="chip '+(j.state==='running'||displayState(j)==='converged'?'':j.state==='failed'||displayState(j)==='depth_unconfirmed'?'warn':'off')+'">'+esc(states[displayState(j)]||j.state)+'</span><small>'+esc(j.edit_detail||queueReason(j))+'</small>'+queueTools(j)+'</td><td>'+queueDuration(j)+'</td><td>'+queueAccuracy(j)+'</td><td>'+fmt(j.round,0)+'</td><td class="orientCount">'+formatLevelCounts(j.counts)+'</td><td>'+queueDepth(j)+'</td></tr>').join('')||'<tr><td colspan="9">По заданным фильтрам задач нет.</td></tr>';$('qpages').innerHTML=list.length>n?'<button class="secondary" id="back">Назад</button><small>'+(page+1)+' / '+Math.ceil(list.length/n)+'</small><button class="secondary" id="next">Далее</button>':'';if($('back')){$('back').disabled=page===0;$('next').disabled=(page+1)*n>=list.length;$('back').onclick=()=>{page--;drawQueue()};$('next').onclick=()=>{page++;drawQueue()}}}
+const list=queue.filter(j=>(!host||host===j.host)&&matches(j,q)&&(!status||((status==='active'||status==='waiting')?(waitStates.includes(j.state)||(status==='active'&&j.state==='running')):status===displayState(j)))).sort((a,b)=>(b.state==='running')-(a.state==='running')||a.host.localeCompare(b.host)||(a.queue_position??Infinity)-(b.queue_position??Infinity)||(b.priority==='front')-(a.priority==='front')||(a.sequence||0)-(b.sequence||0));const n=40;page=Math.max(0,Math.min(page,Math.ceil(list.length/n)-1));$('qcount').textContent=list.length+' задач';$('qrows').innerHTML=list.slice(page*n,(page+1)*n).map(j=>'<tr><td><button '+(j.state==='awaiting_checkpoint'?'type="button" class="jobLink" disabled':'class="jobLink" data-job="'+esc(j.id)+'" data-host="'+esc(j.host)+'"')+'>'+esc(j.particle_name||shapes[j.shape]||j.shape||j.id)+' · '+esc(j.geometry_label||fmt(j.size,3)+' мкм')+'</button><small>λ '+fmt(j.wave,4)+' мкм'+(j.angles?' · θ '+j.angles.map(x=>fmt(x,3)).join('–')+'°':'')+(j.refinement_mode==='fresh'?' · новый запуск по исходным параметрам':j.refinement_mode==='window'?' · из чекпоинта':'')+(j.batch?' · '+esc(j.batch)+' · '+(j.priority==='front'?'В начало':'В конец'):'')+'</small>'+queueFolder(j)+'</td><td>'+esc(j.host)+(j.storage_only?'<small>Хранилище</small>':'')+(j.direct?'<small>'+esc(j.method.toUpperCase())+' · '+fmt(j.threads,0)+(j.method==='adda'?' MPI':' потоков')+'</small>':'')+(j.gpu!=null?' / '+esc(j.gpu):'')+queueTransfer(j)+(j.online===false?'<small>Последний снимок</small>':'')+'</td><td>'+queueBuild(j)+'</td><td><span class="chip '+(j.state==='running'||displayState(j)==='converged'?'':j.state==='failed'||displayState(j)==='depth_unconfirmed'?'warn':'off')+'">'+esc(states[displayState(j)]||j.state)+'</span><small>'+esc(j.edit_detail||queueReason(j))+'</small>'+queueTools(j)+'</td><td>'+queueDuration(j)+'</td><td>'+queueAccuracy(j)+'</td><td>'+fmt(j.round,0)+'</td><td class="orientCount">'+formatLevelCounts(j.counts)+'</td><td>'+queueDepth(j)+'</td></tr>').join('')||'<tr><td colspan="9">По заданным фильтрам задач нет.</td></tr>';$('qpages').innerHTML=list.length>n?'<button class="secondary" id="back">Назад</button><small>'+(page+1)+' / '+Math.ceil(list.length/n)+'</small><button class="secondary" id="next">Далее</button>':'';if($('back')){$('back').disabled=page===0;$('next').disabled=(page+1)*n>=list.length;$('back').onclick=()=>{page--;drawQueue()};$('next').onclick=()=>{page++;drawQueue()}}}
 let resumeView=false, stoppedJobs=[];
 function setCreateView(resume){
  resumeView=resume&&isAdmin;

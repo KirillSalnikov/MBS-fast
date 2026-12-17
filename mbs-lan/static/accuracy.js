@@ -19,7 +19,7 @@ function queueAccuracy(j) {
   const limit = j.target_percent == null ? '' : '<small>Допуск ' + fmt(j.target_percent, 4) + '%</small>';
   const a = j.acceptance;
   if (j.go_intervals) return native+limit+'<small>Контроль · '+(j.go_control?j.go_control.map(v=>fmt(v,3)+'°').join('–'):'все углы')+'</small>';
-  if (!a) return native + limit;
+  if (!a) return native + limit + (j.launch_target_percent == null ? '' : '<small>Исходный допуск '+fmt(j.launch_target_percent, 4)+'%</small>');
   const launch = '<small>Оценка запуска на ' + fmt(j.launch_target_percent, 4) + '%: ' + native + '</small>';
   if (a.state !== 'evaluated') return (a.state === 'awaiting' ? 'Ожидание матрицы' : 'Оценка матрицы недоступна') + limit + launch;
   const tests = a.violations == null ? 'Проверка угловой сетки не пройдена' : 'Парных проверок за допуском: ' + a.violations;

@@ -13,6 +13,9 @@ def attempt_log(root, job, origin):
     out = matrix.parent
     if out.parent.name in ('round_snapshots', 'public_snapshots'):
         out = out.parent.parent
+    elif out.name == 'operator_accepted_6pct' and matrix.name == 'mueller_fullauto.dat':
+        # A manually accepted snapshot belongs to its parent run.
+        out = out.parent
     def plain(p):
         return p.is_file() and p.resolve() == p
 

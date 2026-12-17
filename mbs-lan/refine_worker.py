@@ -131,6 +131,22 @@ def refinement_executable(request, plan, original, queue_root):
     return original if '--fullauto-depth-percent' in args else str(binary)
 
 
+def refinement_environment(command, scheduler, fresh):
+    """Keep the original optical profile and the current node's resource limits."""
+    env={k:v for k,v in scheduler.items() if not k.startswith('MBS_')}
+    for k,v in command.get('environment',{}).items():
+        if k.startswith('MBS_') or k in ('LD_LIBRARY_PATH','OMP_NUM_THREADS','OMP_THREAD_LIMIT'):
+            env[k]=v
+    for k in ('MBS_HOST_MEM_BUDGET_MB','MBS_HOST_MEM_RESERVE_MB','MBS_GPU_MEM_FRACTION',
+              'MBS_FULLAUTO_BACKING_VOLUME','OMP_THREAD_LIMIT'):
+        if k in scheduler:env[k]=scheduler[k]
+    # A window keeps the solver and schedule of its source checkpoint.
+    # A new controller can use the current queue's packing policy.
+    if fresh and 'MBS_FULLAUTO_PRODUCTIVE_PADDING' in scheduler:
+        env['MBS_FULLAUTO_PRODUCTIVE_PADDING']=scheduler['MBS_FULLAUTO_PRODUCTIVE_PADDING']
+    return env
+
+
 def run_refinement(request, output):
     src=checkpoint_info(request['origin'])
     if not src.get('available') or src['token']!=request['token']:
@@ -154,13 +170,7 @@ def run_refinement(request, output):
         for flag in ('--fullauto-checkpoint-seconds','--fullauto_checkpoint_seconds'):
             if flag in args and args[args.index(flag)+1]=='0':args[args.index(flag)+1]='300'
     command=document(Path(src['root'])/'controller_command.json')
-    env={k:v for k,v in os.environ.items() if not k.startswith('MBS_')}
-    # The scheduler owns the visible GPU, CPU affinity and memory limits for this slot.
-    for k,v in command.get('environment',{}).items():
-        if k.startswith('MBS_') or k in ('LD_LIBRARY_PATH','OMP_NUM_THREADS','OMP_THREAD_LIMIT'):
-            env[k]=v
-    for k in ('MBS_HOST_MEM_BUDGET_MB','MBS_HOST_MEM_RESERVE_MB','MBS_GPU_MEM_FRACTION','OMP_THREAD_LIMIT'):
-        if k in os.environ:env[k]=os.environ[k]
+    env=refinement_environment(command,os.environ,plan['mode']=='fresh')
     if plan['mode']=='fresh':
         args[args.index('@new_output')]=str(output)
         for k in ('--threads','--fullauto-dispatch-threads','--po-prepare-threads','--analytic-mean-threads'):

@@ -8,6 +8,8 @@ from refine_worker import refinement_plan
 
 
 def has_checkpoint_link(info):
+    if info.get('storage_only'):
+        return False
     path = Path(info.get('origin') or '')
     return (info.get('method', 'PO') == 'PO' and info.get('solver') != 'oldauto'
             and info.get('host') in lan_dispatch.HOSTS and path.is_absolute()

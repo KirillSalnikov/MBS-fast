@@ -1,5 +1,18 @@
 'use strict';
 let reportSerial=0;
+function reportCell(c){
+ if(!c)return '<td class="muted">—</td>';
+ const done=c.completed||[{sizes:c.sizes}],live=c.running||[];
+ const modes=new Set([...done,...live].map(a=>a.mode).filter(Boolean));
+ function band(a){
+  const [lo,hi]=a.angles||[];
+  const range=lo==null?'Углы не указаны':lo===hi?fmt(lo,4)+'°':fmt(lo,4)+'–'+fmt(hi,4)+'°';
+  const mode=a.mode==='incoherent'?' · некогерентно':modes.size>1&&a.mode==='coherent'?' · когерентно':'';
+  return '<div class="reportBand"><strong>'+range+mode+'</strong><span>'+a.sizes.map(v=>fmt(v,8)).join(' · ')+' мкм</span></div>';
+ }
+ return '<td><div class="reportTotals">'+c.count+' расч. · '+c.sizes.length+' разм.</div>'+
+   done.map(band).join('')+(live.length?'<div class="reportLive"><b>Ещё в работе</b>'+live.map(band).join('')+'</div>':'')+'</td>';
+}
 async function renderReport(){
  const seq=++reportSerial,period=$('reportPeriod').value,data=await api('report/'+period);
  if(seq!==reportSerial||tab!=='report')return;
@@ -14,9 +27,9 @@ async function renderReport(){
  $('reportTable').innerHTML=!groups.size?'<p>За этот период завершённых расчётов нет.</p>':'<table class="completionTable"><thead><tr><th scope="col">Форма</th>'+waves.map(w=>'<th scope="col">λ '+fmt(w,5)+' мкм</th>').join('')+'</tr></thead><tbody>'+[...groups].map(([key,group])=>{
   const [shape,label]=JSON.parse(key);
   return '<tr><th scope="row">'+(imgShapes.includes(shape)?'<img alt="" src="/static/shapes/'+shape+'.png">':'')+esc(label)+'</th>'+waves.map(w=>{
-   const c=group.get(w);return c?'<td><b>'+c.sizes.length+' разм.</b><small>'+c.sizes.map(v=>fmt(v,8)).join(' · ')+' мкм</small><small>'+c.count+' расч.</small></td>':'<td class="muted">—</td>';
+   return reportCell(group.get(w));
   }).join('')+'</tr>';
  }).join('')+'</tbody></table>';
- $('reportNotes').textContent='Учтены завершённые задачи и итоговые архивные матрицы. В ячейке каждый размер приведён один раз. '+(data.undated?'Для '+data.undated+' результатов точное время завершения неизвестно. Они входят только в «За всё время».':'');
+ $('reportNotes').textContent='Каждый диапазон углов считается отдельной задачей. '+(data.cells.some(c=>c.running?.length)?'В блоке «Ещё в работе» показаны текущие расчёты тех же размеров. Они не входят в итог. ':'')+(data.undated?'Для '+data.undated+' результатов точное время завершения неизвестно. Они входят только в «За всё время».':'');
 }
 $('reportPeriod').onchange=guarded(renderReport);

@@ -57,7 +57,7 @@ const runLogView=(()=>{
      return '<tr data-run="'+r.key+'"><td><input type="checkbox" aria-label="Выбрать '+esc(r.id)+'" '+(selected.has(r.key)?'checked':'')+'></td>'+
        '<td><button class="jobLink" type="button" data-details>'+esc(name(r))+'</button><small>'+esc(dateTime(at))+'</small><small>'+esc(title(r))+'</small>'+matrix+'<button type="button" class="jobLink launchQuick" data-history-command>Команда</button></td>'+
        '<td>'+esc(methods[r.method]||r.method)+'<small>λ '+fmt(r.wave,6)+' мкм</small></td>'+
-       '<td>'+esc(r.host)+'<small>'+esc(worker)+'</small></td>'+
+       '<td>'+esc(r.host)+(r.storage_only&&r.host!=='Архив'?'<small>Хранилище</small>':'')+'<small>'+esc(worker)+'</small></td>'+
        '<td><span class="chip '+state+'">'+esc(status)+'</span>'+(r.error!=null?'<small>Ошибка '+errorPercent(r.error,4,'не определена')+'</small>':'')+'</td>'+
        '<td>'+esc(duration(r.elapsed_seconds))+(finished?'<small>'+esc(dateTime(r.finished))+'</small>':'')+'</td>'+
        '<td><small title="'+esc(r.archive_note)+'">'+esc(fileLabel(r))+'</small>'+(isAdmin&&r.archive_bytes?'<small>'+bytes(r.archive_bytes)+'</small>':'')+links(r,false)+'</td></tr>';

@@ -7,6 +7,7 @@ import re
 import threading
 import time
 
+import matrix_locations
 from lan_dispatch import HOSTS, fleet_root_expression, run_remote
 
 _SOURCE = Path(__file__).with_name('job_detail_remote.py').read_text()
@@ -15,13 +16,16 @@ _CACHE = OrderedDict()
 _PENDING = {}
 
 
-def get_detail(host, job_id, publication_path=None):
+def get_detail(host, job_id, publication_path=None, *, stored_output=None):
     if host not in HOSTS or not isinstance(job_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,159}', job_id):
         raise ValueError('Неизвестный сервер или недопустимый идентификатор задания.')
     if publication_path is not None and (not isinstance(publication_path, str) or len(publication_path) > 1024
                                          or not Path(publication_path).is_absolute() or '..' in Path(publication_path).parts):
         raise ValueError('Некорректный путь публикации.')
-    key = (host, job_id, publication_path)
+    archived = matrix_locations.copied_attempt(host, job_id, output=stored_output, publication=publication_path)
+    if stored_output is not None and not archived:
+        raise KeyError(job_id)
+    key = (host, job_id, publication_path, archived)
     with _LOCK:
         cached = _CACHE.get(key)
         if cached and cached[0] > time.monotonic():
@@ -32,7 +36,7 @@ def get_detail(host, job_id, publication_path=None):
     if not leader:
         return pending.result(timeout=22)
     try:
-        args = ', '.join((fleet_root_expression(host), repr(host), repr(job_id), repr(publication_path)))
+        args = ', '.join((fleet_root_expression(host), repr(host), repr(job_id), repr(publication_path), repr(archived)))
         code = _SOURCE + '\nprint(json.dumps(detail(' + args + '), ensure_ascii=False, allow_nan=False))'
         raw = run_remote(host, code, timeout=18)
         if len(raw.encode('utf-8')) > 1536 * 1024:

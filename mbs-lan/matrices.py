@@ -3,6 +3,7 @@
 import csv
 import adda_catalog
 import go_catalog
+import matrix_locations
 import gzip
 import io
 import json
@@ -238,7 +239,8 @@ def catalog(refresh=False):
         _group_data.cache_clear()
     # Keep the original result addressable by ID, but only offer angular
     # ADDA matrices for plotting, size selection and series exports.
-    rows = (item.info for item in _index().values())
+    copies = matrix_locations.locations()
+    rows = (matrix_locations.relocated(item.info, copies, file=item.file) for item in _index().values())
     return [dict(row) for row in rows
             if not (row.get("method") == "ADDA" and row.get("rows") == 1
                     and row.get("theta_min") == row.get("theta_max") == 180)]
@@ -305,7 +307,8 @@ def matrix(id_):
     """Return the catalogue record with its native angle grid and published matrix values."""
     entry = _index()[id_]
     values = read_entry(entry)
-    return {**entry.info, **values, "rows": len(values["theta"])}
+    info = matrix_locations.relocated(entry.info, matrix_locations.locations(), file=entry.file)
+    return {**info, **values, "rows": len(values["theta"])}
 
 
 def read_entry(entry):
@@ -316,8 +319,13 @@ def read_entry(entry):
 
 def archive_detail(id_):
     """Return source paths, time records, saved decisions and native integral quantities."""
-    from archive_detail import detail
     entry = _index()[id_]
+    return matrix_locations.relocated(entry.info, matrix_locations.locations(),
+                                      file=entry.file, detail=_local_detail(entry))
+
+
+def _local_detail(entry):
+    from archive_detail import detail
     if entry.info['method']=='ADDA':
         return adda_catalog.detail(entry)
     if entry.info['method']=='GO':

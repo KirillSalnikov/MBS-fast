@@ -19,6 +19,7 @@ import zipfile
 import launch_commands
 import settings
 import ssh_transport
+import matrix_locations
 
 REMOTE = Path(__file__).with_name('history_remote.py').read_text()
 FINISHED = {'converged','incomplete','failed','stopped'}
@@ -142,7 +143,8 @@ class RunHistory:
         # A retry with a new start time is a distinct attempt. A pending
         # portal request may appear before the native dispatcher sees it.
         with self.sync_lock:
-            rows = current()
+            rows = [row for row in current() if not row.get('storage_only')
+                    and row.get('state') != 'awaiting_checkpoint']
             with self.connect() as db, db:
                 params = {(r[0], 'lan_'+r[1]):r[2] for r in db.execute('SELECT host,id,params FROM jobs')}
                 existing = {r[0]:r[1] for r in db.execute('SELECT key,data FROM run_history')}
@@ -179,6 +181,7 @@ class RunHistory:
             else:
                 rows = db.execute(query).fetchall()
         result = []
+        copies = matrix_locations.run_copies(self.folder.parent)
         for key,data,status,note,retry in rows:
             if keys is not None and key not in keys:
                 continue
@@ -199,7 +202,7 @@ class RunHistory:
             if not status:
                 status = 'pending' if row['state'] in FINISHED and row.get('output') else 'none'
             row.update(key=key, archive=status, archive_note=note, retry=retry)
-            result.append(row)
+            result.append(matrix_locations.stored_run(row,copies.get(key)))
         return sorted(result, key=lambda x:x.get('started') or x.get('submitted') or x.get('finished') or 0, reverse=True)
 
     def path(self, key):
@@ -274,7 +277,7 @@ class RunHistory:
                         for row in self.records():
                             if not (row['archive']=='pending' or (row['archive']=='partial' and row['retry'])):
                                 continue
-                            if row['retry']>time.time() or row['host'] in busy:
+                            if row.get('storage_only') or row['host'] not in settings.SERVERS or row['retry']>time.time() or row['host'] in busy:
                                 continue
                             busy[row['host']] = pool.submit(self.save, row)
                             if len(busy)==3:

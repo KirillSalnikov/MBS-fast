@@ -359,10 +359,15 @@ def queue():
     except (OSError, ValueError):
         builds = {}
     native = native_queue_rows(fleet.snapshot(), builds)
+    from matrix_locations import run_copies
+    archived = {(r.get('host'),r.get('id'),r.get('output')) for r in run_copies(STATE).values()
+                if isinstance(r,dict) and r.get('output')}
     with connect() as db:
         edits=db.execute('SELECT * FROM queue_edits').fetchall()
         rows=db.execute('SELECT j.rowid AS sequence, j.*, b.name,b.created FROM jobs j JOIN batches b ON j.batch=b.id ORDER BY j.rowid DESC').fetchall()
     for r in rows:
+        if r['host'] not in monitor.HOSTS:
+            continue
         p=json.loads(r['params'])
         key=r['host'],'lan_'+r['id']
         info=native.setdefault(key,dict(host=r['host'],id=key[1],state=r['state'],shape=p['shape'],size=p['size_um'],wave=p['wavelength_um'],reason=r['detail'],target_percent=p['tolerance_percent'] if '_refinement' in p else parameters.effective_tolerances(p)['effective_percent'],angles=[p.get('theta_min',0),p.get('theta_max',180)]))
@@ -370,6 +375,13 @@ def queue():
             info['geometry_label']=shape_series.label(p['shape'],p)
         info.update(refinement_mode=p.get('_refinement',{}).get('mode'),particle_name=p.get('particle_name'),batch=r['name'],batch_id=r['batch'],submitted=r['created'],sequence=r['sequence'],priority=r['priority'],
                     output=info.get('output') or str(Path(r['output_parent'] or default_parent(r['host']))/key[1]))
+        if info.get('state')=='converged' and (*key,info.get('output')) in archived:
+            info.update(storage_only=True,can_stop=False,can_resume=False)
+        if info.get('state') == 'awaiting_checkpoint':
+            info.update(can_stop=False, can_resume=False, refinement_mode=None,
+                        angles=[p.get('theta_min', 0), p.get('theta_max', 180)])
+        elif info.get('transfer_mode') in ('checkpoint','verified_jobs'):
+            info['refinement_mode'] = None
         if '_direct' in p:
             spec=p['_direct']
             progress=json.loads(r['cpu_progress'] or '{}')
@@ -805,6 +817,13 @@ def job_history(host:str, job_id:str):
         root=record['output']
         basic.update(parameters=dict(method=record['method'],threads=record['threads'],command=record['command']),
                      coverage=record.get('reason') or 'Ожидает запуска',log_paths=[root+'/stdout.log',root+'/result'])
+        if record.get('storage_only') and record['state']=='converged':
+            filename = 'mueller' if record['method']=='adda' else 'mueller_fullauto.dat'
+            basic.update(matrix_path=root+'/result/'+filename, origin_directory=root, storage_only=True)
+        return basic
+    if record['state']=='awaiting_checkpoint':
+        basic.update(parameters={k:record[k] for k in ('size','wave','angles','target_percent') if record.get(k) is not None},
+                     coverage=record.get('reason') or 'Ожидает переноса и проверки чекпоинта.')
         return basic
     if record['state'] in ('pending','waiting','queued','unavailable','submitted'):
         with connect() as db:
@@ -816,7 +835,8 @@ def job_history(host:str, job_id:str):
         return basic
     try:
         from job_detail import get_detail
-        details=get_detail(host,job_id)
+        details=(get_detail(host,job_id,stored_output=record['output']) if record.get('storage_only')
+                 else get_detail(host,job_id))
     except Exception:
         details={}
         try:

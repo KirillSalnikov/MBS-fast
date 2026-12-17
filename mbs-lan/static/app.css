@@ -20,6 +20,14 @@
 .completionTable td{min-width:9rem;vertical-align:top}.completionTable td small{white-space:normal;max-width:18rem;line-height:1.45;margin-top:.35rem}
 .completionTable th[scope=row]{position:sticky;left:0;background:white;min-width:8rem}.completionTable img{display:block;object-fit:contain;width:5rem;height:3.8rem;margin:auto}
 #report .sectionline label{min-width:12rem}#report .stats{margin-block:1rem}
+#report .completionTable td:not(.muted){min-width:12rem;white-space:normal}
+#report .reportTotals{font-size:.84rem;color:#59657c}
+#report .reportBand{margin-top:.6rem;line-height:1.45;font-variant-numeric:tabular-nums}
+#report .reportBand span{display:block;color:#35455d;max-width:23rem;overflow-wrap:normal}
+#report .reportBand strong{color:#11634e;white-space:nowrap}
+#report .reportLive{margin-top:.85rem;padding:.65rem .75rem;border-radius:.5rem;background:#fff3df;color:#804704}
+#report .reportLive strong{color:inherit}
+#report .reportLive .reportBand{margin-top:.25rem}
 
 #polePlot{min-height:420px}#poleStatus,#loginError{font-size:.9rem}#loginError{color:#9c2838}#compareGO{margin-bottom:.65rem}#account{white-space:nowrap}
 

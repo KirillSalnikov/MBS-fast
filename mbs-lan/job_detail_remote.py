@@ -97,11 +97,24 @@ def event(list_, label, vals, rn=None):
         list_.append(item)
 
 
-def chosen_paths(output, state, pinned):
-    current = obj(output / 'intermediate_current.json')
+def marker_at(data, output, previous):
+    """Translate a recorded path only within this attempt. Do not edit the source evidence."""
+    if not previous or not isinstance(data, dict) or not isinstance(data.get('matrix'), str):
+        return data
+    try:
+        rel = Path(data['matrix']).relative_to(previous)
+    except ValueError:
+        return data
+    if '..' in rel.parts:
+        return data
+    return dict(data, matrix=str(output / rel))
+
+
+def chosen_paths(output, state, pinned, previous=None):
+    current = marker_at(obj(output / 'intermediate_current.json'), output, previous)
     final = output / 'mueller_fullauto.dat'
     current_path = str(final) if state == 'converged' and safe_file(final) else current.get('matrix')
-    acceptance = obj(output / 'user_acceptance.json') if state == 'converged' else {}
+    acceptance = marker_at(obj(output / 'user_acceptance.json'), output, previous) if state == 'converged' else {}
     accepted_file = output / 'operator_accepted_6pct' / 'mueller_fullauto.dat'
     if acceptance.get('matrix') == str(accepted_file) and safe_file(accepted_file):
         current_path = str(accepted_file)
@@ -138,7 +151,7 @@ ACTIONS = ('pointwise_sampling_priority', 'interpolation_refinement', 'theta_pil
            'cached_prefix_consistency', 'angular_sampling', 'production_validation_decision')
 
 
-def history(output, pinned=None, marker=None):
+def history(output, pinned=None, marker=None, previous=None):
     by_round, exact = {}, select(marker or {}, ['round', 'candidate', 'phase', 'paired_depth_residual95'] + DECISION)
     rows, clipped = window(output / 'fullauto_history.jsonl', 384 * 1024, 1408 * 1024)
     tokens = (b'fullauto_status.json', b'intermediate_current.json', b'"round_decision"', b'round_work_limit.json')
@@ -153,7 +166,7 @@ def history(output, pinned=None, marker=None):
                 file = data.get('file')
                 if file not in ('fullauto_status.json', 'intermediate_current.json', 'round_work_limit.json'):
                     continue
-                data = data['value']
+                data = marker_at(data['value'], output, previous)
                 if pinned and file == 'intermediate_current.json' and data.get('matrix') == str(pinned):
                     exact = select(data, ['round', 'candidate', 'phase', 'paired_depth_residual95'] + DECISION)
             elif row['event'] != 'round_decision' and row['event'] not in ACTIONS:
@@ -413,9 +426,9 @@ def source_round_links(output, selected, raw_source, assembly):
     assembly['source_rounds'] = [links[k] for k in sorted(links)]
 
 
-def stage_assembly(output, matrix, marker):
+def stage_assembly(output, matrix, marker, previous=None):
     parent = matrix.parent
-    accepted = obj(parent/'acceptance.json') if parent==output/'operator_accepted_6pct' else {}
+    accepted = marker_at(obj(parent/'acceptance.json'), output, previous) if parent==output/'operator_accepted_6pct' else {}
     operator_final = accepted.get('matrix') == str(matrix) and accepted.get('status') == 'converged'
     final = matrix == output / 'mueller_fullauto.dat' or operator_final
     pilot = not final and (marker.get('phase') == 'depth_selection' or
@@ -510,22 +523,38 @@ def stage_assembly(output, matrix, marker):
     return assembly
 
 
-def detail(root, host, job_id, publication_path):
+def detail(root, host, job_id, publication_path, archived=None):
     config = obj(root / 'config.json', 1024 * 1024)
     if config.get('host') != host or config.get('campaign_root') != str(root):
         raise ValueError('campaign identity mismatch')
     if not re.fullmatch(ID_PATTERN, job_id):
         raise ValueError('invalid job ID')
-    rows = [r for r in obj(root / 'jobs.json', 12 * 1024 * 1024).get('jobs', []) if r.get('id') == job_id]
-    jobs = obj(root / 'status.json', 20 * 1024 * 1024).get('jobs', {})
-    if len(rows) != 1 or job_id not in jobs:
-        return None
     if publication_path and (not isinstance(publication_path, str) or len(publication_path) > 1024
                              or not Path(publication_path).is_absolute() or '..' in Path(publication_path).parts):
         raise ValueError('invalid publication path')
-    record = jobs[job_id]
-    parent = Path(rows[0]['lan_parent']) if rows[0].get('lan_request_sha256') and rows[0].get('lan_parent') else root / 'results'
-    output, rec = record_for(parent, job_id, record, publication_path)
+    previous = None
+    if archived:
+        # The local run-copy registry binds one output to one historical job.
+        # Never borrow logs or status from a newer run with the same ID.
+        folder, previous, final = archived
+        path = Path(folder)
+        if (root.parent not in path.parents or root in path.parents or path.name != Path(previous).name
+                or not path.is_absolute() or '..' in path.parts or path.parent.name != 'results'):
+            raise ValueError('invalid stored attempt path')
+        record = dict(output=folder, state='converged' if final else 'intermediate')
+        output, rec = record_for(path.parent, job_id, record, publication_path)
+        if output is None:
+            return None
+        rows = [dict(arguments=obj(output / 'controller_command.json').get('argv', []))]
+        jobs = {}
+    else:
+        rows = [r for r in obj(root / 'jobs.json', 12 * 1024 * 1024).get('jobs', []) if r.get('id') == job_id]
+        jobs = obj(root / 'status.json', 20 * 1024 * 1024).get('jobs', {})
+        if len(rows) != 1 or job_id not in jobs:
+            return None
+        record = jobs[job_id]
+        parent = Path(rows[0]['lan_parent']) if rows[0].get('lan_request_sha256') and rows[0].get('lan_parent') else root / 'results'
+        output, rec = record_for(parent, job_id, record, publication_path)
     events = []
     params = launch_parameters(rows[0], rec or record)
     result = dict(events=events, parameters=params, integrals={}, integral_source=None, integral_scope=None,
@@ -537,8 +566,9 @@ def detail(root, host, job_id, publication_path):
             result[k] = scalar((rec or record)[k])
     if rec.get('state') == 'running' and isinstance(result.get('started'), (float, int)):
         result['elapsed_seconds'] = max(0, time.time() - result['started'])
-    log = Path((rec or record).get('log') or str(root / 'logs' / (job_id + '.log')))
-    if (log.parent == root / 'logs' and (log.name == job_id + '.log' or log.name.startswith(job_id + '_'))
+    log_root = output.parent.parent if archived else root
+    log = Path((rec or record).get('log') or str(log_root / 'logs' / ((output.name if archived else job_id) + '.log')))
+    if (log.parent == log_root / 'logs' and (log.name == job_id + '.log' or log.name.startswith(job_id + '_'))
             and safe_file(log)):
         result['log_paths'].append(str(log))
     event(events, 'Параметры запуска', select(params, ['--method', '--backend', '--fullauto', '--symmetry',
@@ -549,13 +579,13 @@ def detail(root, host, job_id, publication_path):
     journal = output / 'fullauto_history.jsonl'
     if safe_file(journal):
         result['log_paths'].append(str(journal))
-    matrix, current = chosen_paths(output, rec.get('state'), publication_path)
+    matrix, current = chosen_paths(output, rec.get('state'), publication_path, previous)
     if matrix:
         result['matrix_path'] = str(matrix)
         result['origin'] = str(matrix)
         result['matrix_on_server'] = True
-        marker = obj(output / 'intermediate_current.json')
-        result['assembly'] = stage_assembly(output, matrix, marker if marker.get('matrix') == str(matrix) else {})
+        marker = marker_at(obj(output / 'intermediate_current.json'), output, previous)
+        result['assembly'] = stage_assembly(output, matrix, marker if marker.get('matrix') == str(matrix) else {}, previous)
         tsv = matrix.parent / 'mueller_fullauto_integrals.tsv'
         content = limited(tsv, 48 * 1024)
         if content:
@@ -569,13 +599,13 @@ def detail(root, host, job_id, publication_path):
             result['log_paths'].append(str(integral_log))
     if publication_path and (not current or (matrix and matrix.parent != output)):
         if matrix:
-            marker = obj(output / 'intermediate_current.json')
+            marker = marker_at(obj(output / 'intermediate_current.json'), output, previous)
             if marker.get('matrix') != str(matrix):
                 marker = {}
             evidence_round = result['assembly']['round']
             if type(evidence_round) is int:
                 marker.setdefault('round', evidence_round)
-            prior, _, result['round_series'], result['round_series_coverage'] = history(output, pinned=matrix, marker=marker)
+            prior, _, result['round_series'], result['round_series_coverage'] = history(output, pinned=matrix, marker=marker, previous=previous)
             events.extend(prior)
             schema = obj(matrix.parent / 'matrix_output_schema.json')
             selection = select(schema, ['method', 'full_rows', 'direct_rows', 'support_rows', 'interpolation_policy'])

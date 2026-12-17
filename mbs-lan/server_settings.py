@@ -134,7 +134,7 @@ def diagnose(host, body):
         return [dict(name='SSH',ok=False,detail=str(exc))]
 
 
-_PROBE = """
+_PROBE = (Path(__file__).with_name('gpu_health.py')).read_text() + """
 from pathlib import Path
 import hashlib,json,os,shutil,socket,subprocess
 rows=[]
@@ -166,9 +166,12 @@ can_write=Path(output).is_dir() and os.access(output,os.W_OK|os.X_OK)
 space=(' · свободно %.1f ГиБ' % (shutil.disk_usage(output).free/2**30)) if can_write else ''
 result('Запись результатов',can_write,output+space)
 try:
-    tool=shutil.which('nvidia-smi') or '/usr/lib/wsl/lib/nvidia-smi'
-    gpu=subprocess.run([tool,'--query-gpu=index,name,memory.free','--format=csv,noheader'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=5)
-    result('GPU и свободная видеопамять',gpu.returncode==0,gpu.stdout.decode(errors='replace').strip())
+    tool=windows_gpu_tool()
+    if not tool and blocked_device_query():
+        raise OSError('Опрос GPU временно недоступен.')
+    device=tool or (shutil.which('nvidia-smi') or '/usr/lib/wsl/lib/nvidia-smi',{})
+    gpu=read_gpu_csv(device,'index,name,memory.free',timeout=5).strip()
+    result('GPU и свободная видеопамять, МиБ',bool(gpu),gpu)
 except (OSError,subprocess.SubprocessError) as exc:
     result('GPU',False,exc)
 try:

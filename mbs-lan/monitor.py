@@ -10,7 +10,8 @@ HERE = Path(__file__).resolve().parent
 from settings import SERVERS
 from ssh_transport import remote, root
 HOSTS = tuple(SERVERS)
-probe = (HERE/'lifecycle.py').read_text() + '\n' + (HERE/'monitor_remote.py').read_text()
+probe = '\n'.join((HERE/f).read_text() for f in (
+    'gpu_health.py', 'windows_engine.py', 'lifecycle.py', 'monitor_remote.py'))
 
 
 class Monitor:
@@ -23,6 +24,7 @@ class Monitor:
             self.data = json.loads(self.path.read_text())
         except (OSError, ValueError):
             self.data = {}
+        self.data = {host: d for host, d in self.data.items() if host in HOSTS}
         for item in self.data.values():
             item['online'] = False
 

@@ -27,9 +27,17 @@ def cpu():
 
 def live_acceptance(name, rec):
     command = rec.get('command') or []
-    if (rec.get('state') != 'running' or '--rosette-joined' not in command or
-            not rec.get('pid') or config.get('rosette6_watch', {}).get(name) !=
-            [rec['pid'], rec.get('process_start')]):
+    running = rec.get('state') == 'running' and rec.get('pid')
+    watched = running and config.get('rosette6_watch', {}).get(name) == [
+        rec['pid'], rec.get('process_start')]
+    # A migrated job may retain its original CLI tolerance for replay.
+    # Only advertise the alternate acceptance rule if this exact controller
+    # and job are explicitly opted in by the remote supervisor.
+    key = rec.get('migration_key')
+    imported = (key and name in config.get('rosette6_jobs', {}) and
+                (running or (rec.get('state') == 'queued' and rec.get('restore_attempt'))) and
+                "j['id']==" + repr(name) + " and s.get('migration_key')==" + repr(key) in runner)
+    if '--rosette-joined' not in command or not (watched or imported):
         return {}
     # Use the same evaluator as the live queue. Published snapshot folders are immutable.
     match = re.search(r'import (rosette_accept_([a-f0-9]{10})) as rosette_matrix_accept', runner)
@@ -48,6 +56,8 @@ def live_acceptance(name, rec):
         if original == target:
             return {}
         result = dict(launch_target_percent=100*original, target_percent=100*target)
+        if not running:
+            return result
         out = Path(rec['output'])
         pub = read(out/'intermediate_current.json')
         if not pub.get('snapshot_folder') or 'combined_output95' not in pub:
@@ -145,6 +155,10 @@ for name, rec in s.get('jobs', {}).items():
         row['previous_launch'] = {k:previous.get(k) for k in ('output','command','started')}
     row['transfer_from'] = meta.get('transfer_from')
     row['transfer_to'] = rec.get('transferred_to') or meta.get('transfer_to')
+    if meta.get('resume_mode') in ('fresh', 'checkpoint', 'verified_jobs'):
+        row['transfer_mode'] = meta['resume_mode']
+        if row['transfer_mode'] == 'checkpoint' and 'adaptive=0' in (rec.get('migration_verification') or ''):
+            row['transfer_mode'] = 'verified_jobs'
     if meta.get('review_angles'):
         row['angles'] = meta['review_angles']
     if name in s.get('extra_gpu_wave_wait', {}) and rec.get('state')=='queued':
@@ -182,21 +196,39 @@ for allocation in Path('/sys/fs/btrfs').glob('*/allocation'):
     except (OSError,ValueError):
         pass
 gpus = []
+gpu_error = None
+gpu_engine = None
 try:
-    cmd = shutil.which('nvidia-smi') or '/usr/lib/wsl/lib/nvidia-smi'
-    rows = subprocess.check_output([cmd, '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu',
-                                     '--format=csv,noheader,nounits'], universal_newlines=True,timeout=6)
+    host_tool = windows_gpu_tool()
+    if not host_tool and blocked_device_query():
+        gpu_error = 'Драйвер GPU не отвечает. Повторный опрос отложен.'
+        raise OSError(gpu_error)
+    tool = host_tool or (shutil.which('nvidia-smi') or '/usr/lib/wsl/lib/nvidia-smi', {})
+    try:
+        rows = read_gpu_csv(tool, 'index,name,utilization.gpu,memory.used,memory.total,'
+                                  'temperature.gpu,power.draw,power.limit')
+    except BlockingIOError:
+        gpu_error = 'Windows ещё выполняет предыдущий опрос GPU.'
+        gpu_engine = windows_engine_reading(host_tool)
+        raise
+    except subprocess.TimeoutExpired:
+        gpu_error = 'Опрос GPU через Windows занимает больше 6 с.' if host_tool else 'Драйвер GPU не ответил за 6 с.'
+        raise
     def num(x):
         try:return int(float(x.strip()))
-        except ValueError:return None
-    for i,name,u,used,total,temp in csv.reader(rows.splitlines(),skipinitialspace=True):
-        gpus.append(dict(index=num(i),name=name,util=num(u),used=num(used),total=num(total),temp=num(temp)))
-except (OSError,subprocess.SubprocessError):
-    pass
+        except (ValueError, OverflowError):return None
+    for fields in csv.reader(rows.splitlines(),skipinitialspace=True):
+        i,name,u,used,total,temp = fields[:6]
+        power,limit = (fields[6:] + ['', ''])[:2]
+        gpus.append(dict(index=num(i),name=name,util=num(u),used=num(used),total=num(total),
+                         temp=num(temp),watts=num(power),limit_watts=num(limit)))
+except (OSError,subprocess.SubprocessError,ValueError):
+    gpu_error = gpu_error or 'Показания GPU недоступны.'
 time.sleep(max(0, 0.5 - (time.monotonic()-started)))
 end=cpu()
 print(json.dumps(dict(cpu=round(100*(1-(end[1]-before[1])/max(1,end[0]-before[0])),1),
-                      threads=os.cpu_count(), mem=mem, disks=disks,btrfs=btrfs,gpus=gpus,jobs=jobs,
+                      threads=os.cpu_count(), mem=mem, disks=disks,btrfs=btrfs,gpus=gpus,jobs=jobs,gpu_error=gpu_error,
+                      gpu_engine=gpu_engine,
                       queue_updated=s.get('updated'),paused=(r/'operator.pause').exists(),
                       runner_sha256=hashlib.sha256(runner.encode()).hexdigest(),
                       binary=config.get('binary'), revision=config.get('commit'))))

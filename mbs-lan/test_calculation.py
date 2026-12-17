@@ -17,6 +17,30 @@ f -2 -4 -1
 """
 
 
+class RefinementResourceTests(unittest.TestCase):
+    def test_fresh_controller_uses_backing_disk_and_slot_limits(self):
+        from refine_worker import refinement_environment
+        old=dict(environment={'MBS_HOST_MEM_BUDGET_MB':'8192','OMP_THREAD_LIMIT':'16',
+                              'MBS_FULLAUTO_BACKING_VOLUME':'/mnt/d','MBS_OPTICAL_TEST':'original'})
+        slot={'MBS_HOST_MEM_BUDGET_MB':'4096','OMP_THREAD_LIMIT':'6','CUDA_VISIBLE_DEVICES':'GPU-A',
+              'MBS_FULLAUTO_BACKING_VOLUME':'/mnt/c','MBS_FULLAUTO_PRODUCTIVE_PADDING':'1',
+              'MBS_OPTICAL_TEST':'other','MBS_UNRELATED':'1'}
+        env=refinement_environment(old,slot,True)
+        for key in ('MBS_HOST_MEM_BUDGET_MB','OMP_THREAD_LIMIT','CUDA_VISIBLE_DEVICES',
+                    'MBS_FULLAUTO_BACKING_VOLUME','MBS_FULLAUTO_PRODUCTIVE_PADDING'):
+            self.assertEqual(env[key],slot[key])
+        self.assertEqual(env['MBS_OPTICAL_TEST'],'original')
+        self.assertNotIn('MBS_UNRELATED',env)
+        self.assertEqual(old['environment']['OMP_THREAD_LIMIT'],'16')
+
+    def test_window_keeps_original_schedule(self):
+        from refine_worker import refinement_environment
+        slot={'MBS_FULLAUTO_BACKING_VOLUME':'/mnt/c','MBS_FULLAUTO_PRODUCTIVE_PADDING':'1'}
+        env=refinement_environment({},slot,False)
+        self.assertEqual(env,{'MBS_FULLAUTO_BACKING_VOLUME':'/mnt/c'})
+        self.assertEqual(refinement_environment({}, {}, True),{})
+
+
 class CalculationTests(unittest.TestCase):
     def setUp(self):
         node=dict(standalone=True,cpu_binary='/test/mbs',adda_binary='/test/adda',pip_binary='/test/pip')
