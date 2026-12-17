@@ -90,18 +90,19 @@ def refinement_plan(info, percent, angles):
         if any(k in a for k in ('--fullauto-resume-compatible','--fullauto-cutoff-upgrade','--fullauto-dispatch-pipeline','--analytic-mean-cache')):
             raise ValueError('Исходная команда привязана к другому чекпоинту или внешнему кешу.')
         a[a.index('--fullauto')+1]=eps
-        limit=max(18,int(pop_option('fullauto-depth-max') or 18))
+        # A fresh run must be able to search past a previous failed ceiling.
+        old_limit=int(pop_option('fullauto-depth-max') or 18)
         initial=pop_option('fullauto-depth-start')
         pop_option('fullauto-final-checks')
         audit=pop_option('fullauto-final-audit') or 'off'
-        a.extend(['--fullauto-depth-search','on','--fullauto-depth-max',str(limit),
+        a.extend(['--fullauto-depth-search','on','--fullauto-depth-max','28',
                   '--fullauto-final-checks','on','--fullauto-final-audit',audit])
         counts=prior.get('counts_per_seed')
         if isinstance(counts,list) and counts and isinstance(counts[0],int) and counts[0]>0 and not counts[0]&(counts[0]-1):
             if info['support']['fullauto-initial'] and not any(k in a for k in ('--fullauto-initial','--fullauto_initial','--adaptive-config')):
                 a.extend(['--fullauto-initial',str(counts[0])])
         depth=int(initial) if initial else None
-        if not reset and isinstance(depth,int) and 1<=depth<limit and info['support']['fullauto-depth-start']:
+        if checked and not reset and isinstance(depth,int) and 1<=depth<min(old_limit,28) and info['support']['fullauto-depth-start']:
             a.extend(['--fullauto-depth-start',str(depth)])
         output=next(k for k in ('--output','-o') if k in a)
         a[a.index(output)+1]='@new_output'

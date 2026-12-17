@@ -90,7 +90,7 @@ SHAPE_BY_NAME = {item["value"]: item for item in SHAPES}
 # Values inherited from multispectral_small_20261116/prepare_jobs.py. The joined
 # rosette has its own verified geometry and policy in rosette_joined_release.
 CAMPAIGN = {
-    "fullauto-depth-search": "on", "fullauto-depth-max": 18,
+    "fullauto-depth-search": "on", "fullauto-depth-max": 28,
     "fullauto-final-checks": "on", "fullauto-final-audit": "off",
     "fullauto-max-rounds": 512, "fullauto-cutoffs": "staged",
     "fullauto-resources": "off", "fullauto-workers": "persistent",
@@ -168,7 +168,7 @@ OPTION_HELP = {
     "fullauto-depth-search": "Портал всегда включает автоподбор глубины FullAuto.",
     "fullauto-final-checks": "Портал всегда включает финальную проверку с увеличением глубины.",
     "fullauto-depth-start": "С какой глубины начать автоматический поиск FullAuto.",
-    "fullauto-depth-max": "Верхняя граница поиска, не значение n. Предел выше 12 сохраняет проверку на большей глубине и для невыпуклых частиц.",
+    "fullauto-depth-max": "Портал по умолчанию ищет до n = 28. FullAuto выбирает рабочую глубину и проверяет её при n + 2.",
     "fullauto-depth-pilot": "Начальное число парных ориентаций на набор для сравнения глубин.",
     "fullauto-depth-order": "Задаёт очередность подбора выборки и глубины. auto обычно начинает с выборки на CUDA и с глубины на CPU.",
     "fullauto-depth-sharing": "Проверяет возможность использовать одну трассировку для двух глубин выпуклой частицы.",

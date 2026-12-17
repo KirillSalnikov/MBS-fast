@@ -101,10 +101,10 @@ def checked_command(original,edited,start,adda):
             raise ValueError('Проверьте значение '+key)
     if not adda:
         start_depth=int(after.get('--fullauto-depth-start',['6'])[0])
-        if start_depth>=int(after.get('--fullauto-depth-max',['18'])[0]):
-            raise ValueError('Для автоподбора нужна начальная глубина ниже предела поиска.')
         if '--fullauto-depth-max' not in after:
             raise ValueError('Сохраните верхний предел поиска FullAuto.')
+        if start_depth>=int(after['--fullauto-depth-max'][0]):
+            raise ValueError('Для автоподбора нужна начальная глубина ниже предела поиска.')
     return new
 
 

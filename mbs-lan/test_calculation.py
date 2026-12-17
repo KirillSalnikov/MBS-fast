@@ -37,16 +37,17 @@ class CalculationTests(unittest.TestCase):
                     backend='cuda' if mode=='cuda' else 'cpu'),dict(shape='bullet',advanced=advanced),
                     'gpu' if mode=='cuda' else 'cpu',{'threads':4},'geom','out',edit)
             cmd=make()
-            for flag in ('--fullauto-depth-search on','--fullauto-depth-max 18','--fullauto-final-checks on'):
+            for flag in ('--fullauto-depth-search on','--fullauto-depth-max 28','--fullauto-final-checks on'):
                 self.assertIn(flag,cmd)
                 with self.assertRaises(ValueError): make(cmd.replace(flag,''))
-            for extra in (' -n 12',' --max-reflections 12',' --fullauto-depth-start 18',' --fullauto_depth_search off'):
+            for extra in (' -n 12',' --max-reflections 12',' --fullauto-depth-start 28',' --fullauto_depth_search off'):
                 with self.assertRaises(ValueError): make(cmd+extra)
-            for key,val in [('fullauto-depth-search','off'),('max-reflections',12),('fullauto-final-checks','off'),('fullauto-depth-max',12)]:
+            for key,val in [('fullauto-depth-search','off'),('max-reflections',12),('fullauto-final-checks','off'),('fullauto-depth-max',12),('fullauto-depth-max',29)]:
                 with self.assertRaises(ValueError): make(**{key:val})
             for flag in ('--fullauto-depth-search','--fullauto-final-checks'):
                 with self.assertRaises(ValueError): make(cmd.replace(flag+' on',flag+' off'))
-            with self.assertRaises(ValueError): make(cmd.replace('--fullauto-depth-max 18','--fullauto-depth-max 12'))
+            with self.assertRaises(ValueError): make(cmd.replace('--fullauto-depth-max 28','--fullauto-depth-max 12'))
+            self.assertIn('--fullauto-depth-start 18',make(cmd+' --fullauto-depth-start 18'))
             self.assertIn('--fullauto-depth-max 22',make(**{'fullauto-depth-max':22}))
 
     def test_old_depth_not_reused_for_refinement(self):
@@ -55,13 +56,15 @@ class CalculationTests(unittest.TestCase):
                             (['--fullauto_depth_search','off'],{}),([] ,{'depth_selection_fallback':True}),
                             ([],{'automatic_depth':False}),([],{'final_checks':False})]:
             info=dict(argv=['--output','old','--fullauto','0.04','--fullauto-depth-start','18',
-                            '--fullauto-final-checks','off']+flags,available=True,
+                            '--fullauto-depth-max','18','--fullauto-final-checks','off']+flags,available=True,
                       selected=dict({'target_depth':18,'automatic_depth':True,'final_checks':True},**prior),
                       support={'fullauto-refine-window':True,'fullauto-depth-start':True},
                       kind='disk',root='old',output='old',percent=4)
             plan=refinement_plan(info,5,(0,180))
             self.assertEqual(plan['mode'],'fresh')
             args=plan['args']
+            self.assertEqual(args.count('--fullauto-depth-max'),1)
+            self.assertEqual(args[args.index('--fullauto-depth-max')+1],'28')
             for key in ('-n','--max-reflections','--fullauto_depth_search','--fullauto-depth-start'):
                 self.assertNotIn(key,args)
             for key in ('--fullauto-depth-search','--fullauto-final-checks'):
