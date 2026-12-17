@@ -337,6 +337,54 @@ A new `--output DIR` receives the blocks `T.npz`, settings and times `run.json`,
 - CUDA uses `--batch 64` incidences and `--chunk 1536` directions per averaging batch. Reduce them to save workspace. `--pilot N` processes the first N incidences for timing, allocating full blocks and writing neither matrix nor mean.
 - The uniform SO(3) mean integrates the scattering-plane rotation analytically by matching Fourier orders. The other angles use quadrature exact for the finite expansion. Truncation and physical-optics errors remain.
 
+### Hybrid orientation mean
+
+Build `make tmatrix-cpu -j8` even when using CUDA for the control matrix.
+Use a new output directory for each run.
+
+```bash
+cpu/bin/mbs_po_mpi --tmatrix --ka 20 --depth 8 --hybrid .01 \
+  --pilot-per-seed 64 --max-per-seed 2048 --replicas 8 --rolls 4 \
+  --hybrid-seed 84415 --threads 13 --output results/H20
+```
+
+This separate coherent PO mode uses a finite-band T-matrix with a known
+orientation mean as a control variate. For each of 181 angles it adds the
+sample mean of **direct minus synthesized Mueller matrices** evaluated on
+identical orientations. It uses scrambled Sobol sampling and pointwise
+Student and Fieller intervals as in FullAuto. It keeps the chosen reflection
+depth fixed and evaluates all requested angles directly. The `--fullauto`
+controller and the SSD matrix builder have separate entry points.
+
+- `--hybrid EPS` sets a statistical target, as a fraction of M11 for entries
+  and an absolute tolerance for ratios to M11. No simultaneous coverage,
+  convergence in tracing depth or agreement with Maxwell theory is implied.
+- `--control-depth` defaults to the smaller of 8 and the target depth.
+  The first pilot tries 70% of the requested orders with a reduced grid,
+  then the requested settings if the forecast exceeds the budget. The
+  selected matrix is saved under `control/` unless `--mean-only` is set.
+  Alternatively use `--control-from DIR` with `run.json` and `T.npz` instead
+  of grid flags. The matrix must fit in host memory. CUDA builds the
+  control and averages it. CPU workers evaluate the paired samples.
+- `--replicas` (8) and `--hybrid-seed` (71031) set the number of independent
+  scrambles per stage and the first seed. `--rolls` (1 to 64, default 1)
+  shares each trace across uniformly spaced planes with a random shift.
+  `--pilot-per-seed` (32) and `--max-per-seed` (512) are powers of two.
+  The latter limits incidences per scramble per production pass. A second
+  independent pass replaces unresolved angles below the cap. Each look
+  uses 97.5% pointwise intervals to account for the two possible looks.
+- Check `run.json`, `allocation.csv`, `half_width95.csv` and
+  `ratio_width95.csv`. Exit code 3 means at least one angle remained
+  unresolved. The output is then `mueller_partial.csv` instead of `mueller.csv`.
+  `replicas.npz` records pilot and final replicates.
+- On a convex column, `--backend cpu --depth-pair d --depth D` with
+  `0 <= d < D` computes only the paired direct difference at two depths.
+  `--beam-importance` sets the direct relative cutoff, default 0. Depths above
+  30 require a nonabsorbing column. This diagnostic can run alongside a
+  streamed calculation without loading its matrix. `delta.csv` contains
+  the change and the confidence scale uses the observed deeper M11.
+  It cannot test the matrix orders or the omitted tail beyond D.
+
 ### CUDA and SSD streaming
 
 `--stream` supports all the shapes above on CUDA. The prism, droxtal and hollow prism use $D_{6h}$. Bullets use $C_{6v}$ with both incident hemispheres and cross-parity coupling. Other shapes and `--symmetry none` keep all signed azimuth differences and all 16 Mueller elements. These cases may require much more space. The default `--max-m` equals the output order outside $D_{6h}$. The same `--ri`, `--abs-points` and `--wavelength-um` apply. Start a new directory when changing the shape or optical parameters. It uses compressed spectral blocks, azimuth cutoff `--max-m` and a separate grid scaled from ka=400. Its default depth is 34. Estimate storage first.

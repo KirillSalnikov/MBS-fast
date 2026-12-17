@@ -2,3 +2,4 @@
 /__pycache__/
 /po_cuda
 /po_polar.so
+/po_synthesis.so

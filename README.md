@@ -94,6 +94,13 @@ See [T-matrix flags and SSD streaming](docs/MANUAL.md#t-matrix-mode) ·
 [Руководство](docs/MANUAL_RU.md#режим-т-матрицы) ·
 [Алгоритм и проверки](experiments/po_tmatrix/README.md).
 
+For a **hybrid orientation mean**, build the CPU helpers and use
+`--tmatrix --hybrid 0.01`. A pilot selects the control orders. Paired
+scrambled Sobol samples then estimate the difference between direct PO and
+the reconstructed field after conversion to Mueller matrices. The tolerance
+applies to orientation sampling at fixed optical settings.
+See [hybrid controls and depth checks](docs/MANUAL.md#hybrid-orientation-mean).
+
 ## First calculation: one command
 
 A hexagonal column with axial length 5 µm and basal diameter 2 µm, wavelength

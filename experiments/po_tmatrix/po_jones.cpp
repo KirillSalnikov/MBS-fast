@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <omp.h>
 #include <vector>
@@ -91,16 +92,26 @@ struct Worker {
         tracer.SetHandler(&field);
     }
 
-    void prepare(double beta, double gamma, bool simd, bool report) {
+    void trace(double beta, double gamma) {
         if (matched)
             return; // This worker's beam list is always empty.
         particle->Rotate(beta, gamma, 0);
         rays.clear();
         tracer.m_scattering->FormShadowBeam(rays);
         tracer.m_scattering->ScatterLight(beta, gamma, rays);
+    }
+
+    void prepare(double beta, double gamma, bool simd, bool report) {
+        trace(beta, gamma);
+        if (matched)
+            return;
         field.PrepareBeams(rays, 1., o);
         if (report)
             std::fprintf(stderr, "%zu %zu\n", rays.size(), o.beams.size());
+        classify(simd);
+    }
+
+    void classify(bool simd) {
 #ifdef PO_DETECTOR_SIMD
         use_simd = simd;
         if (simd) {
@@ -121,6 +132,62 @@ struct Worker {
                   bool parallel, bool simd, bool report) {
         prepare(beta, gamma, simd, report);
         propagate(beta, gamma, grid, points, output, parallel);
+    }
+
+    // In a convex prism, terminating early removes only later outgoing rays.
+    // Compute J_low and J_extra once. Add amplitudes BEFORE forming Mueller
+    // matrices so that the coherent cross term survives the subtraction.
+    void paired(double beta, double gamma, const Detector *grid, size_t points,
+                Row *high, Row *low, int depth, bool simd) {
+        trace(beta, gamma);
+        if (matched)
+            return; // both buffers are zero initialized
+        auto keep = [depth](const Beam &b) {
+            return b.lastFacetId == __INT_MAX__ || b.nActs <= depth;
+        };
+        // A relative threshold depends on the maximum at each depth. If
+        // these differ, share the trace only. PrepareBeams mutates its input.
+        if (field.m_beamCutoffImportanceRel > 0) {
+            double allMax = 0, lowMax = 0;
+            for (auto &b : rays) {
+                if (b.lastFacetId == __INT_MAX__) continue;
+                const double w = b.J.Norm() * b.Area();
+                allMax = std::max(allMax, w);
+                if (keep(b)) lowMax = std::max(lowMax, w);
+            }
+            if (lowMax != allMax) {
+                std::vector<Beam> subset;
+                for (const auto &b : rays)
+                    if (keep(b)) subset.push_back(b);
+                field.PrepareBeams(subset, 1., o);
+                classify(simd);
+                propagate(beta, gamma, grid, points, low, false);
+                field.PrepareBeams(rays, 1., o);
+                classify(simd);
+                propagate(beta, gamma, grid, points, high, false);
+                return;
+            }
+        }
+        field.PrepareBeams(rays, 1., o);
+        PreparedOrientation extra;
+        size_t kept = 0;
+        for (auto &b : o.beams) {
+            if (!b.isExternal && b.nActs > depth) {
+                extra.beams.emplace_back(std::move(b));
+            } else {
+                if (&o.beams[kept] != &b) o.beams[kept] = std::move(b);
+                ++kept;
+            }
+        }
+        o.beams.resize(kept);
+        classify(simd);
+        propagate(beta, gamma, grid, points, low, false);
+        o.beams.swap(extra.beams);
+        classify(simd);
+        propagate(beta, gamma, grid, points, high, false);
+        for (size_t j = 0; j < points; ++j)
+            for (int k = 0; k < 8; ++k)
+                high[j][k] += low[j][k];
     }
 
     void propagate(double beta, double gamma, const Detector *grid, size_t points, Row *output,
@@ -257,9 +324,52 @@ static int mapped(int argc, char **argv, int fd, bool simd) {
 }
 #endif
 
+// One scattering plane per incidence. The wire layout is documented by
+// hybrid.planes. A negative lower depth requests just the target amplitude.
+static int planes(int argc, char **argv, int lower, bool simd) {
+    if (!po_particle::valid(argc, argv, 6) || lower < -1 || lower >= std::atoi(argv[5]))
+        return 2;
+    uint64_t sizes[2];
+    if (std::fread(sizes, sizeof(uint64_t), 2, stdin) != 2 || !sizes[0] || !sizes[1] ||
+        sizes[0] > 4096 || sizes[1] > 181*64 || sizes[0]*sizes[1] > (1u << 20))
+        return 3;
+    const size_t count = sizes[0], n = sizes[1], total = count * n;
+    std::vector<std::array<double, 2>> angles(count);
+    std::vector<Detector> grids(total);
+    std::vector<Row> out((lower < 0 ? 1 : 2) * total);
+    if (std::fread(angles.data(), sizeof(angles[0]), count, stdin) != count ||
+        std::fread(grids.data(), sizeof(Detector), total, stdin) != total)
+        return 4;
+    const int workers = std::min(int(count), omp_get_max_threads());
+    std::vector<std::unique_ptr<Worker>> pool;
+    for (int i = 0; i < workers; ++i)
+        pool.emplace_back(new Worker(argc, argv));
+    std::exception_ptr failure;
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
+    for (int i = 0; i < int(count); ++i) {
+        try {
+            Worker &w = *pool[omp_get_thread_num()];
+            const double beta = M_PI - angles[i][0], gamma = -angles[i][1];
+            const Detector *g = grids.data() + i*n;
+            Row *high = out.data() + i*n;
+            if (lower < 0)
+                w.evaluate(beta, gamma, g, n, high, false, simd, false);
+            else
+                w.paired(beta, gamma, g, n, high, high+total, lower, simd);
+        } catch (...) {
+#pragma omp critical
+            { if (!failure) failure = std::current_exception(); }
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+    return std::fwrite(out.data(), sizeof(Row), out.size(), stdout) == out.size() ? 0 : 6;
+}
+
 int main(int argc, char **argv) try {
     const bool report = std::getenv("PO_REPORT_BEAMS") != nullptr;
     const bool simd = std::getenv("PO_CPU_SCALAR") == nullptr;
+    if (argc >= 8 && !std::strcmp(argv[argc - 2], "--planes"))
+        return planes(argc - 2, argv, std::atoi(argv[argc - 1]), simd);
 #ifdef __linux__
     if (argc >= 8 && !std::strcmp(argv[argc - 2], "--mmap"))
         return mapped(argc - 2, argv, std::atoi(argv[argc - 1]), simd);

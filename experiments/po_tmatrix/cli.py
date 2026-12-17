@@ -97,6 +97,38 @@ def parser(default_backend):
     )
     p.add_argument("--batch", type=positive, help="CUDA incidence batch (default: 64)")
     p.add_argument("--chunk", type=positive, help="CUDA mean batch (default: 1536)")
+    h = p.add_argument_group("paired orientation corrections (requires make tmatrix-cpu)")
+    h.add_argument(
+        "--hybrid",
+        type=float,
+        metavar="EPS",
+        help="target pointwise 95%% half-width / M11 at fixed depth, e.g. .01",
+    )
+    mode = h.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--control-depth", type=int, help="build the control at this depth (default: min(8, depth))"
+    )
+    mode.add_argument("--control-from", type=Path, help="reuse a directory containing T.npz")
+    mode.add_argument(
+        "--depth-pair", type=int, help="only estimate deep minus shallow PO at this lower depth"
+    )
+    h.add_argument(
+        "--beam-importance", type=float, default=0.0, help="relative cutoff for direct PO"
+    )
+    h.add_argument(
+        "--pilot-per-seed", type=positive, default=32, help="pilot orientations per scramble"
+    )
+    h.add_argument(
+        "--max-per-seed", type=positive, default=512, help="independent production cap per scramble"
+    )
+    h.add_argument("--replicas", type=positive, default=8, help="scrambles per stage")
+    h.add_argument(
+        "--rolls",
+        type=positive,
+        default=1,
+        help="uniformly shifted scattering planes per traced incidence (1 to 64)",
+    )
+    h.add_argument("--hybrid-seed", type=int, default=71031, help="first pilot scramble seed")
     p.add_argument(
         "--stream",
         action="store_true",
@@ -112,6 +144,46 @@ def check(p, a):
         p.error(str(exc))
     if not math.isfinite(a.ka) or a.ka <= 0 or a.depth < 0:
         p.error("ka must be finite and positive, depth must be nonnegative")
+    optics = {
+        "index": a.ri[0],
+        "wavelength": a.wavelength_um,
+        "aspect": shape.aspect or DEFAULT_ASPECT,
+        "shape": shape,
+    }
+    if a.hybrid is not None:
+        if not 0 < a.hybrid < 1 or not 0 <= a.beam_importance < 1:
+            p.error("require 0 < hybrid < 1 and 0 <= beam-importance < 1")
+        if (
+            a.pilot
+            or a.build_only
+            or a.replicas < 2
+            or not 0 <= a.hybrid_seed <= 2**32 - 3 * a.replicas
+        ):
+            p.error("hybrid requires >=2 replicas, valid seeds and no --pilot or --build-only")
+        if a.rolls > 64:
+            p.error("--rolls accepts 1 to 64 planes per incidence")
+        if any(v & (v - 1) or v > 2**30 for v in (a.pilot_per_seed, a.max_per_seed)):
+            p.error("hybrid sampling counts must be powers of two up to 2^30")
+        if a.depth > 30 and (shape.kind != 1 or shape.kappa):
+            p.error("hybrid depth >30 requires a nonabsorbing convex column")
+        if a.depth_pair is not None:
+            if shape.kind != 1 or not 0 <= a.depth_pair < a.depth or a.backend != "cpu":
+                p.error("--depth-pair requires a CPU column and 0 <= lower depth < depth")
+            if a.mean_only or a.batch or a.chunk or any(getattr(a, k) for k in GRID):
+                p.error("depth difference has no T-matrix grid, mean or CUDA options")
+            return optics
+        if a.control_from is not None:
+            if not all((a.control_from / f).is_file() for f in ("T.npz", "run.json")) or any(
+                getattr(a, k) for k in GRID
+            ):
+                p.error("--control-from needs T.npz and run.json and replaces all grid options")
+            if a.batch or (a.chunk and a.backend == "cpu"):
+                p.error("only --chunk on CUDA applies to a saved matrix")
+            return optics
+        if a.control_depth is None:
+            a.control_depth = min(8, a.depth)
+        if not 0 <= a.control_depth <= a.depth:
+            p.error("control depth must be between zero and target depth")
     ref = next((v for k, v in PRESETS.items() if a.ka <= k), None)
     if shape.kind == 2 and 10 < a.ka <= 20:
         ref = BULLET_20
@@ -138,12 +210,7 @@ def check(p, a):
         a.chunk = a.chunk or 1536
         if a.batch > 4096 or a.batch * 2 * a.nout**2 > (2**31 - 1) // 8:
             p.error("CUDA batch exceeds the worker limit, reduce --batch")
-    return {
-        "index": a.ri[0],
-        "wavelength": a.wavelength_um,
-        "aspect": shape.aspect or DEFAULT_ASPECT,
-        "shape": shape,
-    }
+    return optics
 
 
 def block_bytes(a, sym):
@@ -173,10 +240,29 @@ def main(default_backend, argv):
         return stream_matrix.main(rest)
     p = parser(default_backend)
     a = p.parse_args(argv)
+    if a.hybrid is None and any(
+        x.split("=")[0]
+        in {
+            "--control-from",
+            "--depth-pair",
+            "--control-depth",
+            "--beam-importance",
+            "--pilot-per-seed",
+            "--max-per-seed",
+            "--replicas",
+            "--hybrid-seed",
+            "--rolls",
+        }
+        for x in argv
+    ):
+        p.error("paired correction options require --hybrid EPS")
     optics = check(p, a)
     sym = optics["shape"].symmetry
     configure(a.threads)
     if a.dry_run:
+        if a.depth_pair is not None or a.control_from is not None:
+            print(json.dumps({**vars(a), "group": sym.name}, indent=2, default=str))
+            return
         print(
             json.dumps(
                 {
@@ -195,6 +281,20 @@ def main(default_backend, argv):
         return
     if a.folder.exists():
         p.error(f"output already exists: {a.folder}. Choose a new directory")
+    if a.hybrid is not None:
+        if not os.access(Path(__file__).with_name("po_jones"), os.X_OK):
+            p.error("hybrid corrections require make tmatrix-cpu")
+        if a.depth_pair is None and not Path(__file__).with_name("po_synthesis.so").is_file():
+            p.error("rebuild the hybrid helpers with make tmatrix-cpu")
+        if (
+            a.backend == "cuda"
+            and not a.control_from
+            and not os.access(Path(__file__).with_name("po_cuda"), os.X_OK)
+        ):
+            p.error("missing po_cuda. Build from the project root with make tmatrix-gpu")
+        from hybrid import calculate
+
+        return calculate(a, optics)
     worker = "po_cuda" if a.backend == "cuda" else "po_jones"
     if not os.access(Path(__file__).with_name(worker), os.X_OK):
         target = "gpu" if a.backend == "cuda" else "cpu"
