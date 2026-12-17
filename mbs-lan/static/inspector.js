@@ -43,6 +43,7 @@ const fracKeys=new Set(['epsilon','combined_output95','combined_error95','interp
 function showValue(k,v){
  if(v==null)return '—';
  if(typeof v==='boolean')return v?'да':'нет';
+ if(unavailableBound(v))return 'Нет оценки';
  if(typeof v==='number')return fracKeys.has(k)?fmtScientific(v*100)+'%':fmtScientific(v);
  if(Array.isArray(v)&&v.length<=12&&v.every(x=>x===null||typeof x!=='object'))return v.map(x=>showValue(k,x)).join(' / ');
  if(typeof v==='object')return JSON.stringify(v);
@@ -103,10 +104,11 @@ function eventSeries(events){
    else continue;
    for(const [suffix,n] of vals){
     const key=k+suffix;if(!out.has(key))out.set(key,{label:nativeName(k)+suffix,key:k,x:[],y:[],text:[]});
-    const o=out.get(key);o.x.push(i+1);o.y.push(fracKeys.has(k)?100*n:n);o.text.push(e.step+(e.round!=null?' · раунд '+e.round:''));
+    const o=out.get(key);o.x.push(i+1);o.y.push(estimatePoint(n,fracKeys.has(k)));o.text.push(e.step+(e.round!=null?' · раунд '+e.round:''));
    }
   }
  }
+ for(const [key,trace] of out)if(!trace.y.some(Number.isFinite))out.delete(key);
  return out;
 }
 function renderInspector(d,seq){
@@ -114,8 +116,8 @@ function renderInspector(d,seq){
  const events=d.events||[],series=eventSeries(events),r=d.round_series||{};
  if(Array.isArray(r.round)){
   for(const [k,vals] of Object.entries(r)){
-   if(k==='round'||!Array.isArray(vals)||r.round.length!==vals.length||!vals.some(Number.isFinite))continue;
-   series.set('round.'+k,{roundAxis:true,label:nativeName(k)+' · по раундам',key:k,x:r.round,y:vals.map(n=>Number.isFinite(n)?(fracKeys.has(k)?100*n:n):null),text:r.round.map(n=>'Раунд '+n)});
+   if(k==='round'||!Array.isArray(vals)||r.round.length!==vals.length||!vals.some(n=>Number.isFinite(n)&&!unavailableBound(n)))continue;
+   series.set('round.'+k,{roundAxis:true,label:nativeName(k)+' · по раундам',key:k,x:r.round,y:vals.map(n=>estimatePoint(n,fracKeys.has(k))),text:r.round.map(n=>'Раунд '+n)});
   }
  }
  const choices=[['Целевая глубина n',['target_depth','physical_target_depth']],['Азимуты φ',['phi','selected_phi','phi_points']],['Опорные θ',['round.support_theta','support_theta','support_rows']],['Базовые ориентации',['round.peak_level0_count','peak_level0_count']]];

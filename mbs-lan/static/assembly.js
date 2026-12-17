@@ -23,8 +23,9 @@ function rangeText(a,b){
  return fmt(a,0)+(a===b?'':'–'+fmt(b,0));
 }
 function assemblyMetric(name,value,prior,unit='',digits=0){
+ if(unavailableBound(value))return '<div><small>'+esc(name)+'</small><b>Нет оценки</b></div>';
  if(!Number.isFinite(value))return '';
- const change=Number.isFinite(prior)?value-prior:null;
+ const change=Number.isFinite(prior)&&!unavailableBound(prior)?value-prior:null;
  const delta=change==null?'':change===0?'без изменения':(change>0?'+':'')+fmt(change,digits)+unit;
  return '<div><small>'+esc(name)+'</small><b>'+fmt(value,digits)+esc(unit)+'</b><small>'+esc(delta)+'</small></div>';
 }
@@ -82,12 +83,12 @@ function composition(a){
 }
 function drawRoundMap(box,frames,choose){
  const columns=[['peak_level0_count','База N'],['support_theta','Опорные θ'],['evaluated_theta','Прямые θ'],['output_statistical95','Стат. ошибка, %']]
-  .filter(([key])=>frames.some(r=>Number.isFinite(r[key])));
+  .filter(([key])=>frames.some(r=>Number.isFinite(r[key])&&!unavailableBound(r[key])));
  if(frames.length<2||!columns.length)return;
  const plot=box.querySelector('.roundMap');
  const x=frames.map(r=>String(r.round)),y=columns.map(k=>k[1]),z=[],raw=[];
  for(const [key] of columns){
-  const actual=frames.map(f=>Number.isFinite(f[key])?f[key]*(key==='output_statistical95'?100:1):null);
+  const actual=frames.map(f=>estimatePoint(f[key],key==='output_statistical95'));
   const valid=actual.filter(Number.isFinite),lo=Math.min(...valid),hi=Math.max(...valid);
   raw.push(actual.map(v=>v==null?'—':fmtScientific(v)));
   z.push(actual.map(v=>v==null?null:hi>lo?(v-lo)/(hi-lo):0.4));

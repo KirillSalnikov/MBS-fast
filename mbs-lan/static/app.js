@@ -488,15 +488,3 @@ const gc=$('geomCanvas');let drag=null;
 gc.onpointerdown=e=>{drag=[e.clientX,e.clientY];gc.setPointerCapture(e.pointerId)};
 gc.onpointermove=e=>{if(!drag)return;geomAz+=(e.clientX-drag[0])*.012;geomEl=Math.max(-1.55,Math.min(1.55,geomEl+(e.clientY-drag[1])*.012));drag=[e.clientX,e.clientY];paintGeometry()};
 gc.onpointerup=gc.onpointercancel=()=>{drag=null};new ResizeObserver(paintGeometry).observe(gc);
-
-function queueAccuracy(j) {
-  const native = j.error == null ? '—' : fmt(j.error * 100, 3) + '%';
-  const limit = j.target_percent == null ? '' : '<small>Допуск ' + fmt(j.target_percent, 4) + '%</small>';
-  const a = j.acceptance;
-  if (j.go_intervals) return native+limit+'<small>Контроль · '+(j.go_control?j.go_control.map(v=>fmt(v,3)+'°').join('–'):'все углы')+'</small>';
-  if (!a) return native + limit;
-  const launch = '<small>Оценка запуска на ' + fmt(j.launch_target_percent, 4) + '%: ' + native + '</small>';
-  if (a.state !== 'evaluated') return (a.state === 'awaiting' ? 'Ожидание матрицы' : 'Оценка матрицы недоступна') + limit + launch;
-  const tests = a.violations == null ? 'Проверка угловой сетки не пройдена' : 'Парных проверок за допуском: ' + a.violations;
-  return fmt(a.bound * 100, 3) + '%' + limit + '<small>Матрица раунда ' + a.round + ' · ' + tests + '</small>' + (a.interpolation == null ? '' : '<small>Интерполяция: ' + fmt(a.interpolation * 100, 3) + '%</small>') + launch;
-}

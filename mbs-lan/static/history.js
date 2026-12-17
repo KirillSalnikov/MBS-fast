@@ -58,7 +58,7 @@ const runLogView=(()=>{
        '<td><button class="jobLink" type="button" data-details>'+esc(name(r))+'</button><small>'+esc(dateTime(at))+'</small><small>'+esc(title(r))+'</small>'+matrix+'<button type="button" class="jobLink launchQuick" data-history-command>Команда</button></td>'+
        '<td>'+esc(methods[r.method]||r.method)+'<small>λ '+fmt(r.wave,6)+' мкм</small></td>'+
        '<td>'+esc(r.host)+'<small>'+esc(worker)+'</small></td>'+
-       '<td><span class="chip '+state+'">'+esc(status)+'</span>'+(r.error!=null?'<small>Ошибка '+fmt(100*r.error,4)+'%</small>':'')+'</td>'+
+       '<td><span class="chip '+state+'">'+esc(status)+'</span>'+(r.error!=null?'<small>Ошибка '+errorPercent(r.error,4,'не определена')+'</small>':'')+'</td>'+
        '<td>'+esc(duration(r.elapsed_seconds))+(finished?'<small>'+esc(dateTime(r.finished))+'</small>':'')+'</td>'+
        '<td><small title="'+esc(r.archive_note)+'">'+esc(fileLabel(r))+'</small>'+(isAdmin&&r.archive_bytes?'<small>'+bytes(r.archive_bytes)+'</small>':'')+links(r,false)+'</td></tr>';
    }).join('')||'<tr><td colspan="7">Нет запусков с такими параметрами.</td></tr>';
@@ -99,7 +99,7 @@ const runLogView=(()=>{
    return lines.length?'<dl class="paramsList">'+lines.join('')+'</dl>':'';
  }
  const range=(pair,digits=0)=>pair?.length===2?(pair[0]===pair[1]?fmt(pair[0],digits):pair.map(v=>fmt(v,digits)).join(' – ')):null;
- const percent=v=>v==null?null:fmt(v*100,5)+' %';
+ const percent=v=>v==null?null:errorPercent(v,5);
  const yesNo=v=>v==null?null:v?'Да':'Нет';
  function metrics(items){
    return '<div class="integralgrid runMetrics">'+items.filter(([,v])=>v!=null&&v!=='—').map(([k,v])=>

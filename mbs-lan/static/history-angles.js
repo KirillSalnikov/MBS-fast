@@ -17,7 +17,7 @@ async function showHistoryAngles(root,row,d,seq){
        p.sum=p.levels.reduce((x,y)=>x+y,0);
      }
      const err=statistical?p.statistical95:p.error;
-     if(err!=null)p.pct=err*100;
+     p.pct=estimatePoint(err,true);
    }
    const measures={};
    if(width){
