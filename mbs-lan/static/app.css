@@ -195,3 +195,10 @@ aside{overflow-y:auto}
 .launchStep{margin-top:.7rem;min-width:0}
 .launchStep pre{margin:.45rem 0 1.1rem;line-height:1.55;font-size:.86rem;white-space:pre-wrap;overflow-wrap:anywhere}
 .launchStep button{padding:.35rem .65rem}
+
+.depth-panel{padding:16px;margin:14px 0 18px;border:1px solid #d5cdf9;border-radius:12px;background:#f6f5ff}
+.depth-panel h3{margin:0 0 12px;color:#403783;font-size:1rem}
+.depth-panel .depth-result{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px;margin-top:12px;padding:10px 12px;background:#e9e5ff;color:#3e3089;border-radius:8px;font-weight:600}
+.depth-result strong{font-size:1.28rem;font-variant-numeric:tabular-nums}
+.depth-panel>small{display:block;margin-top:7px;line-height:1.45}
+#depthSwitch{margin-top:8px;font-size:.85rem;padding:6px 10px}

@@ -73,6 +73,29 @@ out.mkdir()
     def run_op(self, op):
         return handle(self.root, self.host, op, self.jobs, ctl=self.ctl)
 
+    def test_depth_build_uses_admitted_gpu_and_verified_binary(self):
+        import refine_worker
+        config=json.loads((self.root/'config.json').read_text())
+        config.update(binary=str(self.root/'old/bin/solver'),checkpoint=True)
+        self.write('config.json',config)
+        exe=self.root/'new/bin/solver'
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b'checked')
+        node=dict(depth_cuda_binary=str(exe),depth_cuda_parent=config['binary'],
+                  depth_cuda_sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
+        with patch.dict(dispatch.SERVERS,{self.host:node}):
+            row=dispatch._record(self.host,'lan_test',dict(depth_budget_percent=1.5,tolerance_percent=4))
+        with patch.dict(os.environ,OMP_NUM_THREADS='6'),patch.object(os,'execve') as launch:
+            refine_worker.launch_depth_controller(self.root,row,self.root/'result')
+            binary,args,env=launch.call_args[0]
+            self.assertEqual(binary,str(exe))
+            self.assertEqual(args[args.index('--fullauto-dispatch-threads')+1],'6')
+            self.assertEqual(args[args.index('--fullauto-depth-percent')+1],'37.5')
+            self.assertIn('--checkpoint',args)
+            exe.write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                refine_worker.launch_depth_controller(self.root,row,self.root/'result')
+
     def test_dry_busy_and_lock_never_write(self):
         before = (self.root / 'jobs.json').read_bytes()
         self.assertEqual(self.run_op('check')['lan_a']['state'], 'dry_run')

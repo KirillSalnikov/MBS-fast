@@ -50,6 +50,29 @@ class CalculationTests(unittest.TestCase):
             self.assertIn('--fullauto-depth-start 18',make(cmd+' --fullauto-depth-start 18'))
             self.assertIn('--fullauto-depth-max 22',make(**{'fullauto-depth-max':22}))
 
+    def test_depth_share(self):
+        flag='fullauto-depth-percent'
+        for method,backend in [('po','cpu'),('go','cpu'),('po','cuda')]:
+            def build(value):
+                p=dict(shape='bullet',tolerance_percent=4,advanced={flag:value,'fullauto-depth-max':20})
+                return calculation.prepare(dict(method=method,backend=backend),p,
+                    'gpu' if backend=='cuda' else 'cpu',{'threads':4},'geom','out',None)
+            self.assertIn('--fullauto-depth-percent 32.5',build(32.5))
+            self.assertIn('--fullauto-depth-max 20',build(50))
+            for bad in [0,-5,61,True,'nan']:
+                with self.assertRaises(ValueError):build(bad)
+        self.assertEqual(parameters.effective_tolerances({})['depth_percent'],1)
+        p=dict(tolerance_percent=4,depth_budget_percent=1.5)
+        self.assertIn('37.5',parameters.build_arguments(p))
+        self.assertEqual(parameters.effective_tolerances(p)['depth_percent'],1.5)
+        with self.assertRaises(ValueError):parameters.build_arguments(dict(p,depth_budget_percent=3))
+        with self.assertRaises(ValueError):parameters.build_arguments(dict(p,advanced={flag:40}))
+        p=dict(tolerance_percent=4,advanced={flag:50})
+        b=parameters.effective_tolerances(p,backend='cpu')
+        self.assertEqual((b['depth_percent'],b['orientation_ceiling_percent']),(2,2))
+        p['angular_budget_percent']=0.5
+        self.assertEqual(parameters.effective_tolerances(p)['depth_percent'],1)
+
     def test_old_depth_not_reused_for_refinement(self):
         from refine_worker import refinement_plan
         for flags,prior in [(['-n','12'],{}),(['--max-reflections','12'],{}),

@@ -910,6 +910,14 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
             if(config.method!=RunMethod::GeometricalOptics||!std::isfinite(lo)||!std::isfinite(hi)||lo<0||hi>180||lo>=hi)
                 Fail("GO check range requires GO fullauto and 0 <= MIN < MAX <= 180.","use --method go --fullauto EPS --fullauto-go-check-range MIN MAX.");
         }
+        if(args.IsCatched("fullauto_depth_percent")){
+            const double share=DoubleValue(args,"fullauto_depth_percent");
+            // Leave room for interpolation (25%), cutoffs (12.5%) and other active reserves.
+            if(!std::isfinite(share)||share<=0||share>60)
+                Fail("invalid fullauto depth percentage.","use a positive share up to 60 percent of the total tolerance.");
+            if(args.IsCatched("n")||(args.IsCatched("fullauto_depth_search")&&args.GetStringValue("fullauto_depth_search")=="off"))
+                Fail("depth percentage requires automatic depth search.","remove fixed depth or the percentage.");
+        }
         const int depthStart=args.IsCatched("fullauto_depth_start")?IntValue(args,"fullauto_depth_start"):6;
         const int depthMax=args.IsCatched("fullauto_depth_max")?IntValue(args,"fullauto_depth_max"):18;
         if(depthStart<1||depthMax<depthStart||depthMax>28)Fail("invalid fullauto depth search range.","use 1 <= start <= max <=28; max+2 is checked independently.");

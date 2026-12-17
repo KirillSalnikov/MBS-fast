@@ -64,6 +64,13 @@ def _record(host, key, params, placement=None):
     i = args.index('--ri')
     row = dict(id=key, host=host, shape=name, size_um=float(size['default'] if size_value in (None, '') else size_value),
                wavelength_um=args[args.index('--wavelength-um') + 1], ri=args[i + 1:i + 3], arguments=args)
+    # Existing queue daemons can start a different verified build in an admitted
+    # slot through the same per-job launcher used for fresh refinements.
+    node=SERVERS.get(host,{})
+    if '--fullauto-depth-percent' in args and node.get('depth_cuda_binary'):
+        row['lan_refinement']=dict(mode='fresh',depth_controller=True,
+            binary=node['depth_cuda_binary'],parent_binary=node['depth_cuda_parent'],
+            sha256=node['depth_cuda_sha256'])
     if name == 'uploaded':
         row.update(lan_particle=params['particle_id'],particle_name=params.get('particle_name',''))
     # Replays with equivalent optical requests share one native ID and destination.

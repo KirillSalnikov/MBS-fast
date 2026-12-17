@@ -586,7 +586,7 @@ def geometry_model(body:dict):
 
 @app.post('/api/budgets')
 def budgets(body:dict):
-    try:return parameters.effective_tolerances(body)
+    try:return parameters.effective_tolerances(body,backend=body.get("backend","cuda"))
     except (ValueError,TypeError,KeyError,ArithmeticError) as exc:raise HTTPException(422,str(exc))
 
 

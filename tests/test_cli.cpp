@@ -462,6 +462,13 @@ int main()
         auto badmodel=automatic;badmodel.insert(badmodel.end(),{"--fullauto-initial-model","bad"});ExpectFailure("invalid initial model",badmodel,"expects empirical or xi");
         auto search=automatic;search.insert(search.end(),{"--fullauto-depth-search","on","--fullauto-depth-start","6","--fullauto-depth-max","18"});ExpectSuccess("automatic physical depth search",search);
         auto fixed=automatic;fixed.insert(fixed.end(),{"--max-reflections","8","--fullauto-depth-search","off"});ExpectSuccess("explicit depth remains fixed",fixed);
+        auto share=search;share.insert(share.end(),{"--fullauto-depth-percent","32.5"});
+        ExpectSuccess("custom depth share",share);
+        for(const char* x:{"0","-1","60.01"}){
+            share.back()=x;ExpectFailure("invalid depth share",share,"depth");
+        }
+        auto fixedShare=fixed;fixedShare.insert(fixedShare.end(),{"--fullauto-depth-percent","25"});
+        ExpectFailure("fixed depth rejects share",fixedShare,"automatic depth");
         auto conflict=fixed;conflict.back()="on";ExpectFailure("explicit depth rejects forced search",conflict,"explicit max-reflections fixes depth");
         for(const auto& extra:std::vector<std::vector<std::string>>{{"--fullauto-depth-start","19"},{"--fullauto-depth-max","29"},{"--fullauto-depth-search","auto"}}){auto bad=automatic;bad.insert(bad.end(),extra.begin(),extra.end());ExpectFailure("invalid depth setting "+extra[0],bad,"depth");}
         auto unused=fixed;unused.insert(unused.end(),{"--fullauto-depth-max","18"});ExpectFailure("fixed depth rejects unused ceiling",unused,"unused with explicit");

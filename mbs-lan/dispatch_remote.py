@@ -514,6 +514,11 @@ def handle(root, host, op, requests, ctl=systemctl):
         return matrix(root, key, lan_only=op == 'matrix')
     if not 1 <= len(requests) <= 256 or any(not re.fullmatch(r'lan_[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}', k) for k in requests):
         raise ValueError('invalid job IDs')
+    if op in ('check','append'):
+        for row in requests.values():
+            launch=row.get('lan_refinement',{})
+            if launch.get('depth_controller') and config['binary']!=launch['parent_binary']:
+                raise ValueError('Версия решателя изменилась. Обновите сборку для выбора допуска глубины.')
     if op == 'append':
         return append(root, requests, ctl)
     _, _, _, answers = snapshot(root, requests)

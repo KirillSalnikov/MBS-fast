@@ -209,7 +209,11 @@ def prepare(body,p,host,sample,geom,output,edited):
             if '--incoherent' in args:
                 args.remove('--incoherent')
         binary=(node.get('go_binary') if method=='go' else None) or node.get('cpu_binary') or sample['binary']
+        if '--fullauto-depth-percent' in args and node.get('depth_cpu_binary'):
+            binary=node['depth_cpu_binary']
         cmd=[binary,*args,'--threads',str(threads),'--output','result']
         run['argv']=checked_command(cmd,edited,1,False)
+        if node.get('depth_cpu_binary') and '--fullauto-depth-percent' in run['argv']:
+            run['argv'][0]=node['depth_cpu_binary']
     p['_direct']=run
     return shlex.join(run['argv'])

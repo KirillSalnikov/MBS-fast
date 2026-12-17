@@ -1225,7 +1225,7 @@ struct Engine {
     int AnchorDepth()const{return capNonconvexDepth?std::min(12,FullAutoDepthSelection::Anchor(depthMaximum)):FullAutoDepthSelection::Anchor(depthMaximum);}
     int ReferenceDepth()const{return capNonconvexDepth?std::min(10,FullAutoDepthSelection::Reference(depthMaximum)):FullAutoDepthSelection::Reference(depthMaximum);}
     int AuditDepth()const{return capNonconvexDepth?(target==12?10:std::min(12,target+2)):target+2;}
-    bool autoDepth=false,depthFallback=false;int depthStart=6,depthMaximum=18;double depthBudget=0,maximumEdge=0,maximumDiameter=0,particleVolume=0;
+    bool autoDepth=false,depthFallback=false;int depthStart=6,depthMaximum=18;double depthFraction=.25,depthBudget=0,maximumEdge=0,maximumDiameter=0,particleVolume=0;
     double estimatedOrientations=0,estimatedBeta=0,estimatedGamma=0,empiricalFinal=0;
     int depthPilot=512;std::string initialModel="empirical",depthOrder="auto";bool startupKernel=false;std::string initialSource="explicit";
     std::vector<bool> goCheckRows;double goCheckLo=0,goCheckHi=180;
@@ -1441,7 +1441,9 @@ struct Engine {
         depthStart=Int("fullauto_depth_start",6);
         depthMaximum=Int("fullauto_depth_max",nonconvex&&!automaticJoinedRosette?12:18);
         capNonconvexDepth=nonconvex&&autoDepth&&depthMaximum<=12;
-        target=args.IsCatched("n")?config.maxReflections:depthStart;depthBudget=autoDepth?eps/4:0;
+        if(args.IsCatched("fullauto_depth_percent"))depthFraction=args.GetDoubleValue("fullauto_depth_percent")/100.;
+        target=args.IsCatched("n")?config.maxReflections:depthStart;depthBudget=autoDepth?eps*depthFraction:0;
+        Require(!autoDepth||depthBudget>0,"automatic depth budget underflow");
         Require(target>0&&depthStart>0&&depthMaximum>=depthStart&&depthMaximum<=28,"invalid depth search range");
         if(maximumEdge>0||(args.IsCatched("p")&&args.GetIntValue("p")==1)){
             if(!(maximumEdge>0)&&args.IsCatched("p")&&args.GetIntValue("p")==1)maximumEdge=std::max(args.GetDoubleValue("p",1),args.GetDoubleValue("p",2)/2);

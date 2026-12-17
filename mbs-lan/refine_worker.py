@@ -90,12 +90,16 @@ def refinement_plan(info, percent, angles):
         if any(k in a for k in ('--fullauto-resume-compatible','--fullauto-cutoff-upgrade','--fullauto-dispatch-pipeline','--analytic-mean-cache')):
             raise ValueError('Исходная команда привязана к другому чекпоинту или внешнему кешу.')
         a[a.index('--fullauto')+1]=eps
-        # A fresh run must be able to search past a previous failed ceiling.
-        old_limit=int(pop_option('fullauto-depth-max') or 18)
+        # Keep custom limits for checked runs. Retire a failed or fixed ceiling.
+        old_max=pop_option('fullauto-depth-max')
+        old_limit=int(old_max or 18)
         initial=pop_option('fullauto-depth-start')
         pop_option('fullauto-final-checks')
         audit=pop_option('fullauto-final-audit') or 'off'
-        a.extend(['--fullauto-depth-search','on','--fullauto-depth-max','28',
+        retain_limit=(old_max and checked and not reset and 13<=old_limit<=28
+                      and (not initial or int(initial)<old_limit))
+        limit=old_limit if retain_limit else 28
+        a.extend(['--fullauto-depth-search','on','--fullauto-depth-max',str(limit),
                   '--fullauto-final-checks','on','--fullauto-final-audit',audit])
         counts=prior.get('counts_per_seed')
         if isinstance(counts,list) and counts and isinstance(counts[0],int) and counts[0]>0 and not counts[0]&(counts[0]-1):
@@ -124,7 +128,7 @@ def refinement_executable(request, plan, original, queue_root):
             or hashlib.sha256(binary.read_bytes()).hexdigest()!=config['binary_sha256']):
         raise ValueError('Не подтверждён бинарник очереди.')
     args[i]='staged-trace'
-    return str(binary)
+    return original if '--fullauto-depth-percent' in args else str(binary)
 
 
 def run_refinement(request, output):
@@ -144,7 +148,8 @@ def run_refinement(request, output):
         binary=Path(config['binary'])
         if binary.parent!=Path(config['release'])/'bin' or hashlib.sha256(binary.read_bytes()).hexdigest()!=config['binary_sha256']:
             raise ValueError('Изменилась сборка очереди.')
-        executable=str(binary)
+        if '--fullauto-depth-percent' not in args:
+            executable=str(binary)
         if '--checkpoint' not in args:args.append('--checkpoint')
         for flag in ('--fullauto-checkpoint-seconds','--fullauto_checkpoint_seconds'):
             if flag in args and args[args.index(flag)+1]=='0':args[args.index(flag)+1]='300'
@@ -195,8 +200,37 @@ def run_refinement(request, output):
             os.replace(tmp.name,str(output/name))
 
 
+def launch_depth_controller(root,record,output):
+    # Only for deployments with an older default CUDA build. Keep the queue's
+    # actual GPU mask, slot limits and campaign geometry.
+    config=document(root/'config.json')
+    request=record['lan_refinement']
+    binary=Path(request['binary'])
+    if (config['binary']!=request['parent_binary'] or not binary.is_absolute()
+            or binary.parent.parent.parent!=Path(config['binary']).parent.parent.parent
+            or binary.name!=Path(config['binary']).name or binary.is_symlink()
+            or hashlib.sha256(binary.read_bytes()).hexdigest()!=request['sha256']):
+        raise ValueError('Сборка для подбора глубины изменилась. Проверьте конфигурацию сервера.')
+    args=[str(root/'arb1_planar_mbs.dat') if a=='@geometry' else a for a in record['arguments']]
+    if '--fullauto-depth-percent' not in args or '--output' in args:
+        raise ValueError('Неверные параметры подбора глубины.')
+    threads=int(os.environ['OMP_NUM_THREADS'])
+    args+=['--fullauto-gpus','0','--fullauto-dispatch-threads',str(threads),'--output',str(output)]
+    if config.get('checkpoint'):
+        args.append('--checkpoint')
+        if '--fullauto-checkpoint-seconds' in args:
+            i=args.index('--fullauto-checkpoint-seconds')+1
+            if args[i]=='0':args[i]='300'
+    if '--rosette-joined' in args:
+        os.environ.setdefault('MBS_ROSETTE_ROOT_SPLIT','1')
+    os.execve(str(binary),[str(binary)]+args,os.environ)
+
+
 if __name__=='__main__':
     root,key,out=sys.argv[1:]
     jobs=json.loads((Path(root)/'jobs.json').read_text())['jobs']
     record=next(j for j in jobs if j['id']==key)
-    run_refinement(record['lan_refinement'],Path(out))
+    if record['lan_refinement'].get('depth_controller'):
+        launch_depth_controller(Path(root),record,Path(out))
+    else:
+        run_refinement(record['lan_refinement'],Path(out))

@@ -39,7 +39,29 @@ function readGoStep(){
 function initForm(){if(!hosts.length||!schema||formInit)return;formInit=true;
 $('shape').innerHTML=schema.shapes.map(s=>option(s.value,s.label)).join('');shapeFields();
 const op=new Set(['wavelength_um','ri_real','ri_imag']);
-putFields('optics',schema.fields.filter(f=>op.has(f.key)),'opt');const angle=new Set(['theta_min','theta_max']);putFields('angleFields',schema.fields.filter(f=>angle.has(f.key)),'par');putFields('params',schema.fields.filter(f=>!op.has(f.key)&&!angle.has(f.key)&&f.key!=='size_um'),'par');putFields('advanced',schema.advanced||[],'adv');
+putFields('optics',schema.fields.filter(f=>op.has(f.key)),'opt');const angle=new Set(['theta_min','theta_max']);putFields('angleFields',schema.fields.filter(f=>angle.has(f.key)),'par');const main=new Set(['tolerance_percent','coherence']);
+putFields('mainTolerance',schema.fields.filter(f=>main.has(f.key)),'par');
+putFields('params',schema.fields.filter(f=>!op.has(f.key)&&!angle.has(f.key)&&!main.has(f.key)&&!['size_um','depth_budget_percent'].includes(f.key)),'par');
+const depthKeys=new Set(['fullauto-depth-max','fullauto-depth-percent']);
+putFields('depthControls',schema.advanced.filter(f=>depthKeys.has(f.key)).map(f=>({...f,help:f.key==='fullauto-depth-max'?'От 13 до 28. По умолчанию 28.':'До 60% включительно. По умолчанию 25%.'})),'adv');
+for(const [key,val] of [['max',28],['percent',25]]){
+ const el=$('adv-fullauto-depth-'+key);el.required=true;el.value=val;el.placeholder=val;
+}
+$('depthControls').insertAdjacentHTML('beforeend',descriptor(schema.fields.find(f=>f.key==='depth_budget_percent'),'par'));
+const direct=$('par-depth_budget_percent'),fraction=$('adv-fullauto-depth-percent');
+for(const el of [direct,fraction])el.addEventListener('input',()=>el.setCustomValidity(el.value!==''&&Number(el.value)<=0?'Введите значение больше нуля.':''));
+direct.required=true;
+$('depthSwitch').onclick=()=>{
+ const toDirect=direct.disabled, source=toDirect?fraction:direct, target=toDirect?direct:fraction;
+ $('depthSwitch').dataset.mode=toDirect?'absolute':'share';
+ source.disabled=true;source.closest('div').hidden=true;
+ target.disabled=false;target.setCustomValidity('');target.closest('div').hidden=false;
+ if(target.dataset.equivalent)target.value=target.dataset.equivalent;
+ else if(!target.value)target.value=toDirect?Number($('par-tolerance_percent').value)/4:25;
+ $('depthSwitch').textContent=toDirect?'Задать долю общего допуска':'Задать допуск напрямую';
+ target.focus();budget();invalidatePlan();
+};
+putFields('advanced',schema.advanced.filter(f=>!depthKeys.has(f.key)),'adv');
 $('preset').innerHTML=option('','Ввести вручную')+(schema.waves||[]).map((w,i)=>({w,i})).sort((a,b)=>a.w.wavelength_um-b.w.wavelength_um).map(({w,i})=>option(i,'Лёд · λ '+fmt(w.wavelength_um,3)+' мкм')).join('');
 $('outputPaths').innerHTML=hosts.map(h=>'<label data-path-host="'+esc(h.host)+'">'+esc(h.host)+'<input id="path-'+esc(h.host)+'" aria-label="Папка результатов на '+esc(h.host)+'" value="'+esc(h.default_output_parent)+'" placeholder="'+esc(h.default_output_parent)+'" spellcheck="false"></label>').join('');
 function syncPaths(event){
@@ -118,7 +140,9 @@ function refreshMethod(){
  $('mbsFields').hidden=adda;$('mbsFlags').hidden=adda;
  for(const id of ['calculationAngles','poAdvanced','budget'])$(id).hidden=!po;
  for(const el of document.querySelectorAll('#mbsFields [data-group],#angleFields [data-group]')){
-   el.disabled=adda||(!po&&el.dataset.key!=='tolerance_percent');
+   if(el===direct||el===fraction){
+     el.disabled=adda||(el===direct)!==($('depthSwitch').dataset.mode==='absolute');
+   }else el.disabled=adda||(!po&&el.dataset.key!=='tolerance_percent'&&!el.closest('#depthControls'));
    el.closest('div').hidden=el.disabled;
  }
  const list=hosts.filter(h=>(h.modes||[]).includes(mode)),first=list.find(h=>h.online&&h.host.startsWith('node'))||list.find(h=>h.online);
@@ -129,12 +153,23 @@ $('method').onchange=refreshMethod;$('averaging').onchange=()=>{$('jmax').disabl
 $('hostpick').addEventListener('change',syncPaths);refreshMethod();flags()}
 let budgetTimer, budgetSeq=0;
 function budget(){if(!schema||!formInit)return;clearTimeout(budgetTimer);const seq=++budgetSeq;budgetTimer=setTimeout(async()=>{
-try{const p=formBody().params;const b=await api('budgets',p);if(seq!==budgetSeq)return;
+try{const {params:p,backend}=formBody();
+if($('method').value==='adda')return;
+const limit=$('adv-fullauto-depth-max'),share=$('adv-fullauto-depth-percent').disabled?$('par-depth_budget_percent'):$('adv-fullauto-depth-percent');
+if((p.advanced['fullauto-depth-start']||6)>=Number(limit.value))throw Error('Начальная глубина должна быть меньше предела n.');
+if(!limit.validity.valid||!share.validity.valid||Number(share.value)<=0||!$('par-tolerance_percent').value)throw Error('Проверьте общий допуск, предел n и долю допуска.');
+const b=await api('budgets',{...p,backend});if(seq!==budgetSeq)return;
+$('par-depth_budget_percent').dataset.equivalent=+b.depth_percent.toPrecision(14);
+$('adv-fullauto-depth-percent').dataset.equivalent=+b.depth_share_percent.toPrecision(14);
+$('depthResult').textContent=(b.depth_percent<1e-8?b.depth_percent.toExponential(3):fmt(b.depth_percent,8))+'%';
+$('depthDetail').textContent=fmt(b.depth_share_percent,6)+'% от допуска '+fmt(b.effective_percent,8)+'% · поиск n от '+(p.advanced['fullauto-depth-start']||6)+' до '+limit.value+' · итоговая проверка при n + 2.';
 for(const [k,v] of Object.entries({angular_budget_percent:b.interpolation_percent,orientation_budget_percent:b.orientation_ceiling_percent,angular_noise_percent:b.angular_noise_percent})){const el=$('par-'+k);if(el)el.placeholder=v==null?'Не применяется':'Авто · '+fmt(v,6)+'%'}
 $('budget').textContent='Фактический общий допуск '+fmt(b.effective_percent,6)+'% · интерполяция θ '+fmt(b.interpolation_percent,6)+'% · удвоение ориентаций до '+fmt(b.orientation_ceiling_percent,6)+'% · резерв глубины '+fmt(b.depth_percent,6)+'%.'}
-catch(e){if(seq===budgetSeq)$('budget').textContent=e.message}},160)}
+catch(e){if(seq===budgetSeq){$('budget').textContent='';$('depthResult').textContent='—';$('depthDetail').textContent=e.message}}},160)}
 function flags(){const q=$('flagfilter').value.trim().toLowerCase();$('flaglist').innerHTML=(schema.flags||[]).filter(x=>(x.flag+' '+x.help+' '+(x.aliases||[]).join(' ')).toLowerCase().includes(q)).map(x=>'<div class="flagrow"><code>'+esc(x.flag)+' '+esc(Array.isArray(x.args)?x.args.join(' '):x.args||'')+'</code><small>'+esc(x.help)+'</small></div>').join('')}
 function formBody(){let p={shape:$('shape').value,advanced:{}};for(const el of document.querySelectorAll('[data-group]')){if(el.disabled||el.value==='')continue;(el.dataset.group==='adv'?p.advanced:p)[el.dataset.key]=el.type==='number'?Number(el.value):el.value}
+// Older controllers implement the default 25% without an explicit option.
+if(p.advanced['fullauto-depth-percent']===25)delete p.advanced['fullauto-depth-percent'];
 if(p.shape==='uploaded' && uploadedFile){p.particle_id=uploadedFile.id;p.particle_name=uploadedFile.name}
 const selected=[...$('hostpick').querySelectorAll(':checked')].map(x=>x.value);
 const mode=$('method').value;

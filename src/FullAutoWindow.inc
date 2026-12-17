@@ -137,7 +137,7 @@ void PrepareRefinementWindow(Engine& e){
     else Atomic(policyPath,policyText);
     e.root=child;e.meanReferenceOverride=child+"/analytic_reference_theta.csv";
     e.requestedMeanCache=child+"/means_shared.cache";
-    e.eps=e.refinementEps;e.interpolation=e.eps*.25;e.depthBudget=e.autoDepth?e.eps/4:0;e.SetMirror(e.mirror);
+    e.eps=e.refinementEps;e.interpolation=e.eps*.25;e.depthBudget=e.autoDepth?e.eps*e.depthFraction:0;e.SetMirror(e.mirror);
     const auto complete=child+"/refinement_window_import_complete.json";
     if(Exists(complete)){
         Require(Read(complete)=="{\"policy_fnv1a64\":"+Quoted(e.refinementPolicy)+"}","refinement import policy changed");

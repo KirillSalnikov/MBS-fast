@@ -43,6 +43,7 @@ FIELDS = [
     field("ri_imag", "Мнимая часть κ", 1.4898e-9, "Поглощение учитывается при ненулевой мнимой части.", step="any"),
     field("coherence", "Сложение пучков", "coherent", "coherent — сумма амплитуд Джонса. incoherent — сумма матриц Мюллера отдельных пучков.", kind="select", choices=["coherent", "incoherent"]),
     field("tolerance_percent", "Общий допуск, %", 4, "В процентах. Значение 4 соответствует аргументу --fullauto 0.04.", min=0, max=100, step="any", exclusive_min=True, exclusive_max=True),
+    field("depth_budget_percent", "Допуск глубины, %", None, "Укажите допуск напрямую, например 1% из общих 4%.", min=0, max=60, exclusive_min=True, step="any"),
     field("angular_budget_percent", "Допуск интерполяции θ, %", None, BUDGET_HELP, min=0, max=100, step="any", exclusive_min=True, exclusive_max=True),
     field("orientation_budget_percent", "Предел изменения при удвоении ориентаций, %", None, ORIENTATION_HELP, min=0, max=100, step="any", exclusive_min=True, exclusive_max=True),
     field("angular_noise_percent", "Предел углового шума для некогерентного PO, %", None, NOISE_HELP, min=0, max=100, step="any", exclusive_min=True, exclusive_max=True),
@@ -120,7 +121,8 @@ OPTIONS = [
     ("fullauto-max-rounds", "Предел раундов уточнения", (1, None), "32"),
     ("convergence-passes", "Последовательных успешных проходов", (1, 8), "1"),
     ("fullauto-depth-start", "Начальная глубина", (1, 27), "6"),
-    ("fullauto-depth-max", "Предел поиска глубины", (13, 28), "18, для ряда невыпуклых форм 12"),
+    ("fullauto-depth-max", "Предел глубины n", (13, 28), "18, для ряда невыпуклых форм 12"),
+    ("fullauto-depth-percent", "Доля допуска, %", (0, 60), "25%"),
     ("fullauto-depth-pilot", "Ориентаций на набор в пилоте глубины", (1, None), "min(512, стартовая выборка)"),
     ("fullauto-depth-order", "Порядок подбора глубины", ["auto", "sampling-first", "depth-first"], "auto"),
     ("fullauto-depth-sharing", "Общая трассировка двух глубин", ON_OFF, "on на поддерживаемой геометрии"),
@@ -169,6 +171,7 @@ OPTION_HELP = {
     "fullauto-final-checks": "Портал всегда включает финальную проверку с увеличением глубины.",
     "fullauto-depth-start": "С какой глубины начать автоматический поиск FullAuto.",
     "fullauto-depth-max": "Портал по умолчанию ищет до n = 28. FullAuto выбирает рабочую глубину и проверяет её при n + 2.",
+    "fullauto-depth-percent": "Доля фактического допуска для поиска и проверки глубины.",
     "fullauto-depth-pilot": "Начальное число парных ориентаций на набор для сравнения глубин.",
     "fullauto-depth-order": "Задаёт очередность подбора выборки и глубины. auto обычно начинает с выборки на CUDA и с глубины на CPU.",
     "fullauto-depth-sharing": "Проверяет возможность использовать одну трассировку для двух глубин выпуклой частицы.",
@@ -200,7 +203,9 @@ def _advanced_fields():
             text += " Положительные значения — степени двойки."
         if key in CAMPAIGN:
             text += f" Профиль кампании — {CAMPAIGN[key]}."
-        if isinstance(rule, list):
+        if key == "fullauto-depth-percent":
+            options.append(field(key, label, None, text, min=0, exclusive_min=True, max=60, step="any"))
+        elif isinstance(rule, list):
             options.append(field(key, label, None, text, kind="select", choices=rule))
         else:
             lower, upper = rule
@@ -323,12 +328,22 @@ def effective_tolerances(params, *, backend="cuda"):
         raise ValueError("Расширенные параметры должны быть объектом")
     automatic_depth = opts.get("max-reflections") in (None, "") and opts.get("fullauto-depth-search") != "off"
     execution_reserve = 1/1024 if backend == "cuda" or opts.get("fullauto-resources") == "auto" else 0
-    orientation_fraction = 1 - (0.25 if automatic_depth else 0) - execution_reserve
+    raw_share = opts.get("fullauto-depth-percent")
+    absolute = values["depth_budget_percent"]
+    if absolute is not None and raw_share not in (None, ""):
+        raise ValueError("Для глубины задайте либо долю, либо допуск.")
+    share = 25 if raw_share in (None, "") else _number(raw_share, "Доля допуска глубины")
+    if not 0 < share <= 60:
+        raise ValueError("Доля допуска глубины должна быть больше 0 и не выше 60%.")
+    depth_fraction = share / 100 if automatic_depth else 0
+    orientation_fraction = 1 - depth_fraction - execution_reserve
     limits = [overall]
     if values["angular_budget_percent"] is not None:
         limits.append(values["angular_budget_percent"] * 4)
     if values["orientation_budget_percent"] is not None:
-        limits.append(values["orientation_budget_percent"] / orientation_fraction)
+        ceiling = values["orientation_budget_percent"]
+        limits.append(ceiling / orientation_fraction if absolute is None else
+                      (ceiling + absolute) / (1 - execution_reserve))
     incoherent = params.get("coherence") == "incoherent"
     local = opts.get("fullauto-local-orientations") or "auto"
     noise = values["angular_noise_percent"]
@@ -339,9 +354,17 @@ def effective_tolerances(params, *, backend="cuda"):
     actual = min(limits)
     if actual / 102400 <= 0:
         raise ValueError("Допуск слишком мал для числового типа контроллера")
+    if absolute is not None:
+        depth_fraction = absolute / actual
+        if depth_fraction > 0.6 + 1e-14:
+            raise ValueError(f"Допуск глубины не может превышать 60% фактического допуска ({actual*0.6:.8g}%).")
+        depth_fraction = min(depth_fraction, 0.6)
+        orientation_fraction = 1 - depth_fraction - execution_reserve
+    if automatic_depth and actual / 100 * depth_fraction <= 0:
+        raise ValueError("Допуск глубины слишком мал.")
     return dict(requested_percent=overall, effective_percent=actual, interpolation_percent=actual / 4,
                 orientation_ceiling_percent=actual * orientation_fraction,
-                depth_percent=actual / 4 if automatic_depth else 0,
+                depth_percent=actual * depth_fraction, depth_share_percent=depth_fraction * 100,
                 angular_noise_percent=actual / 32 if incoherent and local != "off" else None,
                 angular_noise_requires_local=True)
 
@@ -368,7 +391,7 @@ def _validate_settings(opts, p, backend, symmetry):
             "Поляризационные контроли требуют аналитических контролей")
     require(opts.get("fullauto-analytic-controls") != "on" or p["ri_real"] >= 1,
             "Аналитические контроли требуют n ≥ 1")
-    require(opts.get("fullauto-physics-audit") != "on" or (fixed or 0) <= 28,
+    require(opts.get("fullauto-physics-audit") != "on" or opts["fullauto-depth-max"] <= 28,
             "Проверка n+2 требует глубину не больше 28")
     require(opts.get("fullauto-symmetry-checks") != "off" or symmetry,
             "Отключение проверок требует явно известной симметрии")
@@ -398,7 +421,8 @@ def build_arguments(params, *, backend="cuda", geometry_file=None, host=None):
             p[key] = optical[i]
     if p["theta_min"] >= p["theta_max"]:
         raise ValueError("Углы должны удовлетворять 0 ≤ θ начала < θ конца ≤ 180°")
-    eps = effective_tolerances(params, backend=backend)["effective_percent"] / 100
+    budgets = effective_tolerances(params, backend=backend)
+    eps = budgets["effective_percent"] / 100
     geometry, symmetry = _dimensions(name, p, geometry_file)
     joined = "--rosette-joined" in geometry
     opts = dict(CAMPAIGN)
@@ -416,6 +440,8 @@ def build_arguments(params, *, backend="cuda", geometry_file=None, host=None):
         value = _read(raw, option_fields[key])
         if value is not None:
             opts[key] = value
+    if p["depth_budget_percent"] is not None:
+        opts["fullauto-depth-percent"] = budgets["depth_share_percent"]
     if p["angular_noise_percent"] is not None:
         opts["fullauto-local-orientations"] = "on"
     _validate_settings(opts, p, backend, symmetry)
@@ -509,6 +535,7 @@ _CLI_REFERENCE = [
     ('fullauto-depth-order', ('--fullauto_depth_order',), 'MODE', 'Orientation', 'Depth tuning order: auto (sampling-first for CUDA, depth-first for CPU), sampling-first, depth-first. GO uses depth-first.', False, 'controller'),
     ('fullauto-depth-search', ('--fullauto_depth_search',), 'MODE', 'Orientation', 'Select reflection depth with paired comparisons: on by default when max-reflections is omitted; off fixes the start depth. Explicit max-reflections remains fixed.', False, 'controller'),
     ('fullauto-depth-start', ('--fullauto_depth_start',), 'N', 'Orientation', 'Automatic depth search start, default 6; requires no explicit max-reflections.', False, 'controller'),
+    ('fullauto-depth-percent', ('--fullauto_depth_percent',), 'PERCENT', 'Orientation', 'Доля общего допуска на глубину в процентах. Больше 0 и до 60 включительно, по умолчанию 25.', False, 'controller'),
     ('fullauto-depth-max', ('--fullauto_depth_max',), 'N', 'Orientation', 'Automatic depth search ceiling, default 18, at most 28. Validation also evaluates ceiling+2.', False, 'controller'),
     ('fullauto-cpu-workers', ('--fullauto_cpu_workers',), 'N', 'Orientation', 'Fullauto CPU worker processes, 1..8, default 1. Threads are per process; requires CPU backend.', False, 'controller'),
     ('fullauto-pilot', ('--fullauto_pilot',), 'N', 'Orientation', 'Fullauto independent training/validation samples per seed; power of two, default 512.', False, 'controller'),

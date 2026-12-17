@@ -47,7 +47,11 @@ def main():
     if not task.get('run'):
         return dict(state='failed',detail='Каталог расчёта недоступен.')
     spec=task['run']
-    if task.get('go_binary'):
+    if task.get('depth_cpu_binary'):
+        if (spec['method'] not in ('po','go') or spec['argv'][0]!=task['depth_cpu_binary']
+                or not os.access(task['depth_cpu_binary'],os.X_OK)):
+            raise ValueError('Сборка FullAuto с выбором допуска недоступна на сервере.')
+    elif task.get('go_binary'):
         if spec['method']!='go' or spec['argv'][0]!=task['go_binary'] or not os.access(task['go_binary'],os.X_OK):
             raise ValueError('Сборка GO для контроля углов недоступна на сервере.')
     elif spec['method']!='adda' and not task['node']:

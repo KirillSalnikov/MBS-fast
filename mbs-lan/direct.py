@@ -18,7 +18,9 @@ def execute(host,root,p=None):
     data=b''
     if p:
         run=task['run']=p['_direct']
-        if run['method']=='go' and run['argv'][0]==SERVERS[host].get('go_binary'):
+        if run['method'] in ('po','go') and run['argv'][0]==SERVERS[host].get('depth_cpu_binary'):
+            task['depth_cpu_binary']=SERVERS[host]['depth_cpu_binary']
+        elif run['method']=='go' and run['argv'][0]==SERVERS[host].get('go_binary'):
             task['go_binary']=SERVERS[host]['go_binary']
         if run['method']=='adda':
             import mesh_io
