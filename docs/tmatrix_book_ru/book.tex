@@ -1,0 +1,111 @@
+\documentclass[11pt,oneside]{book}
+\usepackage[paperwidth=182mm,paperheight=252mm,left=20mm,right=19mm,top=21mm,bottom=20mm,headheight=23pt,headsep=6mm,footskip=11mm]{geometry}
+\usepackage{fontspec,polyglossia}
+\setdefaultlanguage{russian}
+\setotherlanguage{english}
+\setmainfont{Noto Serif}[Scale=.96]
+\setsansfont{Lato}
+\setmonofont{DejaVu Sans Mono}[Scale=.79]
+\newfontfamily\cyrillicfont{Noto Serif}[Scale=.96]
+\newfontfamily\cyrillicfontsf{Lato}
+\newfontfamily\cyrillicfonttt{DejaVu Sans Mono}[Scale=.79]
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{unicode-math}
+\setmathfont{TeX Gyre Termes Math}
+\setmathfont[version=bold,FakeBold=1.2]{TeX Gyre Termes Math}
+\usepackage{xcolor,graphicx,booktabs,tabularx,array,enumitem,fancyhdr,fvextra,tikz,caption,xurl}
+\definecolor{navy}{HTML}{102C45}
+\definecolor{teal}{HTML}{007872}
+\definecolor{blue}{HTML}{245BB2}
+\definecolor{warm}{HTML}{B74519}
+\definecolor{lite}{HTML}{EAF5F4}
+\definecolor{grayb}{HTML}{51687C}
+\definecolor{codebg}{HTML}{F0F5F9}
+\definecolor{light}{HTML}{A6E5DF}
+\usepackage[unicode,colorlinks=true,linkcolor=teal,urlcolor=blue,citecolor=blue,bookmarksnumbered=true,pdfdisplaydoctitle=true,
+pdftitle={От пучка к Т-матрице. Физическая оптика и усреднение в MBS-fast},pdfauthor={Учебное пособие по MBS-fast}]{hyperref}
+\usepackage{bookmark}
+\graphicspath{{figures/}}
+\raggedbottom
+\pagestyle{fancy}\fancyhf{}
+\newcommand{\running}{Введение}
+\fancyhead[L]{\small\sffamily\bfseries\color{navy}\running}
+\fancyhead[R]{\small\sffamily\color{teal}\hyperlink{contents}{Содержание}\enspace\textperiodcentered\enspace\hyperlink{symbols}{Обозначения}}
+\fancyfoot[L]{\sffamily\small\color{grayb}MBS-fast\quad / \quad Физическая оптика}
+\fancyfoot[R]{\sffamily\bfseries\color{teal}\thepage}
+\renewcommand{\headrulewidth}{.35pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{teal!40}\leaders\hrule height \headrulewidth\hfill}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt plus .6pt minus .4pt}
+\tolerance=2800
+\emergencystretch=4em
+\setlength{\abovedisplayskip}{6pt plus 1pt minus 2pt}
+\setlength{\belowdisplayskip}{6pt plus 1pt minus 2pt}
+\setlength{\abovedisplayshortskip}{3pt}
+\setlength{\belowdisplayshortskip}{4pt}
+\setlist{topsep=2pt,partopsep=0pt,itemsep=3pt,parsep=0pt,leftmargin=1.6em}
+\setlist[enumerate]{label=\textcolor{teal}{\bfseries\sffamily\arabic*.}}
+\setlist[itemize]{label=\textcolor{teal}{\textbullet}}
+\renewcommand{\arraystretch}{1.2}
+\captionsetup{hypcap=false,font={small,sf},labelfont={bf,color=teal},textfont={color=grayb},justification=raggedright,singlelinecheck=false,labelsep=period,skip=4pt}
+\counterwithout{figure}{chapter}
+\newcommand{\fig}[3][.96]{\par\begin{minipage}{\linewidth}\centering\includegraphics[width=#1\linewidth]{#2}\captionof{figure}{#3}\label{fig:#2}\end{minipage}\par}
+\newcommand{\ct}[1]{{\ttfamily\color{blue}\detokenize{#1}}}
+\newcommand{\file}[1]{{\ttfamily\color{blue}\detokenize{#1}}}
+\newcommand{\ii}{\mathrm i}
+\newcommand{\dd}{\,\mathrm d}
+\newcommand{\Li}{L_{\mathrm{in}}}
+\newcommand{\Lo}{L_{\mathrm{out}}}
+\newcommand{\mo}{m_{\mathrm{o}}}
+\newcommand{\mi}{m_{\mathrm{i}}}
+\newcommand{\M}{\mathbf M}
+\newcommand{\J}{\mathbf J}
+\newcommand{\TT}{\mathbf T}
+\newcommand{\bPhi}{\boldsymbol{\Phi}}
+\newcommand{\e}{\mathrm e}
+\newcommand{\HH}{^{\dagger}}
+\newcommand{\ud}{\hat{\mathbf d}}
+\newcommand{\us}{\hat{\mathbf s}}
+\newcommand{\mkm}{\text{мкм}}
+\newcommand{\sr}{\text{ср}}
+\DeclareMathOperator{\sinc}{sinc}
+\newcommand{\kicker}[1]{{\sffamily\bfseries\small\color{teal}#1\par}\vspace{2pt}}
+\newcommand{\bigtitle}[1]{{\sffamily\bfseries\color{navy}\fontsize{20}{22}\selectfont\raggedright #1\par}\vspace{4pt}}
+\newcommand{\unit}[3]{\clearpage\refstepcounter{chapter}\label{ch:#1}\renewcommand{\running}{\thechapter\enspace /\enspace #2}\pdfbookmark[0]{\thechapter. #2}{b#1}\kicker{ГЛАВА \thechapter\enspace / \enspace #2}\bigtitle{#3}}
+\newcommand{\topic}[2]{\clearpage\refstepcounter{section}\label{pg:#1}\pdfbookmark[1]{#2}{s#1}\kicker{РАЗДЕЛ \thesection}\bigtitle{#2}}
+\newcommand{\sub}[1]{\par\vspace{2pt}{\sffamily\large\bfseries\color{teal}\raggedright #1\par}\nopagebreak}
+\newcommand{\panel}[3]{\par\begingroup\setlength{\fboxsep}{9pt}\colorbox{#1}{\begin{minipage}{\dimexpr\linewidth-2\fboxsep}\sffamily\raggedright\setlength{\parskip}{3pt}\color{navy}\textbf{#2}\enspace #3\end{minipage}}\par\endgroup}
+\newcommand{\idea}[2]{\panel{lite}{\textcolor{teal}{#1}}{#2}}
+\newcommand{\warn}[2]{\panel{warm!6}{\textcolor{warm}{#1}}{#2}}
+\newcommand{\task}[2]{\vfill\panel{codebg}{Задача \hyperlink{ans#1}{#1}}{#2}}
+\newcommand{\sol}[2]{\par\hypertarget{ans#1}{}\textbf{\sffamily\color{teal}#1.}\enspace #2\par}
+\newcommand{\src}[2]{\par{\small\sffamily\raggedright\textcolor{grayb}{В коде}\quad\file{#1}\enspace #2\par}}
+\newcommand{\see}[1]{\hyperref[pg:#1]{с.~\pageref*{pg:#1}}}
+\newcommand{\ch}[1]{\hyperref[ch:#1]{гл.~\ref*{ch:#1}}}
+\newcommand{\row}[3]{\hyperref[ch:#1]{\sffamily\bfseries\ref*{ch:#1}\quad #2}\hfill\pageref{ch:#1}\par\vspace{-5pt}{\small\sffamily\color{grayb}#3\par}\vspace{3pt}}
+\newcommand{\refbib}[1]{\hyperlink{r#1}{[#1]}}
+\DefineVerbatimEnvironment{Code}{Verbatim}{fontsize=\small,breaklines=true,breakanywhere=true,frame=leftline,framesep=5pt,rulecolor=\color{teal},xleftmargin=7pt,formatcom=\color{navy}}
+\begin{document}
+\input{chapters/words}
+\thispagestyle{empty}\pagecolor{navy}\color{white}
+\pdfbookmark[0]{От пучка к Т-матрице}{cover}
+{\sffamily\bfseries\color{light}\large MBS-fast \hfill УЧЕБНОЕ ПОСОБИЕ\par}
+\vspace{10mm}
+{\sffamily\bfseries\fontsize{38}{41}\selectfont От пучка\\ к Т-матрице\par}
+\vspace{3mm}
+{\sffamily\fontsize{15}{18}\selectfont\color{light}Рассеяние света ледяными кристаллами\\и усреднение по ориентациям\par}
+\vfill
+\includegraphics[width=\linewidth]{cover}
+\vfill
+{\sffamily\large Физическая оптика\hfill 4 курс\par}
+{\color{light}\rule{\linewidth}{.6pt}}\par
+{\sffamily\color{light}Теория\hfill Численный эксперимент\hfill Разбор исходного кода\par}
+\clearpage\nopagecolor\color{navy}
+\input{chapters/start}
+\input{chapters/physics}
+\input{chapters/basis}
+\input{chapters/mean}
+\input{chapters/experiments}
+\input{chapters/large}
+\input{chapters/end}
+\end{document}

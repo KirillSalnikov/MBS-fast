@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Т-матрица · Практикум по сходимости</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#142f48;background:#f2f6f9;font:16px/1.53 system-ui,sans-serif}
+main{width:min(1020px,95vw);margin:24px auto}h1{font-size:clamp(25px,4vw,36px);line-height:1.13;letter-spacing:-.7px;margin:10px 0}
+header{background:#102c45;color:white;padding:28px 30px;border-radius:16px}header b{color:#8ce5dc;font-size:13px;letter-spacing:1.3px}header p{font-size:14px;color:#dfebf8;margin:0}
+form,section,article{background:white;border:1px solid #dfe6ee;border-radius:14px;padding:18px 22px;margin-top:14px}
+form{display:flex;align-items:end;flex-wrap:wrap;gap:14px}label,button,select{font-size:15px;font-weight:600}
+label{flex:1;min-width:128px}select,button{padding:10px;border-radius:8px;color:#142f48;background:white;border:1px solid #b5c8d6}
+select{display:block;width:100%;margin-top:5px}button{background:#116e6d;color:white;cursor:pointer;border-color:#116e6d}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+article{font-size:14px;color:#47627a;padding:15px 18px}
+strong{font-variant-numeric:tabular-nums;display:block;font-size:clamp(18px,2.4vw,27px);color:#142f48}
+.bad{color:#ac431d}.good{color:#007872}h2{font-size:19px;margin:0 0 10px}
+p{margin:8px 0}.legend{display:flex;gap:18px;font-size:14px;flex-wrap:wrap}
+svg{display:block;width:100%;overflow:visible;margin-top:6px;touch-action:pan-y}
+svg text{font:13px system-ui;fill:#3b536b}input{width:100%;accent-color:#007872;cursor:pointer}
+output{display:block;font-variant-numeric:tabular-nums;font-size:15px;color:#173c6a}
+aside{background:#e5f4f2;margin-top:14px;border-radius:12px;padding:14px 20px}
+small{font-size:14px;color:#495f73}code{color:#134c89}footer{margin:15px 0}
+@media(max-width:680px){main{margin:10px auto}.cards{grid-template-columns:repeat(2,1fr)}section,form,header{padding:15px}article{padding:11px 12px}button{width:100%}}
+</style>
+<main>
+<header><b>MBS-fast　 /　 ЛАБОРАТОРНАЯ РАБОТА</b>
+<h1>Сколько мод оставить?</h1>
+<p>Шестигранный столбик SciIce · ka = 10 · λ = 0,532 мкм · n = 1,3116 · глубина 8</p></header>
+<form id="settings">
+<label>Входной L<sub>in</sub><select id="li"></select></label>
+<label>Выходной L<sub>out</sub><select id="lo"></select></label>
+<label>Элемент<select id="elem"></select></label>
+<button type="button" id="reset">Исходный опыт</button>
+</form>
+<div class="cards">
+<article>Максимум по углам<strong id="max"></strong><span id="peak"></span></article>
+<article>В точке назад<strong id="back"></strong>при 180°</article>
+<article>Интегральная M₁₁<strong id="integ"></strong>с весом sin Θ</article>
+<article>Поле Джонса<strong id="field"></strong>по норме L₂</article>
+</div>
+<section>
+<h2 id="ttl"></h2>
+<div class="legend"><span style="color:#245bb2">━━ Т-матрица</span><span style="color:#b74519">┄┄ Прямое среднее</span></div>
+<svg id="plot" role="img" aria-label="Две диаграммы рассеяния"></svg>
+<h2>Расхождение по углам, %</h2>
+<svg id="err" role="img" aria-label="Расхождение и уровень одного процента"></svg>
+<label for="angle">Угол рассеяния Θ</label>
+<input id="angle" type="range" min="0" max="180" value="104">
+<output id="out" aria-live="polite"></output>
+<p><small>Первые две карточки и нижний график показывают 100 |Pᵢⱼ − Rᵢⱼ| / R₁₁ по исходным элементам. Здесь P получено через Т-матрицу, R прямым усреднением. Горизонтальный пунктир обозначает 1%. Угол можно выбрать на графике или ползунком.</small></p>
+</section>
+<aside><b>Проверьте себя</b><p>Поставьте L<sub>in</sub> = 80 и L<sub>out</sub> = 20 для M₁₁. Удалось ли уложиться в 1% сразу по всем углам? Оставьте входной порядок 160 и сравните выходные порядки 16, 18 и 20. Почему нельзя судить о сходимости только по точке назад?</p></aside>
+<section><h2>Как получены данные</h2>
+<p>Для 35 сочетаний двух порядков обрезаны блоки одной матрицы при L<sub>in</sub> = 160 и L<sub>out</sub> = 20. После каждого усечения повторно выполнено усреднение на 181 угле. Между порядками нет интерполяции.</p>
+<p>Контрольное среднее построено по 8 сериям Соболя из 4096 ориентаций. Для ошибки комплексного поля использованы 32 независимых падения и 256 детекторов. Эти две метрики относятся к разным опытам. Обе стороны используют физическую оптику.</p>
+<p>Для M₁₁ верхняя шкала логарифмическая. Остальные элементы показаны безразмерными, с делением на собственный M₁₁. Интегральная метрика и поле Джонса зависят от порядков и общие для всех переключений элемента.</p></section>
+<footer><small>Практикум к книге «От пучка к Т-матрице», главы 9–10. Все данные внутри файла. Подключение к сети не требуется.</small></footer>
+</main>
+<script>
+'use strict';
+const data=__DATA__, el=id=>document.getElementById(id);
+const names=['M₁₁','M₁₂','M₂₁','M₂₂','M₃₃','M₃₄','M₄₃','M₄₄'];
+const blue='#245bb2',orange='#b74519',teal='#007872';
+function fill(id,items){items.forEach((v,i)=>el(id).add(new Option(v,id==='elem'?i:v)));}
+fill('li',[20,28,40,56,80,112,160]);fill('lo',[8,12,16,18,20]);fill('elem',names);
+const f=(v,d=3)=>v.toFixed(d).replace('.',',');
+function graph(svg,series,log,baseline,mark,index){
+ const W=Math.max(290,svg.clientWidth),H=baseline?180:237,L=55,R=15,T=17,B=30;
+ svg.setAttribute('viewBox','0 0 '+W+' '+H);
+ const a=series.map(s=>s.map(y=>log?Math.log10(y):y));
+ let lo=Math.min(...a.flat()),hi=Math.max(...a.flat());
+ if(baseline){lo=0;hi=Math.max(1.05,hi)*1.08;}
+ else if(log){lo=Math.floor(lo);hi=Math.ceil(hi);}
+ else{const span=Math.max(hi-lo,1e-10);lo-=.08*span;hi+=.08*span;}
+ const x=i=>L+(W-L-R)*i/180, y=v=>T+(H-T-B)*(hi-v)/(hi-lo||1);
+ let h='';
+ function line(x1,y1,x2,y2,c,d=''){h+='<line x1="'+x1+'" y1="'+y1+'" x2="'+x2+'" y2="'+y2+'" stroke="'+c+'" stroke-dasharray="'+d+'"/>';}
+ function text(x,y,s,align='middle'){h+='<text x="'+x+'" y="'+y+'" text-anchor="'+align+'">'+s+'</text>';}
+ for(let i=0;i<=180;i+=W<510?60:30){line(x(i),T,x(i),H-B,'#e1e9ee');text(x(i),H-8,i+'°');}
+ let n=log?hi-lo:4;
+ for(let i=0;i<=n;i++){let v=lo+(hi-lo)*i/n;line(L,y(v),W-R,y(v),'#e1e9ee');text(L-6,y(v)+4,log?Number((10**v).toPrecision(3)).toLocaleString('ru'):f(v,hi>=10?1:2),'end');}
+ if(baseline)line(L,y(1),W-R,y(1),teal,'5 4');
+ a.forEach((s,j)=>{h+='<polyline fill="none" stroke="'+(j?orange:blue)+'" stroke-width="'+(j?1.7:2.1)+'" stroke-dasharray="'+(j?'5 5':'none')+'" points="'+s.map((v,i)=>x(i)+','+y(v)).join(' ')+'"/>';});
+ line(x(index),T,x(index),H-B,'#6d8796','3 3');
+ for(let s of a)h+='<circle cx="'+x(index)+'" cy="'+y(s[index])+'" r="3" fill="'+teal+'"/>';
+ if(mark!==null)h+='<circle cx="'+x(mark)+'" cy="'+y(a[0][mark])+'" r="4" stroke="white" fill="'+orange+'"/>';
+ svg.innerHTML=h;
+ svg.onclick=e=>{const b=svg.getBoundingClientRect();el('angle').value=Math.round((e.clientX-b.left-L)*180/(W-L-R));update();};
+}
+function update(){
+ const key=el('li').value+'-'+el('lo').value,k=+el('elem').value,i=+el('angle').value;
+ const p=data.curves[key],r=data.r,row=data.stats[key];
+ const normal=s=>s.map(z=>k?z[k]/z[0]:z[0]);
+ const a=normal(p),b=normal(r),err=p.map((z,j)=>100*Math.abs(z[k]-r[j][k])/r[j][0]);
+ const v=Math.max(...err),j=err.indexOf(v);
+ for(let [id,m] of [['max',v],['back',err[180]],['integ',row[0]],['field',row[1]]]){
+   el(id).textContent=f(m)+' %';el(id).className=(id==='max'||id==='back')?(m>1?'bad':'good'):'';
+ }
+ el('peak').textContent='при '+j+'°';
+ el('ttl').textContent=names[k]+(k?' / M₁₁':'  ·  мкм²/ср, логарифмическая шкала');
+ el('out').textContent=i+'°   ·   Т-матрица '+f(a[i],6)+'   ·   Прямое '+f(b[i],6)+'   ·   Расхождение '+f(err[i])+' %';
+ graph(el('plot'),[a,b],!k,false,null,i);graph(el('err'),[err],false,true,j,i);
+}
+function start(){el('li').value=160;el('lo').value=20;el('elem').value=0;el('angle').value=104;update();}
+el('settings').oninput=update;el('angle').oninput=update;el('reset').onclick=start;window.addEventListener('resize',update);start();
+</script></html>

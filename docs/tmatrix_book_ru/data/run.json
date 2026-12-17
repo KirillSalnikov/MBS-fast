@@ -1,0 +1,74 @@
+{
+  "ka": 10.0,
+  "depth": 8,
+  "lin": 160,
+  "lout": 20,
+  "nt": 256,
+  "nphi": 516,
+  "nout": 26,
+  "height_diameter_um": [
+    1.999088290539445,
+    1.3993618033776116
+  ],
+  "shape": {
+    "particle": [
+      1,
+      1,
+      0.7
+    ],
+    "filename": "",
+    "joined": false,
+    "kappa": 0.0,
+    "samples": 1,
+    "full": false
+  },
+  "group": "D6h",
+  "aspect": 1.6495721976846451,
+  "backend": "cpu",
+  "threads": "2",
+  "build_only": false,
+  "mean_only": false,
+  "wavelength_um": 0.532,
+  "index": 1.3116,
+  "incidences": 5504,
+  "detectors": 1352,
+  "build_seconds": {
+    "setup": 0.053322092000598786,
+    "trace_and_po": 9.799542687997018,
+    "project_out": 0.2579521630068484,
+    "project_in": 0.2653685039986158,
+    "total": 10.393062850998831
+  },
+  "T_bytes": 40504320,
+  "mean_seconds": 0.31079439600216574,
+  "total_seconds": 10.71894352900199,
+  "held_out": {
+    "incidences": 32,
+    "random_detectors": 256,
+    "jones_L2_pct": 3.0196105900106462,
+    "m11_L1_pct": 1.247626202373726,
+    "forward_m11_L1_pct": 0.4164615804350008,
+    "back_m11_L1_pct": 1.9818209675230618,
+    "back_m11_avg_pct": 0.3401249912643678
+  },
+  "reference_seconds": 30.230255548001878,
+  "reference_count": 32768,
+  "average_errors": {
+    "m11_solid_angle_l1_pct": 0.1267523341389834,
+    "m11_max_pct": 0.9234355712109843,
+    "peak_angle": 104,
+    "m11_back_pct": 0.19871262191404337,
+    "m11_forward_pct": 0.0016414678552401085,
+    "reference_sem_at_peak_pct": 0.12528685266502065,
+    "reference_sem_back_pct": 0.026100809306667038,
+    "max_abs_normalized": {
+      "M12": 0.0018112620389316852,
+      "M21": 0.0013519467096238802,
+      "M22": 0.0035098423260932488,
+      "M33": 0.0027683802758512455,
+      "M34": 0.0012702628514891234,
+      "M43": 0.0015106642169057383,
+      "M44": 0.002463757543896411
+    }
+  }
+}
