@@ -2118,7 +2118,15 @@ struct Engine {
             if(Exists(j.folder+"/worker.pid"))Require(!WorkerAlive(j.folder+"/worker.pid"),"an incomplete cached worker is still running; avoid duplicate launch");
             if(Exists(j.folder+"/result")){std::string saved=j.folder+"/result_incomplete_"+std::to_string(getpid())+"_"+std::to_string(s);
                 Require(RenamePath(j.folder+"/result",saved)==0,"cannot preserve incomplete worker output");}
-            if(preparationThreads){j.preparationThreads=preparationThreads;command.push_back("--po-prepare-threads");command.push_back(Number(preparationThreads));}
+            if(preparationThreads){
+                j.preparationThreads=preparationThreads;
+                // A compatible restart can retain the original preparation
+                // flag in base. ApplyDispatchThreads replaces its value after
+                // the job and cutoff child identities have been assembled.
+                if(std::find(command.begin(),command.end(),"--po-prepare-threads")==command.end()){
+                    command.push_back("--po-prepare-threads");command.push_back(Number(preparationThreads));
+                }
+            }
             // This side product does not change the requested estimator. Keep
             // its existing cache key, including on recovery of an older run.
             if(weighted&&SaveLevelHalf(j,command)){
