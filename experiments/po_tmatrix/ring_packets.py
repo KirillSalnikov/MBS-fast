@@ -8,13 +8,15 @@ row chunks and a checksum for each compressed stream.
 
 import hashlib
 import json
+import mmap
 import shutil
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
 import numpy as np
-from packet_basis import decode, encode, sector
+from optics import stream_symmetry
+from packet_basis import advise_scan, decode, encode, sector
 from scipy.fft import dct
 
 STORAGE = "dct-zstd-v1"
@@ -34,7 +36,7 @@ def project(v):
 
 
 def write(cache, ring, key, z, c, *, workers=None):
-    width, step, chunk = c["nphi"] // 12, c["ring_step"], c["ring_chunk"]
+    width, step, chunk = c["nphi"] // stream_symmetry(c).azimuths, c["ring_step"], c["ring_chunk"]
     if z.shape[1] != width * 2:
         raise ValueError("invalid ring shape")
     dest = path(cache, ring, key)
@@ -64,7 +66,7 @@ class Reader:
     def __init__(self, cache, ring, key, rows, c):
         f = path(cache, ring, key)
         self.chunk = c["ring_chunk"]
-        self.width = c["nphi"] // 12
+        self.width = c["nphi"] // stream_symmetry(c).azimuths
         self.step = c["ring_step"]
         self.rows = rows
         size = f.stat().st_size
@@ -91,6 +93,10 @@ class Reader:
         ):
             raise ValueError("truncated ring")
         self.raw = np.memmap(f, mode="r", dtype=np.uint8, shape=(stop,))
+        self.forward = c.get("paired_rows", False)
+        self.released = 0
+        if self.forward:
+            advise_scan(self.raw)
 
     def read(self, a, b, out):
         if not 0 <= a < b <= self.rows:
@@ -110,12 +116,23 @@ class Reader:
                 count = (end - start) * self.width * 2
                 z = decode(p, raw, count, self.step).reshape(-1, self.width, 2)
                 dst[:] = z[lo - start : hi - start]
+        # A panel can straddle the last DCT chunk. Only discard full pages
+        # that will never be read again during this paired projection.
+        if self.forward:
+            end = (pos + n if b == end else pos) // mmap.PAGESIZE * mmap.PAGESIZE
+            if end - self.released >= 4 << 20:
+                try:
+                    self.raw._mmap.madvise(mmap.MADV_DONTNEED, self.released, end - self.released)
+                except (AttributeError, OSError, ValueError):
+                    self.forward = False
+                self.released = end
 
 
 class PanelReader:
     def __init__(self, cache, key, rows, c):
-        self.items = [Reader(cache, j, key, rows, c) for j in range(c["nt"] // 2)]
-        self.width = c["nphi"] // 12
+        sym = stream_symmetry(c)
+        self.items = [Reader(cache, j, key, rows, c) for j in range(sym.rings(c["nt"]))]
+        self.width = c["nphi"] // sym.azimuths
 
     def load(self, a, b, *, workers=None):
         data = np.empty((len(self.items), b - a, self.width, 2), np.complex64)

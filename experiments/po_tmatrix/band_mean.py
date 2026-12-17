@@ -11,10 +11,12 @@ import torch
 from bands import filename, input_packets, matrix_info, mode_ids
 from face_basis import load_basis, matrices
 from gpu_project import gpu, idx, stamp
+from optics import Shape, stream_symmetry
 from polar import meridian
 from run import csv
 from scipy.linalg import eigh_tridiagonal
 from scipy.special import roots_legendre
+from so3 import mueller as covariance_mueller
 
 
 def device_indices(groups):
@@ -169,7 +171,7 @@ class RollMean:
             mat = torch.cat([raw.index_select(0, rows) @ v for rows, v, _ in pairs])
             gram.addmm_(mat, mat.mH)
 
-    def finish(self):
+    def finish(self, mirror=True):
         basis = gpu(meridian(np.deg2rad(np.arange(181)), int(self.om[0, -1])))
         cov = torch.zeros((181, 2, 2, 2, 2), device="cuda", dtype=torch.complex64)
         for pairs, gram in self.terms:
@@ -180,26 +182,12 @@ class RollMean:
                     temp = (left.reshape(-1, len(rows)) @ gram[sl, st]).view(181, 2, -1)
                     a = (temp @ right.mH)[:, :, None, :, None]
                     cov += a * v.conj()[None, None, :, None, None] * u
-        return mueller(cov)
+        return mueller(cov, mirror)
 
 
-def mueller(cov):
+def mueller(cov, mirror=True):
     g = cov.cpu().numpy().reshape(181, 4, 4).astype(complex)
-    A, B, C, D = g.diagonal(axis1=1, axis2=2).real.T
-    x, y = g[:, 0, 3], g[:, 1, 2]
-    return np.stack(
-        (
-            0.5 * (A + B + C + D),
-            0.5 * (A - B + C - D),
-            0.5 * (A + B - C - D),
-            0.5 * (A - B - C + D),
-            (x + y).real,
-            (x - y).imag,
-            -(x + y).imag,
-            (x - y).real,
-        ),
-        axis=1,
-    )
+    return covariance_mueller(g, mirror)
 
 
 class AngleRollMean:
@@ -274,8 +262,8 @@ class AngleRollMean:
             self.cov.add_(v @ v.mH)
             del basis, coeff, z, y, v
 
-    def finish(self):
-        return mueller(self.cov)
+    def finish(self, mirror=True):
+        return mueller(self.cov, mirror)
 
 
 class StreamBasis:
@@ -324,10 +312,19 @@ def unpack_output(raw, rows, width):
 
 
 def angular_mean_bands(
-    d, lin=None, *, direct_packets=True, angle_roll=False, node_range=None, stream=None
+    d,
+    lin=None,
+    *,
+    direct_packets=True,
+    angle_roll=False,
+    node_range=None,
+    stream=None,
+    matrix=None,
+    cache=None,
 ):
     start = stamp()
-    c, om, im, files = matrix_info(d)
+    c, om, im, files = matrix if matrix is not None else matrix_info(d)
+    sym = stream_symmetry(c)
     if lin is None:
         lin = c["lin"]
     lo = c["lout"]
@@ -337,13 +334,13 @@ def angular_mean_bands(
         raise ValueError("input cutoff out of range")
     limit = lin + lo
     mu, w = roots_legendre(2 * (limit // 2 + 1))
-    n = len(mu) // 2
+    n = sym.rings(len(mu))
     a, b = (0, n) if node_range is None else node_range
     if not 0 <= a < b <= n:
-        raise ValueError("invalid half-range quadrature bounds")
+        raise ValueError("invalid quadrature bounds")
     n = b - a
     t = np.arccos(mu[a:b])
-    weight = gpu(-2j * c["wavelength_um"] * np.sqrt(w[a:b]))
+    weight = gpu(-2j * c["wavelength_um"] * np.sqrt(w[a:b] if sym.horizontal else w[a:b] / 2))
     out = device_indices(mode_ids(om))
     inp = mode_ids(im[:, : 2 * lin * (lin + 2)])
     packed = c["format"] == paths.FORMAT
@@ -387,9 +384,9 @@ def angular_mean_bands(
     # The reflected negative band gives the same eight mirror-even entries.
     # The polar quadrature still needs all degrees up to Lout. In azimuth
     # every band above this bound is exactly zero in the stored operator.
-    qmax = (lin + (max(face) if face is not None else c.get("max_m", lo))) // 6
+    qmax = len(sym.bands(lin + (max(face) if face is not None else c.get("max_m", lo)))) - 1
     for q, decoded in packets.prefetch(
-        d, c, files, qmax, restore=not direct, bounded=stream is not None
+        d, c, files, qmax, restore=not direct, bounded=stream is not None, cache=cache
     ):
         a = stamp()
         raw = torch.zeros((om.shape[1], n, 2), device="cuda", dtype=torch.complex64)
@@ -410,17 +407,22 @@ def angular_mean_bands(
                 if abs(tile.source) > lin:
                     del z
                     continue
-                cols = incoming[tile.source, key[1]]
+                cols = incoming[tile.source, key[1] ^ tile.cross]
                 rows = out[tile.m, key[1]]
                 response = z[:, : len(cols)] @ cols
                 if U is not None:
                     response = U[tile.m, key[1]] @ response
-                raw[rows] = response.view(len(rows), n, 2)
+                # Sum amplitudes from both input parities BEFORE forming the
+                # covariance. They are coherent parts of a single q band.
+                if tile.cross:
+                    raw[rows] += response.view(len(rows), n, 2)
+                else:
+                    raw[rows] = response.view(len(rows), n, 2)
                 del z, response
             del data
         if packet_rows:
             unpack_output(raw, packet_rows, output_width)
-        raw *= weight[None, :, None] * (np.sqrt(2.0) if q else 1.0)
+        raw *= weight[None, :, None] * (np.sqrt(2.0) if q and sym.vertical else 1.0)
         b = stamp()
         rotate(raw, operators)
         e = stamp()
@@ -440,8 +442,10 @@ def angular_mean_bands(
         del stream.rotation.phase
     del incoming
     a = stamp()
-    ans = roll.finish()
-    if not np.isfinite(ans).all() or (node_range is None and np.min(ans[:, 0]) <= 0):
+    ans = roll.finish(sym.vertical)
+    if not np.isfinite(ans).all() or (
+        node_range is None and not Shape(**c.get("shape", {})).valid_mean(c["index"], ans)
+    ):
         raise FloatingPointError("bad average")
     return ans, {
         "lin": lin,
@@ -458,27 +462,64 @@ def angular_mean_bands(
     }
 
 
-def blocked_mean(d, lin=None, block=128, stop_after=None, *, resident_mib=None):
+def choose_block(lin, lout, nq, gpu_free, host_free, resident_mib=0):
+    """Reduce matrix scans without filling the device or the polar host tables.
+
+    Per node: complex64 input and output with two polarizations, rotation
+    phase, roll panels and workspace. Host construction uses two polar arrays.
+    """
+    incoming, outgoing = lin * (lin + 2), lout * (lout + 2)
+    device_bytes = 48 * (incoming + outgoing) + (1 << 20)
+    device_cap = (gpu_free - (resident_mib << 20)) // (2 * device_bytes)
+    host_cap = host_free // (4 * 64 * incoming) if host_free else 64
+    return max(1, min(nq, device_cap, host_cap))
+
+
+def blocked_mean(d, lin=None, block=128, stop_after=None, *, resident_mib=None, cache_mib=None):
     """Checkpoint contributions from disjoint Gauss nodes at the original order."""
     import hashlib
 
-    if block <= 0:
+    if block is not None and block <= 0:
         raise ValueError("node block must be positive")
-    c, _, _, _ = matrix_info(d)
+    matrix = matrix_info(d)
+    c = matrix[0]
     if c["format"] != packets.FORMAT:
         raise ValueError("resumable mean requires checksummed packets")
     if lin is None:
         lin = c["lin"]
-    nq = (lin + c["lout"]) // 2 + 1
+    sym = stream_symmetry(c)
+    nq = sym.rings(2 * ((lin + c["lout"]) // 2 + 1))
     tag = hashlib.sha256((d / "matrix.json").read_bytes()).hexdigest()[:20]
     folder = d / f"mean-{lin}-{tag}"
     folder.mkdir(exist_ok=True)
-    total = np.zeros((181, 8), float)
+    if block is None:
+        # Preserve the block boundaries of interrupted runs, including the
+        # original 64-node default. Explicit --node-block always wins.
+        saved = [int(f.stem[8:]) for f in folder.glob("nodes-0-*.npz") if f.stem[8:].isdigit()]
+        if saved:
+            block = max(saved)
+        else:
+            torch.cuda.empty_cache()
+            block = choose_block(
+                lin,
+                c["lout"],
+                nq,
+                torch.cuda.mem_get_info()[0],
+                packets.available_ram(),
+                resident_mib or 0,
+            )
+    print(f"Mean: {nq} polar nodes, block {block}, {(nq + block - 1) // block} scans", flush=True)
+    total = np.zeros((181, 8 if sym.vertical else 16), float)
     stats = []
     count = 0
     stream = None if resident_mib is None else StreamBasis(resident_mib)
-    for lo in range(0, nq, block):
-        hi = min(lo + block, nq)
+    nodes = [(lo, min(lo + block, nq)) for lo in range(0, nq, block)]
+    pending = sum(not (folder / f"nodes-{lo}-{hi}.npz").is_file() for lo, hi in nodes)
+    cache = None
+    if stream is not None:
+        reuse = pending > 1 and stop_after != 1
+        cache = packets.BandCache(cache_mib if reuse else 0, c["T_bytes"])
+    for lo, hi in nodes:
         f = folder / f"nodes-{lo}-{hi}.npz"
         if not f.is_file():
             if stop_after is not None and count >= stop_after:
@@ -486,7 +527,13 @@ def blocked_mean(d, lin=None, block=128, stop_after=None, *, resident_mib=None):
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
             ans, info = angular_mean_bands(
-                d, lin, angle_roll=True, node_range=(lo, hi), stream=stream
+                d,
+                lin,
+                angle_roll=True,
+                node_range=(lo, hi),
+                stream=stream,
+                matrix=matrix,
+                cache=cache,
             )
             tmp = f.with_suffix(".part")
             with tmp.open("wb") as saved:
@@ -497,9 +544,11 @@ def blocked_mean(d, lin=None, block=128, stop_after=None, *, resident_mib=None):
             total += data["avg"]
             stats.append(json.loads(str(data["info"])))
         print(f"averaged {hi}/{nq} incoming polar nodes", flush=True)
-    if not np.isfinite(total).all() or np.min(total[:, 0]) <= 0:
+    if not Shape(**c.get("shape", {})).valid_mean(c["index"], total):
         raise FloatingPointError("bad average")
     return total, {
+        "cache_this_run": cache.stats() if cache is not None else None,
+        "node_block": block,
         "blocks": stats,
         "total": sum(item["total"] for item in stats),
         "peak": max(item["peak"] for item in stats),

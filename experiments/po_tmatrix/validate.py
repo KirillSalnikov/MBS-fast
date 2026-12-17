@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 from fields import DEFAULT_ASPECT, detectors, sample
+from optics import Shape
 from project import basis, excite, expand, synthesis
 
 ANGLES = np.arange(181.0)
@@ -41,6 +42,8 @@ def compare(ms, b, data, wavelength=0.532):
     def rel(a, v):
         return float(100 * np.linalg.norm(a - v) / np.linalg.norm(v))
 
+    if not np.any(direct) and not np.any(end):
+        return {"zero_reference": True, "max_abs_jones": float(max(abs(j).max(), abs(pole).max()))}
     base = m11(end)
     error = np.abs(m11(pole) - base)
     return {
@@ -89,8 +92,13 @@ def plane_detectors(inc, alpha, angles):
     return np.concatenate([s, np.broadcast_to(f[:, None, :], s.shape)], axis=-1), rot
 
 
-def elements(j):
-    """M11, M12, M21, M22, M33, M34, M43 and M44 in MBS's Stokes convention."""
+def elements(j, mirror=True):
+    """Eight mirror-allowed entries, or all sixteen in MBS's Stokes convention."""
+    if not mirror:
+        from so3 import mueller
+
+        v = j.reshape(-1, 4)
+        return mueller(v[:, :, None] * v[:, None, :].conj(), False).reshape(*j.shape[:-2], 16)
     a, b, c, d = j.reshape(*j.shape[:-2], 4).transpose(2, 0, 1)
     A, B, C, D = (abs(x) ** 2 for x in (a, b, c, d))
     x, y = a * d.conj(), b * c.conj()
@@ -113,14 +121,16 @@ def direct_average(ka, depth, power=10, reps=8, angles=ANGLES, skip=0, **optics)
     from scipy.stats import qmc
 
     means = []
+    sym = optics.get("shape", Shape()).symmetry
     for rep in range(reps):
         x, y, z = qmc.Sobol(3, scramble=True, seed=707 + rep).random_base2(power)[skip:].T
-        inc = np.stack((np.arccos(-x), np.pi * y / 6), axis=1)
+        mu = -x if sym.horizontal else 2 * x - 1
+        inc = np.stack((np.arccos(mu), 2 * np.pi * y / sym.azimuths), axis=1)
         data = []
         for start in range(0, len(x), 128):
             I = inc[start : start + 128]
             grid, rot = plane_detectors(I, z[start : start + 128] * 2 * np.pi, angles)
-            data.append(elements(sample(ka, depth, I, grid, **optics) @ rot))
+            data.append(elements(sample(ka, depth, I, grid, **optics) @ rot, sym.vertical))
         means.append(np.concatenate(data).mean(axis=0))
     return np.stack(means)
 
@@ -150,7 +160,8 @@ def check_saved():
         args.seed,
         index=meta["index"],
         wavelength=wavelength,
-        aspect=meta.get("aspect", DEFAULT_ASPECT),
+        aspect=meta.get("aspect") or DEFAULT_ASPECT,
+        shape=Shape(**meta.get("shape", {})),
     )
     stats = {
         "ka": meta["ka"],

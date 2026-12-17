@@ -288,13 +288,30 @@ Put `--tmatrix` first. Use a single process and keep the executable in its build
 
 ### Physical inputs and grids
 
-The dense implementation supports homogeneous regular hexagonal prisms with a real refractive index. The default is the SciIce column. The tracer handles both polarizations together and uses $D_{6h}$ rotations and mirrors to trace $N_t N_\varphi/24$ incident directions.
+Dense mode projects the coherent physical-optics field of a homogeneous faceted particle. One trace handles both polarizations. The SciIce column is the default. Use `--symmetry auto` for the reductions below or `--symmetry none` for a full-sphere check on the same grid.
+
+| Geometry | Applied symmetry | Fraction of incidences | T.npz blocks |
+|---|---|---:|---:|
+| Prism `--particle 1 H D`, droxtal `4 R`, hollow prism `10 H D angle` | $D_{6h}$ | 1/24 | 8 |
+| Bullet `--particle 2 H D` | $C_{6v}$, both hemispheres | 1/12 | 4 |
+| Rosette `3 H D [cap height]`, aggregates `12 H D 2` and `999 scale` | Full sphere | 1 | 1 |
+| Closed MBS geometry `--particle-file FILE` or `--symmetry none` | Full sphere | 1 | 1 |
+
+Type 3 accepts `--rosette-joined`. The type 10 angle in degrees must be below $\arctan(H/D)$. A positive volume is required. Check `--dry-run` before allocating. At the same orders the bullet blocks need about twice the prism storage and a full block about 18 times as much. CUDA delegates apertures of 32 or more vertices to the CPU and adds the complex fields before averaging.
+
+```bash
+gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 20 --particle 2 1.3 1 \
+  --ri 1.3116 0.025 --abs-points all --output results/bullet20
+```
+
+Use one passive relative index $m=n+i\kappa$ throughout the particle, with $n>0$ and $\kappa\ge 0$. An exact match (`--ri 1 0`) gives zero scattering. Gain, layers and anisotropic media are unsupported. For strong absorption check sensitivity to the number of absorption points. Even a converged expansion retains the physical-optics approximation.
 
 | Options | Meaning |
 |---|---|
 | `--ka X` or `--k-eq X` | Required size $X=2\pi r_{eq}/\lambda$, with equal-volume radius $r_{eq}$. |
 | `--particle 1 H D` | Ratio of height to vertex diameter, rescaled to the requested size. Default `1 1 0.7`. |
-| `--ri N 0`, `--wavelength-um W` | Relative index and wavelength in the medium in micrometres. Defaults `1.3116 0` and `0.532`. |
+| `--ri N KAPPA`, `--wavelength-um W` | Relative index and wavelength in the medium in micrometres. Defaults `1.3116 0` and `0.532`. |
+| `--abs-points N` or `--abs-points all` | Absorption samples per aperture. Default 1 at the centroid. Use `all` for all available points. |
 | `--depth N` or `--max-reflections N` | Reflection depth, default 8. |
 | `--backend cpu` or `--backend cuda`, `--threads N` | Defaults to the binary backend. Build the matching worker for an override. Tracing uses `OMP_NUM_THREADS` or 8 by default. |
 | `--lin`, `--lout` | Incident and outgoing vector spherical harmonic orders. |
@@ -306,14 +323,15 @@ The initial grids come from independent reference runs. For intermediate sizes t
 |---:|---:|---:|---:|---:|---:|
 | 10 | 160 | 20 | 256 | 516 | 26 |
 | 20 | 120 | 38 | 216 | 432 | 43 |
+| 20, bullet only for 10 < ka ≤ 20 | 180 | 50 | 280 | 564 | 58 |
 | 40 | 232 | 72 | 300 | 600 | 76 |
 | 80 | 296 | 132 | 360 | 720 | 140 |
 
-Use `3 <= lout <= lin < nt`, even `nt`, `nphi > 2*lin` divisible by 12, and `nout > lout`. Check harmonic orders, quadrature and reflection depth separately. Repeat these checks when changing aspect ratio or index. This mode does not certify a tolerance.
+Use `3 <= lout <= lin < nt`, even `nt`, `nphi > 2*lin` (divisible by 12 for reduced sectors), and `nout > lout`. Check harmonic orders, quadrature and reflection depth separately. The presets come from column runs. Repeat these checks when changing geometry or index. This mode does not certify a tolerance.
 
 ### Output and memory
 
-A new `--output DIR` receives the blocks `T.npz`, settings and times `run.json`, and `mueller.csv`. The CSV lists the angle from 0 to 180 degrees in one-degree steps and M11, M12, M21, M22, M33, M34, M43 and M44 in µm²/sr. Reciprocity relations are not imposed on these entries. The CPU stores `complex128` and CUDA stores `complex64`.
+A new `--output DIR` receives the blocks `T.npz`, settings and times `run.json`, and `mueller.csv`. The CSV lists the angle from 0 to 180 degrees in one-degree steps and M11, M12, M21, M22, M33, M34, M43 and M44 in µm²/sr. Full-sphere runs report all 16 entries in row-major order. Reciprocity relations are not imposed on these entries. The CPU stores `complex128` and CUDA stores `complex64`.
 
 - `--build-only` saves the matrix and skips averaging. `--mean-only` computes the mean and skips the matrix file. Both allocate the full matrix.
 - CUDA uses `--batch 64` incidences and `--chunk 1536` directions per averaging batch. Reduce them to save workspace. `--pilot N` processes the first N incidences for timing, allocating full blocks and writing neither matrix nor mean.
@@ -321,7 +339,7 @@ A new `--output DIR` receives the blocks `T.npz`, settings and times `run.json`,
 
 ### CUDA and SSD streaming
 
-`--stream` uses a fixed SciIce column with `n=1.3116`, wavelength 0.532 µm and `H/D=1/0.7`. It uses compressed spectral blocks, azimuth cutoff `--max-m` and a separate grid scaled from ka=400. Its default depth is 34. Estimate storage first.
+`--stream` supports all the shapes above on CUDA. The prism, droxtal and hollow prism use $D_{6h}$. Bullets use $C_{6v}$ with both incident hemispheres and cross-parity coupling. Other shapes and `--symmetry none` keep all signed azimuth differences and all 16 Mueller elements. These cases may require much more space. The default `--max-m` equals the output order outside $D_{6h}$. The same `--ri`, `--abs-points` and `--wavelength-um` apply. Start a new directory when changing the shape or optical parameters. It uses compressed spectral blocks, azimuth cutoff `--max-m` and a separate grid scaled from ka=400. Its default depth is 34. Estimate storage first.
 
 ```bash
 exe=gpu/bin/mbs_po_gpu_float_ds_contour
@@ -330,6 +348,8 @@ $exe --tmatrix --stream --ka 400 --output results/S400 --run
 ```
 
 Without `--run` the planner prints three disk scenarios. Repeat the same command with `--run` to resume. Keep the whole directory. `--passes` selects 1 to 8 passes. `--sector-ram-gib` budgets RAM for sector codes (24 GiB), and `--reserve-gib` sets the free disk reserve (33 GiB). More passes trade additional tracing for smaller temporary files. This format is separate from `T.npz`. Check order, cutoff and quantization errors independently.
+
+The mean selects the number of polar nodes per scan from free host and GPU memory. A restart preserves the first saved block size. Use `--node-block N` to override it. A smaller block needs more scans. For multiple scans `--cache-mib N` caps decoded packets in host memory. The default is one eighth of available RAM, capped at 4096 MiB. Zero disables reuse. This budget is separate from the sector buffer and GPU tables. The counters under `cache_this_run` in `mean.json` count packet reads by the program, including reads served by the Linux page cache.
 
 See the [implementation guide](../experiments/po_tmatrix/README.md) for formulas, compression controls, validation and file formats.
 

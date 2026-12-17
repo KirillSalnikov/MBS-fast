@@ -1,6 +1,7 @@
-"""Finite-band orientation average for a D6h PO T-matrix without assuming reciprocity."""
+"""Finite-band orientation average for a PO T-matrix without assuming reciprocity."""
 
 import numpy as np
+from optics import layout
 from polar import meridian
 from project import expand, incident
 from scipy.linalg import eigh_tridiagonal
@@ -16,7 +17,7 @@ def wigner_d(l, t):
     return ((u * np.exp(-1j * t[:, None, None] * w)) @ u.conj().T).real
 
 
-def coefficients(ms, blocks, wavelength):
+def coefficients(ms, blocks, wavelength, *, polar_slice=slice(None)):
     """Outgoing modes referred to each incidence frame, weighted for the SO(3) mean."""
     entries = list(expand(ms, blocks))
     nr = sum(len(b) for _, b in entries)
@@ -25,8 +26,12 @@ def coefficients(ms, blocks, wavelength):
     # At amplitude level the maximum Wigner degree is Lin+Lout. After
     # azimuth and roll integration intensity is a polynomial in cos(beta).
     limit = Lin + Lout
-    nphi = limit // 6 + 1
-    inc, w = incident(2 * (limit // 2 + 1), 12 * nphi)
+    sym = layout(blocks)
+    nt, naz = sym.mean_grid(limit)
+    nphi = naz // sym.azimuths
+    inc, w = incident(nt, naz, sym)
+    inc = inc.reshape(-1, nphi, 2)[polar_slice].reshape(-1, 2)
+    w = w.reshape(-1, nphi)[polar_slice].reshape(-1)
     t = inc[::nphi, 0]
     phi = inc[:nphi, 1]
     # Keep one contiguous block per outgoing mode. Wigner rotations and
@@ -55,7 +60,9 @@ def coefficients(ms, blocks, wavelength):
             raw[rows, start:stop] = z.reshape(len(rows), n, 2, nphi).transpose(0, 1, 3, 2)
             del f, z
     del polar, entries
-    raw *= (-2j * wavelength * np.sqrt(w[::nphi] * 24 / (4 * np.pi)))[None, :, None, None]
+    raw *= (-2j * wavelength * np.sqrt(w[::nphi] * sym.multiplicity / (4 * np.pi)))[
+        None, :, None, None
+    ]
     raw *= np.exp(1j * ms[1, :nr, None] * phi)[:, None, :, None]
     # The same polar rotation acts on every azimuth at a given t.
     for ell in range(1, Lout + 1):
@@ -67,9 +74,27 @@ def coefficients(ms, blocks, wavelength):
     return raw.reshape(nr, len(inc), 2).transpose(1, 0, 2)
 
 
-def angular_mean(ms, blocks, angles=ANGLES, wavelength=0.532):
-    """Return all eight mirror-allowed Mueller entries in the MBS Stokes basis."""
-    c = coefficients(ms, blocks, wavelength)
+def angular_mean(ms, blocks, angles=ANGLES, wavelength=0.532, *, coefficient_bytes=2 << 30):
+    """Sum polarization covariances in polar slabs to bound the full-sphere workspace."""
+    sym = layout(blocks)
+    nr = sum(len(b) * (2 if s in (1, 2) else 1) for (s, _), b in blocks.items())
+    nt, naz = sym.mean_grid(int(ms[0, -1]) + int(ms[0, nr - 1]))
+    rows = nt // 2 if sym.horizontal else nt
+    width = naz // sym.azimuths
+    slab = max(1, coefficient_bytes // (32 * nr * width))
+    mean = None
+    for start in range(0, rows, slab):
+        c = coefficients(ms, blocks, wavelength, polar_slice=slice(start, start + slab))
+        result = _contract(ms, c, angles, sym.vertical)
+        del c
+        if mean is None:
+            mean = result
+        else:
+            mean += result
+    return mean
+
+
+def _contract(ms, c, angles, mirror):
     om = ms[:, : c.shape[1]]
     az = om[1]
     L = int(om[0, -1])
@@ -98,9 +123,37 @@ def angular_mean(ms, blocks, angles=ANGLES, wavelength=0.532):
                 g = left.reshape(-1, left.shape[-1]) @ power[row, col]
                 prod = g.reshape(len(angles), 2, -1) @ right.conj().transpose(0, 2, 1)
                 cov += prod[:, :, None, :, None] * (v.conj()[:, None, None] * u)
-    G = cov.reshape(len(angles), 4, 4)
+    return mueller(cov.reshape(len(angles), 4, 4), mirror)
+
+
+def mueller(G, mirror=True):
+    """Contract <vec(J) vec(J)^H> using the signs of src/math/Mueller.cpp."""
+
     A, B, C, D = G.diagonal(axis1=1, axis2=2).real.T
     x, y = G[:, 0, 3], G[:, 1, 2]
+    if not mirror:
+        a, b, c, d = G[:, 0, 1], G[:, 3, 2], G[:, 0, 2], G[:, 3, 1]
+        return np.stack(
+            (
+                0.5 * (A + B + C + D),
+                0.5 * (A - B + C - D),
+                -(a + b).real,
+                (b - a).imag,
+                0.5 * (A + B - C - D),
+                0.5 * (A - B - C + D),
+                (b - a).real,
+                -(a + b).imag,
+                -(c + d).real,
+                (d - c).real,
+                (x + y).real,
+                (x - y).imag,
+                (c - d).imag,
+                (d + c).imag,
+                -(x + y).imag,
+                (x - y).real,
+            ),
+            axis=1,
+        )
     return np.stack(
         (
             0.5 * (A + B + C + D),

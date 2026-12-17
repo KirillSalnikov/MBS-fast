@@ -11,8 +11,10 @@ from gpu_project import (
     sector_data,
     stamp,
 )
+from optics import layout
 from project import groups, incident
 from scipy.linalg import eigh_tridiagonal
+from so3 import mueller
 
 
 def angular_mean_cuda(ms, blocks, chunk_size=1536, *, wavelength=0.532):
@@ -21,11 +23,13 @@ def angular_mean_cuda(ms, blocks, chunk_size=1536, *, wavelength=0.532):
     om = ms[:, :counts]
     lin, lout = int(ms[0, -1]), int(om[0, -1])
     limit = lin + lout
-    inc, w = incident(2 * (limit // 2 + 1), 12 * (limit // 6 + 1))
+    sym = layout(blocks)
+    nt, naz = sym.mean_grid(limit)
+    inc, w = incident(nt, naz, sym)
     polar, phase, ti, pi = polar_data(ms, inc)
-    weight = gpu(-2j * wavelength * np.sqrt(24 * w / (4 * np.pi)))
+    weight = gpu(-2j * wavelength * np.sqrt(sym.multiplicity * w / (4 * np.pi)))
     inputs = []
-    width = limit // 6 + 1
+    width = naz // sym.azimuths
     separate = (
         chunk_size >= width
         and 2 * sum(v.numel() * v.element_size() for v in blocks.values())
@@ -33,7 +37,7 @@ def angular_mean_cuda(ms, blocks, chunk_size=1536, *, wavelength=0.532):
     )
     if separate:
         chunk_size -= chunk_size % width
-        for s, h, ids in groups(ms):
+        for s, h, ids in groups(ms, sym):
             if s >= 4:
                 continue
             block = blocks[s, h]
@@ -61,7 +65,7 @@ def angular_mean_cuda(ms, blocks, chunk_size=1536, *, wavelength=0.532):
                     )
                 )
     else:
-        for key, ids, rev, nr, sign in sector_data(ms, counts):
+        for key, ids, rev, nr, sign in sector_data(ms, counts, sym):
             b = blocks[key]
             inputs.append((ids, ids[:nr], b))
             if key[0] in (1, 2):
@@ -146,21 +150,7 @@ def angular_mean_cuda(ms, blocks, chunk_size=1536, *, wavelength=0.532):
             for q, right in enumerate(basis):
                 cov[:, :, p, :, q] += projected @ right.mH
     G = cov.cpu().numpy().reshape(181, 4, 4).astype(complex)
-    A, B, C, D = G.diagonal(axis1=1, axis2=2).real.T
-    x, y = G[:, 0, 3], G[:, 1, 2]
-    result = np.stack(
-        (
-            0.5 * (A + B + C + D),
-            0.5 * (A - B + C - D),
-            0.5 * (A + B - C - D),
-            0.5 * (A - B - C + D),
-            (x + y).real,
-            (x - y).imag,
-            -(x + y).imag,
-            (x - y).real,
-        ),
-        axis=1,
-    )
+    result = mueller(G, sym.vertical)
     return result, {
         "separate_inputs": separate,
         "setup_s": setup,

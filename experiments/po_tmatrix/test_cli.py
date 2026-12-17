@@ -61,12 +61,24 @@ class CliTests(unittest.TestCase):
             [a[k] for k in ("lin", "lout", "nt", "nphi", "nout")], [232, 72, 300, 600, 76]
         )
         self.assertEqual(a["incidences"], 7500)
+        b = json.loads(self.invoke("--dry-run", "--ka", "20", "--particle", "2", "1.3", "1"))
+        self.assertEqual(
+            [b[k] for k in ("lin", "lout", "nt", "nphi", "nout")], [180, 50, 280, 564, 58]
+        )
+        self.assertEqual(b["incidences"], 280 * 564 // 12)
         self.assertFalse(any(self.root.iterdir()))
 
     def test_reject_unsupported_and_ambiguous_jobs(self):
         for bad in (
-            "--ri 1.31 0.1",
-            "--particle 2 1 1",
+            "--ri 1.31 -0.1",
+            "--ri nan 0",
+            "--ri 0 0",
+            "--abs-points 0",
+            "--particle 10 1 1 50",
+            "--particle 12 1 1 3",
+            "--rosette-joined",
+            "--particle-file missing.dat",
+            "--particle 2 1",
             "--fullauto .01",
             "--batch 0",
             "--lin 25",
@@ -79,6 +91,19 @@ class CliTests(unittest.TestCase):
                 self.invoke(*SMALL, *bad.split(), fail=True)
         self.invoke("--ka", "200", fail=True)
         self.assertFalse(any(self.root.iterdir()))
+
+    def test_symmetry_cost(self):
+        def plan(*args):
+            return json.loads(self.invoke(*SMALL, "--dry-run", *args))
+
+        prism = plan()
+        bullet = plan("--particle", "2", "1.3", "1", "--ri", "1.31", ".025")
+        full = plan("--symmetry", "none")
+        self.assertEqual([x["group"] for x in (prism, bullet, full)], ["D6h", "C6v", "C1"])
+        self.assertEqual(2 * prism["incidences"], bullet["incidences"])
+        self.assertEqual(2 * prism["T_bytes"], bullet["T_bytes"])
+        self.assertEqual(full["incidences"], 24 * prism["incidences"])
+        self.assertEqual(full["T_bytes"], 16 * 4 * 7 * 9 * 13 * 15)
 
     @unittest.skipUnless(CPU.is_file() and (HERE / "po_jones").is_file(), "make tmatrix-cpu")
     def test_cpu_modes(self):

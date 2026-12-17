@@ -162,6 +162,8 @@ def plot(folders, out, fullauto=None, csv=None, verify=None):
         s = json.loads((d / "run.json").read_text())
         x = np.loadtxt(d / "mueller.csv", delimiter=",", skiprows=1)
         t, y = x[:, 0], x[:, 1:]
+        if y.shape[1] == 16:
+            y = y[:, [0, 1, 4, 5, 10, 11, 14, 15]]
         if s["depth"] != depth:
             raise ValueError("Both runs must use the same reflection depth")
         if fullauto:
@@ -169,6 +171,8 @@ def plot(folders, out, fullauto=None, csv=None, verify=None):
             direct_label = "FullAuto"
         else:
             v = np.load(d / "replicas.npy")
+            if v.shape[2] == 16:
+                v = v[:, :, [0, 1, 4, 5, 10, 11, 14, 15]]
             z = v.mean(0)
             se = 100 * v[:, :, 0].std(axis=0, ddof=1) / np.sqrt(len(v)) / z[:, 0]
             direct_label = f"Прямое, {s['reference_count']:,} ориентаций".replace(",", " ")

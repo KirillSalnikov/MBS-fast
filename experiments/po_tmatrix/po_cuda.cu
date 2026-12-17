@@ -5,7 +5,7 @@
 #endif
 #endif
 #include "cuda/GpuDiffraction.cu"
-#include "Hexagonal.h"
+#include "po_particle.h"
 #include "TracerPO.h"
 #include "Scattering.h"
 #include <memory>
@@ -102,19 +102,37 @@ template <class T> void send(const T *p, size_t n) {
     if (fwrite(p, sizeof(T), n, stdout) != n || fflush(stdout) != 0)
         throw std::runtime_error("short output");
 }
+// The compact kernel uses at most 32 edges. Evaluate larger apertures from
+// the original polygon and add complex fields before the SO(3) contraction.
+// The CUDA wire format is twice the Jones amplitude. CudaSource._receive
+// divides the entire batch by two, including these CPU-normalized terms.
+__global__ void add_apertures(GpuReal *row, const GpuReal *extra, int n) {
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < n)
+        row[q] += 2.f * extra[q];
+}
+struct JonesHandler : HandlerPO {
+    using HandlerPO::HandlerPO;
+    using HandlerPO::ApplyPreparedFallback;
+};
 struct Worker {
-    Hexagonal particle;
+    std::unique_ptr<Particle> particle;
     TracerPO tracer;
-    HandlerPO handler;
+    JonesHandler handler;
     std::vector<Beam> rays;
-    Worker(double height, double diameter, double ri, double wave, int depth)
-        : particle(::complex(ri, 0), diameter, height), tracer(&particle, depth, ""),
-          handler(&particle, &tracer.m_incidentLight, 0, wave) {
+    const bool matched;
+    Worker(int argc, char **argv, double wave, int depth)
+        : particle(po_particle::create(argc, argv, 9)), tracer(particle.get(), depth, ""),
+          handler(particle.get(), &tracer.m_incidentLight, 0, wave),
+          matched(po_particle::matched(argc, argv, 9)) {
         handler.isCoh = true;
+        po_particle::absorption(handler, argc, argv, 9);
         tracer.SetHandler(&handler);
     }
     void prepare(double beta, double gamma, PreparedOrientation &o) {
-        particle.Rotate(beta, gamma, 0);
+        if (matched)
+            return; // All slots stay empty for this material.
+        particle->Rotate(beta, gamma, 0);
         rays.clear();
         tracer.m_scattering->FormShadowBeam(rays);
         tracer.m_scattering->ScatterLight(beta, gamma, rays);
@@ -123,10 +141,9 @@ struct Worker {
 };
 } // namespace
 int main(int argc, char **argv) try {
-    if (argc != 9 && argc != 10)
+    if (!po_particle::valid(argc, argv, 9))
         return 2;
-    const double height = atof(argv[1]), diameter = atof(argv[2]), ri = atof(argv[3]),
-                 wave = atof(argv[4]);
+    const double wave = atof(argv[4]);
     const int depth = atoi(argv[5]), max_batch = atoi(argv[6]), nd = atoi(argv[7]), ipc = atoi(argv[8]);
     if (max_batch < 1 || max_batch > 4096 || nd < 1 || int64_t(nd) * max_batch > INT_MAX / 8)
         return 3;
@@ -147,8 +164,8 @@ int main(int argc, char **argv) try {
     std::vector<std::unique_ptr<Worker>> workers;
     const int threads = std::min(max_batch, omp_get_max_threads());
     for (int i = 0; i < threads; ++i)
-        workers.emplace_back(new Worker(height, diameter, ri, wave, depth));
-    if (argc == 10)
+        workers.emplace_back(new Worker(argc, argv, wave, depth));
+    if (argc >= 10)
         for (auto &worker : workers)
             worker->handler.m_beamCutoffImportanceRel = atof(argv[9]);
     std::vector<PreparedOrientation> o(max_batch);
@@ -166,6 +183,9 @@ int main(int argc, char **argv) try {
     std::vector<double> dirs;
     std::vector<Frame> frames;
     std::vector<int> offsets;
+    std::vector<int> exceptional;
+    std::vector<GpuReal> extra;
+    Buffer<GpuReal> de;
     // A negative IPC count promises one more batch. Positive counts retain
     // the original one-request protocol (also used for host output).
     auto prepare = [&](int count) {
@@ -184,15 +204,22 @@ int main(int argc, char **argv) try {
         }
         offsets.resize(n + 1);
         offsets[0] = 0;
+        exceptional.clear();
         compact = !forceWide;
         for (int i = 0; i < n; ++i) {
+            int packed = 0;
             for (const auto &b : o[i].beams) {
+                if (!b.edgeData.valid && b.fallback)
+                    continue;
                 if (!b.edgeData.valid || b.edgeData.nVertices < 3 || b.edgeData.nVertices > 32)
-                    throw std::runtime_error("unsupported aperture");
+                    throw std::runtime_error("invalid aperture without a source polygon");
+                ++packed;
                 if (b.edgeData.nVertices > 8)
                     compact = false;
             }
-            offsets[i + 1] = offsets[i] + o[i].beams.size();
+            if (size_t(packed) < o[i].beams.size())
+                exceptional.push_back(i);
+            offsets[i + 1] = offsets[i] + packed;
         }
         if (compact)
             beams.resize(offsets.back());
@@ -201,11 +228,12 @@ int main(int argc, char **argv) try {
 #pragma omp parallel for num_threads(threads)
         for (int i = 0; i < n; ++i) {
             int pos = offsets[i];
-            if (compact) {
-                for (const auto &b : o[i].beams)
+            for (const auto &b : o[i].beams) {
+                if (!b.edgeData.valid)
+                    continue;
+                if (compact)
                     prepare_po(b, i, k, beams[pos++]);
-            } else {
-                for (const auto &b : o[i].beams)
+                else
                     prepare_po(b, i, k, wide[pos++]);
             }
         }
@@ -226,6 +254,35 @@ int main(int argc, char **argv) try {
                 jones_kernel<<<blocks, 128>>>(large.p, di.p, df.p, dg.p, nd, wave, k, output.p);
             }
             check(cudaGetLastError());
+            for (int i : exceptional) {
+                std::vector<const PreparedBeam *> polygons;
+                for (const auto &b : o[i].beams)
+                    if (!b.edgeData.valid)
+                        polygons.push_back(&b);
+                extra.assign(size_t(nd) * 8, 0);
+                const double beta = M_PI - dirs[2*i], gamma = -dirs[2*i+1];
+                const double cb = cos(beta), sb = sin(beta), cg = cos(gamma), sg = sin(gamma);
+                auto rotate_host = [&](double x, double y, double z) {
+                    double t = cg*x - sg*y;
+                    return Point3d(cb*t + sb*z, sg*x + cg*y, -sb*t + cb*z);
+                };
+#pragma omp parallel for num_threads(threads)
+                for (int q = 0; q < nd; ++q) {
+                    const auto &g = grid[q];
+                    auto d = rotate_host(g.x, g.y, g.z);
+                    auto f = rotate_host(g.fx, g.fy, g.fz);
+                    for (auto *b : polygons) {
+                        auto a = workers[omp_get_thread_num()]->handler.ApplyPreparedFallback(*b, d, f);
+                        for (int j = 0; j < 4; ++j) {
+                            extra[q*8 + 2*j] += real(a[j/2][j%2]);
+                            extra[q*8 + 2*j + 1] += imag(a[j/2][j%2]);
+                        }
+                    }
+                }
+                de.upload(extra);
+                add_apertures<<<(size_t(nd)*8+127)/128, 128>>>(output.p + i*nd*8, de.p, nd*8);
+                check(cudaGetLastError());
+            }
             // The input buffers have already been uploaded. Reuse host memory
             // while diffraction runs. The device output is still owned by
             // this batch until the consumer confirms its IPC copy.

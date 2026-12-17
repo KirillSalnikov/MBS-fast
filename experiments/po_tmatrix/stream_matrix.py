@@ -1,7 +1,8 @@
-"""Resumable D6h sector passes for coherent MBS-fast. Dry run unless --run."""
+"""Resumable sector passes for coherent MBS-fast. Dry run unless --run."""
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import shutil
@@ -14,6 +15,7 @@ import ring_packets
 import torch
 from band_mean import blocked_mean
 from bands import build, layout, matrix_info
+from optics import D6H, Shape, add_options, shape_from_args, stream_symmetry
 from project import modes
 from rings import acquire, ring_ranks
 from run import csv
@@ -47,8 +49,11 @@ def dimensions(opts, lin):
     m = np.arange(-opts["max_m"], opts["max_m"] + 1, dtype=np.int64)
     residue = np.minimum(m % 6, (-m) % 6)
     ranks = opts["lout"] + 1 - np.maximum(1, abs(m))
-    shifts = 6 * np.arange((lin + opts["lout"]) // 6 + 1)[:, None]
+    sym = stream_symmetry(opts)
+    shifts = np.asarray(sym.bands(lin + opts["lout"]))[:, None]
     sizes = np.maximum(0, lin + 1 - np.maximum(1, abs(m - shifts)))
+    if not sym.horizontal:
+        sizes *= 2
     rows, files = {}, {}
     for s in range(4):
         active = ranks * (residue == s)
@@ -63,7 +68,7 @@ def dimensions(opts, lin):
 def estimate(opts, lin, passes, sector_ram_gib, cache_fraction, matrix_fraction):
     """Estimate free disk required from an empty run. Fractions are hypotheses."""
     files, rows = dimensions(opts, lin)
-    directions = opts["nt"] * opts["nphi"] // 24
+    directions = stream_symmetry(opts).incidences(opts["nt"], opts["nphi"])
     cache = {k: 8 * n * directions * cache_fraction for k, n in rows.items()}
     packet = {k: 8 * v[0] * matrix_fraction for k, v in files.items()}
     peak = peak_rings = saved = 0
@@ -114,13 +119,16 @@ def run_locked(
     stop_after=None,
     ring_limit=None,
     build_only=False,
-    block=64,
+    block=None,
     resident_mib=0,
+    cache_mib=None,
     mean_limit=None,
 ):
     cache = root / "rings"
     marker = root / "stream.json"
     cfg = {"version": 1, "optics": opts, "projection": params, "passes": passes}
+    if filename := opts.get("optical_shape", {}).get("filename"):
+        cfg["geometry_sha256"] = hashlib.sha256(Path(filename).read_bytes()).hexdigest()
     if marker.is_file():
         if json.loads(marker.read_text()) != cfg:
             raise ValueError("incompatible sector stream settings")
@@ -132,9 +140,10 @@ def run_locked(
         tmp.replace(marker)
     if cache.is_symlink():
         raise ValueError("private ring cache must not be a symlink")
-    files = layout(modes(opts["lout"]), modes(params["lin"]), ring_ranks(opts))
+    sym = stream_symmetry(opts)
+    files = layout(modes(opts["lout"]), modes(params["lin"]), ring_ranks(opts), sym)
     header = root / "matrix.json"
-    nr = opts["nt"] // 2
+    nr = sym.rings(opts["nt"])
     reserve = int(opts["reserve_gib"] * GIB)
     done = set()
     if header.is_file():
@@ -184,6 +193,7 @@ def run_locked(
                 only_sectors=[key],
                 sector_ram_gib=sector_ram_gib,
                 reserve=reserve,
+                sector_layout=files,
             )
             meta = json.loads(header.read_text())
             record = {
@@ -207,12 +217,15 @@ def run_locked(
                 if stop_after == 0:
                     return False
     del files
-    matrix_info(root)
     if build_only:
+        matrix_info(root)
         return True
-    ans, stats = blocked_mean(root, block=block, stop_after=mean_limit, resident_mib=resident_mib)
+    ans, stats = blocked_mean(
+        root, block=block, stop_after=mean_limit, resident_mib=resident_mib, cache_mib=cache_mib
+    )
     if ans is None:
         return False
+    print("Band cache", json.dumps(stats["cache_this_run"]), flush=True)
     tmp = root / "mueller.tmp"
     csv(tmp, ans)
     tmp.replace(root / "mueller.csv")
@@ -231,13 +244,20 @@ def run(root, opts, params, **kwargs):
 
 def parser(*, integrated=False):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    add_options(p)
     if integrated:
         p.prog = "mbs_po --tmatrix --stream"
-        p.epilog = "Fixed SciIce column, CUDA only. Set --threads N for OpenMP tracing (OMP_NUM_THREADS or 8)."
+        p.epilog = "CUDA only. Set --threads N for OpenMP tracing (OMP_NUM_THREADS or 8)."
         p.add_argument("--output", dest="folder", required=True, type=Path)
         p.add_argument("--backend", choices=["cuda"], default="cuda")
     else:
         p.add_argument("folder", type=Path)
+    p.add_argument(
+        "--symmetry",
+        choices=("auto", "none"),
+        default="auto",
+        help="exploit proven D6h/C6v symmetry or keep the entire sphere",
+    )
     p.add_argument(
         "--ka", "--k-eq", required=True, type=float, help="equivalent-volume size parameter"
     )
@@ -261,12 +281,21 @@ def parser(*, integrated=False):
     )
     p.add_argument("--reserve-gib", type=float, default=33)
     p.add_argument(
+        "--cache-mib",
+        type=int,
+        help="decoded band cache in host RAM during repeated means (default: 1/8 available, up to 4096 MiB, 0 disables)",
+    )
+    p.add_argument(
         "--resident-mib",
         type=int,
         default=0,
         help="GPU budget for cached rotation and angle tables",
     )
-    p.add_argument("--node-block", type=int, default=64)
+    p.add_argument(
+        "--node-block",
+        type=int,
+        help="mean nodes per matrix scan (default: reuse checkpoint or estimate from free RAM/VRAM)",
+    )
     p.add_argument("--build-only", action="store_true")
     p.add_argument("--stop-after", type=int, help="pause after this many additional sectors")
     p.add_argument("--ring-limit", type=int, help="limit new incident rings in each pass")
@@ -293,29 +322,36 @@ def settings(a):
     def grid(name, default):
         return getattr(a, name) if getattr(a, name) is not None else default
 
-    lin = grid("lin", scale(816))
-    nt = grid("nt", scale(840, 6))
+    shape = shape_from_args(a)
+    # Rounding the extrapolated orders can leave zero quadrature slack at
+    # small sizes. Pad defaults only. Reject incompatible explicit counts.
+    lout = grid("lout", max(3, scale(610)))
+    lin = grid("lin", max(lout, scale(816)))
+    nt = grid("nt", max(6 * (lin // 6 + 1), scale(840, 6)))
     opts = {
         "ka": a.ka,
         "depth": a.depth,
         "beam_importance": a.beam_importance,
-        "lout": grid("lout", scale(610)),
-        "nout": grid("nout", scale(624, 8)),
+        "lout": lout,
+        "nout": grid("nout", max(8 * (lout // 8 + 1), scale(624, 8))),
         "nt": nt,
         "nphi": grid("nphi", 2 * nt),
         "batch": a.batch,
-        "max_m": grid("max_m", scale(380)),
+        "max_m": grid("max_m", min(lout, max(3, scale(380))) if shape.symmetry == D6H else lout),
         "packet_output_width": a.width,
         "ring_step": a.ring_step,
-        "ring_chunk": 2 * a.panel,
+        "ring_chunk": (2 if shape.symmetry.vertical else 1) * a.panel,
         "reserve_gib": a.reserve_gib,
     }
+    # Preserve the exact checkpoint recipe for the original SciIce runs.
+    if shape != Shape() or a.ri[0] != 1.3116 or a.wavelength_um != 0.532:
+        opts.update(optical_shape=shape.info(), index=a.ri[0], wavelength=a.wavelength_um)
     if not (
         3 <= opts["max_m"] <= opts["lout"] <= lin < nt
         and opts["nout"] > opts["lout"]
         and nt % 2 == 0
         and opts["nphi"] > 2 * lin
-        and opts["nphi"] % 12 == 0
+        and opts["nphi"] % shape.symmetry.azimuths == 0
     ):
         raise ValueError("incompatible harmonic orders or angular grids")
     if not (
@@ -325,6 +361,7 @@ def settings(a):
         and 0 <= a.sector_ram_gib < math.inf
         and 0 <= a.reserve_gib < math.inf
         and min(a.depth, a.resident_mib) >= 0
+        and (a.cache_mib is None or a.cache_mib >= 0)
         and a.batch <= 4096
         and all(
             n is None or n > 0
@@ -361,7 +398,13 @@ def main(argv=None):
             a.passes = choose_passes(opts, params["lin"], a.sector_ram_gib, free)
     print(
         json.dumps(
-            {"optics": opts, "projection": params, "passes": a.passes, "free_gib": round(free, 2)},
+            {
+                "optics": opts,
+                "symmetry": stream_symmetry(opts).name,
+                "projection": params,
+                "passes": a.passes,
+                "free_gib": round(free, 2),
+            },
             indent=2,
         )
     )
@@ -386,6 +429,7 @@ def main(argv=None):
         build_only=a.build_only,
         block=a.node_block,
         resident_mib=a.resident_mib,
+        cache_mib=a.cache_mib,
         mean_limit=a.mean_limit,
     )
     print("complete" if complete else "checkpoint saved")

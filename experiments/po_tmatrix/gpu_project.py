@@ -1,4 +1,4 @@
-"""Batched MBS CUDA Jones dyadics, two vector-harmonic transforms, D6h sectors."""
+"""Batched MBS CUDA Jones dyadics and symmetry-aware vector-harmonic transforms."""
 
 import ctypes as ct
 import struct
@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from fields import DEFAULT_ASPECT, detectors, geometry
+from optics import D6H, DEFAULT_SHAPE, layout
 from polar import meridian
 from project import groups, incident, modes
 from scipy.special import roots_legendre
@@ -35,6 +36,7 @@ class CudaSource:
         index=1.3116,
         wavelength=0.532,
         aspect=DEFAULT_ASPECT,
+        shape=DEFAULT_SHAPE,
     ):
         """Start the CUDA context before PyTorch is imported by the CLI."""
         args = (
@@ -49,8 +51,7 @@ class CudaSource:
         cmd = [Path(__file__).with_name("po_cuda"), *map(str, args)]
         if not 0 <= beam_importance < 1:
             raise ValueError("relative beam importance must be in [0,1)")
-        if beam_importance:
-            cmd.append(str(beam_importance))
+        shape.extend(cmd, ka, beam_importance)
         return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def __init__(
@@ -249,8 +250,8 @@ def polar_data(ms, inc):
     return polar, phase, idx(ti), idx(pi)
 
 
-def sector_data(ms, nrows):
-    for s, h, ids in groups(ms):
+def sector_data(ms, nrows, sym=D6H):
+    for s, h, ids in groups(ms, sym):
         if s >= 4:
             continue
         rows = ids[ids < nrows]
@@ -441,7 +442,8 @@ def _sector_projection(buf, polar, weights, nphi, plans, blocks):
 
     for key, rows, rev, sign, cols, az, spans, inverse in plans:
         f = reduce_phi(rows, az)
-        f.addcmul_(reduce_phi(rev, az.conj()), sign)
+        if rev is not None:
+            f.addcmul_(reduce_phi(rev, az.conj()), sign)
         f = f.permute(3, 0, 1, 2).contiguous().view(len(spans), len(rows), nt * 2)
         basis = weighted.index_select(1, cols)
         dest = blocks[key]
@@ -464,7 +466,8 @@ def _separate_inputs(ms, nr, phase, blocks, nphi, steps):
     if steps % nphi or nphi < 3 or not slab or 3 * max_block + 3 * budget > free:
         return None
     plans = []
-    for s, h, ids in groups(ms):
+    sym = layout(blocks)
+    for s, h, ids in groups(ms, sym):
         if s >= 4:
             continue
         rows = ids[ids < nr]
@@ -478,7 +481,7 @@ def _separate_inputs(ms, nr, phase, blocks, nphi, steps):
             (
                 (s, h),
                 idx(rows),
-                idx(rows - 4 * ms[1, rows]),
+                idx(rows - 4 * ms[1, rows]) if sym.vertical else None,
                 gpu(signs)[:, None, :, None],
                 cols,
                 az,
@@ -505,6 +508,7 @@ def gpu_project(
     wavelength=0.532,
     index=1.3116,
     aspect=DEFAULT_ASPECT,
+    shape=DEFAULT_SHAPE,
 ):
     import torch
 
@@ -515,20 +519,29 @@ def gpu_project(
     ms = modes(lin)
     om = modes(lout)
     nr = om.shape[1]
-    inc, wi = incident(nt, nphi)
+    sym = shape.symmetry
+    inc, wi = incident(nt, nphi, sym)
     grid, transform = output_transform(lout, nout)
     polar, phase, ti, pi = polar_data(ms, inc)
-    sets = list(sector_data(ms, nr))
+    sets = list(sector_data(ms, nr, sym))
     blocks = {
         key: torch.zeros((n, len(ids)), dtype=torch.complex64, device="cuda")
         for key, ids, _, n, _ in sets
     }
-    weights = gpu(wi * (12j / (2 * wavelength)))
+    weights = gpu(wi * (1j * (sym.multiplicity // (2 if sym.vertical else 1)) / (2 * wavelength)))
     stats = {"trace_po_s": 0.0, "out_s": 0.0, "in_s": 0.0, "pairs": 0}
     steps = len(inc) if limit is None else min(limit, len(inc))
-    width = nphi // 12
+    width = nphi // sym.azimuths
     with CudaSource(
-        ka, depth, grid, batch, worker=worker, wavelength=wavelength, index=index, aspect=aspect
+        ka,
+        depth,
+        grid,
+        batch,
+        worker=worker,
+        wavelength=wavelength,
+        index=index,
+        aspect=aspect,
+        shape=shape,
     ) as src:
         plan = _separate_inputs(ms, nr, phase, blocks, width, steps)
         stats["separate_inputs"] = plan is not None
@@ -553,9 +566,10 @@ def gpu_project(
                 for key, ids, rev, count, sign in sets:
                     dest = blocks[key]
                     dest.addmm_(out[ids[:count]], right[ids].T)
-                    dest.addmm_(
-                        out[rev[:count]] * sign[:count, None], (right[rev] * sign[:, None]).T
-                    )
+                    if sym.vertical:
+                        dest.addmm_(
+                            out[rev[:count]] * sign[:count, None], (right[rev] * sign[:, None]).T
+                        )
                 del right
             else:
                 pos = start

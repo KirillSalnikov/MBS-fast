@@ -1,4 +1,4 @@
-"""Coherent Jones amplitudes on arbitrary detector grids fixed to a regular prism."""
+"""Coherent Jones amplitudes on detector grids in the particle frame."""
 
 import mmap
 import os
@@ -6,13 +6,11 @@ import subprocess
 from pathlib import Path
 
 import numpy as np
+from optics import DEFAULT_ASPECT, DEFAULT_SHAPE
 
 # 64 MiB for output buffers of four complex128 Jones amplitudes per detector.
 MAX_JONES_PAIRS = 1 << 20
 MIN_MAPPED_PAIRS = 1 << 14
-
-
-DEFAULT_ASPECT = 1.6495721976846451  # height divided by distance between opposite faces
 
 
 def geometry(ka, wavelength=0.532, aspect=DEFAULT_ASPECT):
@@ -35,15 +33,16 @@ def detectors(t, p):
     ).reshape(-1, 6)
 
 
-def _command(ka, depth, index, wavelength, beam_importance, aspect=DEFAULT_ASPECT):
+def _command(
+    ka, depth, index, wavelength, beam_importance, aspect=DEFAULT_ASPECT, shape=DEFAULT_SHAPE
+):
     cmd = [
         Path(__file__).with_name("po_jones"),
         *map(str, (*geometry(ka, wavelength, aspect), index, wavelength, depth)),
     ]
     if not 0 <= beam_importance < 1:
         raise ValueError("relative beam importance must be in [0,1)")
-    if beam_importance:
-        cmd.append(str(beam_importance))
+    shape.extend(cmd, ka, beam_importance)
     return cmd
 
 
@@ -108,10 +107,21 @@ def _mapped(cmd, inc, grid, batch):
     return produce()
 
 
-def mapped_fields(ka, depth, inc, grid, wavelength, batch, *, index=1.3116, aspect=DEFAULT_ASPECT):
+def mapped_fields(
+    ka,
+    depth,
+    inc,
+    grid,
+    wavelength,
+    batch,
+    *,
+    index=1.3116,
+    aspect=DEFAULT_ASPECT,
+    shape=DEFAULT_SHAPE,
+):
     if len(inc) * len(grid) < MIN_MAPPED_PAIRS or batch == 1:
         return None
-    return _mapped(_command(ka, depth, index, wavelength, 0, aspect), inc, grid, batch)
+    return _mapped(_command(ka, depth, index, wavelength, 0, aspect, shape), inc, grid, batch)
 
 
 def sample(
@@ -124,9 +134,10 @@ def sample(
     *,
     beam_importance=0.0,
     aspect=DEFAULT_ASPECT,
+    shape=DEFAULT_SHAPE,
 ):
     """Constant (n,6) grid or individual (ninc,n,6) grids. All angles in radians."""
-    cmd = _command(ka, depth, index, wavelength, beam_importance, aspect)
+    cmd = _command(ka, depth, index, wavelength, beam_importance, aspect, shape)
     grid = np.ascontiguousarray(grid, dtype=np.float64)
     if (
         grid.ndim not in (2, 3)

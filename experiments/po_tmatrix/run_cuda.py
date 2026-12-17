@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from fields import DEFAULT_ASPECT, geometry
 from gpu_project import CudaSource, _polar_kernel, gpu_project, stamp
+from optics import DEFAULT_SHAPE
 from run import csv
 
 COPY_BYTES = 32 << 20
@@ -98,12 +99,27 @@ def run():
     calculate(a)
 
 
-def calculate(a, *, index=1.3116, wavelength=0.532, aspect=DEFAULT_ASPECT, build_only=False):
+def calculate(
+    a,
+    *,
+    index=1.3116,
+    wavelength=0.532,
+    aspect=DEFAULT_ASPECT,
+    shape=DEFAULT_SHAPE,
+    build_only=False,
+):
     d = a.folder
     d.mkdir(exist_ok=False, parents=True)
     startup = time.perf_counter()
     with CudaSource.launch(
-        a.ka, a.depth, 2 * a.nout**2, a.batch, index=index, wavelength=wavelength, aspect=aspect
+        a.ka,
+        a.depth,
+        2 * a.nout**2,
+        a.batch,
+        index=index,
+        wavelength=wavelength,
+        aspect=aspect,
+        shape=shape,
     ) as worker:
         import torch
 
@@ -112,8 +128,10 @@ def calculate(a, *, index=1.3116, wavelength=0.532, aspect=DEFAULT_ASPECT, build
         start = time.perf_counter()
         meta = {k: v for k, v in vars(a).items() if k != "folder"}
         meta.update(
-            height_diameter_um=geometry(a.ka, wavelength, aspect),
-            aspect=aspect,
+            height_diameter_um=geometry(a.ka, wavelength, aspect) if shape.kind == 1 else None,
+            aspect=aspect if shape.kind == 1 else None,
+            shape=shape.info(),
+            group=shape.symmetry.name,
             backend="cuda",
             threads=os.environ.get("OMP_NUM_THREADS"),
             build_only=build_only,
@@ -121,7 +139,7 @@ def calculate(a, *, index=1.3116, wavelength=0.532, aspect=DEFAULT_ASPECT, build
             index=index,
             device=torch.cuda.get_device_name(),
             polar_backend="cuda" if _polar_kernel() is not None else "numpy",
-            incidences=a.nt * a.nphi // 24,
+            incidences=shape.symmetry.incidences(a.nt, a.nphi),
             detectors=2 * a.nout**2,
         )
         ms, b, t = gpu_project(
@@ -138,6 +156,7 @@ def calculate(a, *, index=1.3116, wavelength=0.532, aspect=DEFAULT_ASPECT, build
             wavelength=wavelength,
             index=index,
             aspect=aspect,
+            shape=shape,
         )
     meta.update(build_seconds=t, T_bytes=sum(v.numel() * v.element_size() for v in b.values()))
     print("projection", t, flush=True)
@@ -157,7 +176,7 @@ def calculate(a, *, index=1.3116, wavelength=0.532, aspect=DEFAULT_ASPECT, build
                 t = time.perf_counter()
                 meta["save_seconds"] = pending.result()
                 meta["save_wait_seconds"] = time.perf_counter() - t
-        if not np.isfinite(out).all() or out[:, 0].min() <= 0:
+        if not shape.valid_mean(index, out):
             raise FloatingPointError("invalid orientation mean")
         meta["mean_seconds"] = mt
         csv(d / "mueller.csv", out)

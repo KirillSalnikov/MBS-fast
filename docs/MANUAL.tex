@@ -399,8 +399,8 @@ Prefer the split \texttt{cpu/} and \texttt{gpu/} builds for normal work.
 
 \subsection{Build and first run}
 Place \texttt{--tmatrix} first. This coherent physical-optics mode produces a reusable
-scattering operator and its uniform orientation mean. It accepts a homogeneous
-regular hexagonal prism with a real refractive index. Both polarizations share
+scattering operator and its uniform orientation mean for homogeneous faceted
+particles with a passive complex index. Both polarizations share
 a trace. Rotations and mirrors of $D_{6h}$ reduce the incident grid to
 $N_t N_\varphi/24$ directions.
 
@@ -438,6 +438,7 @@ Upper $ka$ & \texttt{--lin} & \texttt{--lout} & \texttt{--nt} & \texttt{--nphi} 
 \midrule
 10 & 160 & 20 & 256 & 516 & 26\\
 20 & 120 & 38 & 216 & 432 & 43\\
+20 (bullet) & 180 & 50 & 280 & 564 & 58\\
 40 & 232 & 72 & 300 & 600 & 76\\
 80 & 296 & 132 & 360 & 720 & 140\\
 \bottomrule
@@ -447,7 +448,7 @@ Upper $ka$ & \texttt{--lin} & \texttt{--lout} & \texttt{--nt} & \texttt{--nphi} 
 The next larger reference size supplies intermediate defaults. Above 80 specify all
 five parameters. The incident and outgoing orders satisfy
 $3\le L_{\rm out}\le L_{\rm in}<N_t$. The incident polar count $N_t$ must be even.
-The incident azimuth count $N_\varphi>2L_{\rm in}$ must be divisible by 12.
+Use $N_\varphi>2L_{\rm in}$ azimuths, divisible by 12 for reduced sectors.
 The outgoing grid has $N_{\rm out}>L_{\rm out}$ polar nodes and $2N_{\rm out}$ azimuths.
 
 \subsection{Projection and mean}
@@ -470,11 +471,63 @@ grids and depth independently. The table gives starting grids without certifying
 tolerance. The \texttt{--fullauto} adaptive controller is a separate workflow.
 
 \clearpage
+\subsection{Shape and optical parameters}
+
+Use \texttt{--particle} with one of the following argument lists. Alternatively
+supply a closed MBS geometry with \texttt{--particle-file FILE}. The code
+scales all lengths to the required volume. The rosette also accepts
+\texttt{--rosette-joined}.
+
+\begin{center}\small
+\begin{tabular}{llrr}
+\toprule
+Geometry & Arguments & Grid fraction & Blocks\\
+\midrule
+Prism & \texttt{1 H D} & $1/24$ & 8\\
+Droxtal & \texttt{4 R} & $1/24$ & 8\\
+Hollow prism & \texttt{10 H D angle} & $1/24$ & 8\\
+Bullet & \texttt{2 H D} & $1/12$ & 4\\
+Rosette & \texttt{3 H D [cap]} & 1 & 1\\
+Aggregates & \texttt{12 H D 2}, \texttt{999 scale} & 1 & 1\\
+From file & \texttt{--particle-file FILE} & 1 & 1\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Here $H$ and $D$ give the height and vertex diameter, $R$ and \texttt{scale}
+set the initial scale, and \texttt{cap} is the tip height. The hollow prism
+angle in degrees must be below $\arctan(H/D)$.
+
+With \texttt{--symmetry auto} the first three shapes use $D_{6h}$.
+The bullet has $C_{6v}$ symmetry and needs both hemispheres. All other
+geometries and \texttt{--symmetry none} use the full sphere. At equal orders
+the bullet requires about twice the prism block storage and a full block
+about 18 times as much. Check \texttt{--dry-run} before allocation.
+CUDA delegates apertures of 32 or more vertices to the CPU and adds
+complex amplitudes before averaging.
+
+\begin{verbatim}
+exe=gpu/bin/mbs_po_gpu_float_ds_contour
+$exe --tmatrix --ka 20 --particle 2 1.3 1 --ri 1.3116 0.025 \
+  --abs-points all --output results/bullet20
+\end{verbatim}
+
+Use \texttt{--ri N KAPPA} for a passive isotropic material with
+$m=n+\mathrm{i}\kappa$, $n>0$ and $\kappa\ge0$.
+Index matching (\texttt{--ri 1 0}) gives exactly zero scattering.
+The \texttt{--abs-points} option accepts a positive integer or \texttt{all}.
+The default samples only the centroid. For strong absorption check sensitivity
+to the number of samples. The preset grids come from column runs.
+Check convergence again after changing the shape or index. Physical optics
+remains approximate.
+
+\clearpage
 \subsection{Output and memory}
 A new \texttt{--output DIR} receives the blocks \texttt{T.npz}, settings and times
 \texttt{run.json} and the average \texttt{mueller.csv}. The latter lists the
 angle in one-degree steps from $0^\circ$ to $180^\circ$, followed by
-$M_{11},M_{12},M_{21},M_{22},M_{33},M_{34},M_{43},M_{44}$ in $\mu{\rm m}^2/{\rm sr}$.
+$M_{11},M_{12},M_{21},M_{22},M_{33},M_{34},M_{43},M_{44}$ in $\mu{\rm m}^2/{\rm sr}$
+for reduced sectors. Full-sphere output contains all 16 entries in row-major order.
 
 \begin{itemize}
 \item \texttt{--build-only} skips averaging. \texttt{--mean-only} skips saving
@@ -495,11 +548,18 @@ $exe --tmatrix --stream --ka 400 --output results/S400 --run
 
 The first call estimates storage. The second builds or resumes compressed sectors.
 Keep the entire directory. This CUDA path requires \texttt{libzstd.so.1} and uses
-the fixed SciIce column, depth 34 by default and a separate grid scaled from
+all the shapes and optical flags above. Bullets retain both incident hemispheres.
+General shapes and \texttt{--symmetry none} store both signs of the azimuth
+difference and return all 16 Mueller elements. The default depth is 34.
+The separate quadrature grid scales from
 $ka=400$. Use \texttt{--sector-ram-gib} to budget sector codes in RAM (24 GiB),
 \texttt{--reserve-gib} to leave free disk space (33 GiB) and \texttt{--passes}
 to choose 1 to 8 passes. Additional passes trade more tracing for less temporary
 storage. Check compression and the \texttt{--max-m} cutoff separately.
+The mean selects a block size from available host and GPU memory. On restart
+it reuses the first saved block size. Set \texttt{--node-block N} to override it.
+For multiple scans, \texttt{--cache-mib N} limits decoded bands in host memory.
+The default is one eighth of available RAM up to 4096 MiB. Zero disables reuse.
 See \texttt{--tmatrix --stream --help} for all options.
 
 \section{Physical model}\label{physical-model}

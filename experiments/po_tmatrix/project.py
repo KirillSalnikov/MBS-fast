@@ -1,10 +1,11 @@
-"""Double vector-harmonic transform of the coherent PO kernel of a D6h column."""
+"""Double vector-harmonic transform of the coherent PO kernel."""
 
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from fields import DEFAULT_ASPECT, MAX_JONES_PAIRS, detectors, mapped_fields, sample
+from optics import D6H, DEFAULT_SHAPE, layout
 from polar import meridian
 from scipy.fft import fft
 from scipy.special import roots_legendre, sph_harm_y_all
@@ -73,21 +74,29 @@ def basis(t, p, modes):
     return b
 
 
-def incident(nt, np_):
-    """One open fundamental sector. Both mirrors and all C6 rotations are used."""
-    if nt % 2 or np_ % 12:
-        raise ValueError("Use an even polar count and azimuth count divisible by 12")
+def incident(nt, np_, symmetry=D6H):
+    """Open fundamental sector, or the whole sphere if no mirror is known."""
+    if nt % 2 or np_ % symmetry.azimuths:
+        raise ValueError("Use an even polar count and azimuth grid compatible with symmetry")
     mu, w = roots_legendre(nt)
-    t = np.arccos(mu[: nt // 2])
-    p = (np.arange(np_ // 12) + 0.5) * (2 * np.pi / np_)
+    stop = nt // 2 if symmetry.horizontal else nt
+    t = np.arccos(mu[:stop])
+    p = (np.arange(np_ // symmetry.azimuths) + 0.5) * (2 * np.pi / np_)
     return (
         np.column_stack([np.repeat(t, len(p)), np.tile(p, len(t))]),
-        np.repeat(w[: nt // 2] * 2 * np.pi / np_, len(p)),
+        np.repeat(w[:stop] * 2 * np.pi / np_, len(p)),
     )
 
 
-def groups(ms):
+def groups(ms, symmetry=D6H):
     l, m, p = ms
+    if not symmetry.vertical:
+        yield 0, 0, np.arange(ms.shape[1])
+        return
+    if not symmetry.horizontal:
+        for s in range(6):
+            yield s, 0, np.flatnonzero(m % 6 == s)
+        return
     for s in range(6):
         for parity in range(2):
             yield s, parity, np.where((m % 6 == s) & ((l + m + p) % 2 == parity))[0]
@@ -105,6 +114,7 @@ def project(
     *,
     index=1.3116,
     aspect=DEFAULT_ASPECT,
+    shape=DEFAULT_SHAPE,
 ):
     tic = time.perf_counter()
     Lout = L if Lout is None else Lout
@@ -114,7 +124,8 @@ def project(
     out_ms = modes(Lout)
     nrows = out_ms.shape[1]
     _l, m, p = ms
-    inc, wi = incident(nin, nphi)
+    sym = shape.symmetry
+    inc, wi = incident(nin, nphi, sym)
     npo = 2 * nout
     mu, wo = roots_legendre(nout)
     to = np.arccos(mu)
@@ -129,13 +140,13 @@ def project(
     del b
     # Factor the input transform by m. All degrees of a given m have
     # identical azimuthal phase, so contract the azimuth only once.
-    npin = nphi // 12
+    npin = nphi // sym.azimuths
     theta = inc[::npin, 0]
     phi = inc[:npin, 1]
     polar = meridian(theta, L, dtype=np.complex128)
     polar *= wi[::npin, None, None]
     blocks, plans = {}, {}
-    for s, h, ids in groups(ms):
+    for s, h, ids in groups(ms, sym):
         if s >= 4:
             continue
         rows = ids[ids < nrows]
@@ -167,7 +178,7 @@ def project(
         chunk = inc[start * npin : stop * npin]
         now = time.perf_counter()
         for offset, j in _fields(
-            ka, depth, chunk, grid, wavelength, batch, index=index, aspect=aspect
+            ka, depth, chunk, grid, wavelength, batch, index=index, aspect=aspect, shape=shape
         ):
             n = len(j)
             # Only count the part of tracing not overlapped by projection.
@@ -188,10 +199,11 @@ def project(
                 continue
 
             f = waves[rows].reshape(-1, npin) @ az
-            mirror = waves[rev].reshape(-1, npin) @ az.conj()
-            mirror.reshape(len(rows), size, 2, -1)[:] *= signs[..., None]
-            f += mirror
-            del mirror
+            if sym.vertical:
+                mirror = waves[rev].reshape(-1, npin) @ az.conj()
+                mirror.reshape(len(rows), size, 2, -1)[:] *= signs[..., None]
+                f += mirror
+                del mirror
             f = np.ascontiguousarray(f.T).reshape(len(cols), len(rows), size * 2)
             for i, (loc, ids) in enumerate(cols):
                 right = polar[start:stop, :, ids].reshape(size * 2, len(ids))
@@ -205,13 +217,14 @@ def project(
         times["project_in"] += time.perf_counter() - now
     # F = -4 pi i / k * Phi_out T Phi_in^H for exp(+ik r) / r.
     for block in blocks.values():
-        block *= 12j / (2 * wavelength)
+        block *= 1j * (sym.multiplicity // (2 if sym.vertical else 1)) / (2 * wavelength)
     times["total"] = time.perf_counter() - tic
     return ms, blocks, times
 
 
 def expand(ms, blocks):
-    for s, h, ids in groups(ms):
+    sym = layout(blocks)
+    for s, h, ids in groups(ms, sym):
         if s >= 4:
             continue
         nr = blocks[s, h].shape[0]
@@ -228,7 +241,7 @@ def save(path, ms, blocks):
 
 def crop(ms, blocks, L):
     keep = {}
-    for s, h, idx in groups(ms):
+    for s, h, idx in groups(ms, layout(blocks)):
         if s < 4:
             n = int((ms[0, idx] <= L).sum())
             keep[s, h] = blocks[s, h][:n, :n]
@@ -237,7 +250,17 @@ def crop(ms, blocks, L):
 
 def load(file):
     with np.load(file) as data:
-        return data["modes"], {(s, h): data[f"s{s}p{h}"] for s in range(4) for h in range(2)}
+        blocks = {
+            (s, h): data[f"s{s}p{h}"] for s in range(4) for h in range(2) if f"s{s}p{h}" in data
+        }
+        sym = layout(blocks)
+        expected = {(s, h) for s, h, _ in groups(data["modes"], sym) if s < 4}
+        if set(blocks) != expected:
+            raise ValueError("incomplete T-matrix")
+        for s, h, ids in groups(data["modes"], sym):
+            if s < 4 and blocks[s, h].shape[1] != len(ids):
+                raise ValueError("T-matrix columns do not match the stored sectors")
+        return data["modes"], blocks
 
 
 def excite(ms, blocks, inc, wavelength=0.532):

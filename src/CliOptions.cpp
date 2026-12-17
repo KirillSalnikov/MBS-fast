@@ -590,7 +590,7 @@ void PrintGeneratedHelp(bool includeDebugOptions)
          << "  mbs_po --method po --particle ... --refractive-index REAL IMAG \\\n"
          << "      --wavelength-um LAMBDA ORIENTATION [GRID] [options]\n\n"
          << "  mbs_po --tmatrix --ka 40 --output results/T40 [--backend cpu|cuda]\n"
-         << "      Coherent PO of a regular hexagonal prism. Put --tmatrix first.\n"
+         << "      Coherent PO. Put --tmatrix first. Use --particle or --particle-file and --ri N KAPPA.\n"
          << "      See --tmatrix --help for the separate grid, storage and averaging options.\n\n"
          << "Required selections for ordinary PO and GO runs:\n"
          << "  * exactly one method: --method po or --method go\n"

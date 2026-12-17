@@ -1,4 +1,4 @@
-"""Out-of-core PO matrix. The q-th band has m_out - m_in = 6q. Use q >= 0 by reflection."""
+"""Out-of-core PO matrix grouped by azimuth difference and outgoing parity."""
 
 import argparse
 import json
@@ -15,6 +15,7 @@ import ring_packets as compressed_rings
 import torch
 from face_basis import load_basis, matrices, mirror_signs
 from gpu_project import gpu, idx, stamp
+from optics import D6H, stream_symmetry
 from polar import meridian, sector_meridian
 from project import modes
 from rings import ring_ranks, ringfile, sectors
@@ -32,7 +33,7 @@ def mode_ids(ms):
     return out
 
 
-@dataclass
+@dataclass(slots=True)
 class Tile:
     m: int
     source: int
@@ -40,30 +41,35 @@ class Tile:
     offset: int
     n: int
     k: int
+    cross: bool = False  # input parity differs from output parity
 
 
-def layout(om, im, ranks=None):
-    """Per sector, files in increasing q then m_out, C order within each tile."""
+def layout(om, im, ranks=None, sym=D6H):
+    """Eight output partitions. Only D6h enforces matching input parity."""
     li, lo = int(im[0, -1]), int(om[0, -1])
     files = {}
     for s in range(4):
         for h in range(2):
             offset = 0
             pieces = []
-            for q in range((li + lo) // 6 + 1):
+            for shift in sym.bands(li + lo):
                 begin = offset
                 tiles = []
-                for m in range(max(-lo, 6 * q - li), lo + 1):
+                for m in range(max(-lo, shift - li), min(lo, shift + li) + 1):
                     r = m % 6
                     if min(r, 6 - r) != s:
                         continue
-                    source = m - 6 * q
+                    source = m - shift
                     n = lo - max(1, abs(m)) + 1 if ranks is None else ranks[abs(m)]
                     if not n:
                         continue
                     k = li - max(1, abs(source)) + 1
-                    tiles.append(Tile(m, source, r > 3, offset, n, k))
+                    flip = sym.vertical and r > 3
+                    tiles.append(Tile(m, source, flip, offset, n, k))
                     offset += n * k
+                    if not sym.horizontal:
+                        tiles.append(Tile(m, source, flip, offset, n, k, True))
+                        offset += n * k
                 pieces.append((begin, offset, tiles))
             files[s, h] = (offset, pieces)
     return files
@@ -144,7 +150,8 @@ def project_panel(x, rev, sign, az, theta, cols):
         return v.permute(1, 0, 3, 2).reshape(n * beta * 2, p) @ ph
 
     f = fourier(x, az)
-    f.addcmul_(fourier(rev, az.conj()), sign.reshape(-1, 1))
+    if rev is not None:
+        f.addcmul_(fourier(rev, az.conj()), sign.reshape(-1, 1))
     # Polar transform separately for each input m. Complexity scales with
     # the number of polar nodes rather than all incident directions.
     fm = f.view(n, beta * 2, -1).permute(2, 0, 1).contiguous()
@@ -202,7 +209,9 @@ class PanelScatter:
             for tile, sl, q, flip in self.maps[m]:
                 v = rows[:, sl]
                 if flip:
-                    signcol = self.column_signs[-tile.source].astype(vals.real.dtype, copy=False)
+                    signcol = self.column_signs[-tile.source, tile.cross].astype(
+                        vals.real.dtype, copy=False
+                    )
                     factor = signs[:, None] * signcol
                     v = v * (factor[:, :, None] if vals.ndim == 3 else factor)
                 loc = tile.offset + r * tile.k
@@ -230,12 +239,14 @@ def build(
     only_sectors=None,
     sector_ram_gib=None,
     reserve=0,
+    sector_layout=None,
 ):
     if path_tol is not None and packet_step is not None:
         raise ValueError("choose a single input basis")
     compressed = path_tol is not None or packet_step is not None
     start = time.perf_counter()
     c = json.loads((cache / "rings.json").read_text())
+    sym = stream_symmetry(c)
     nt, nphi, lo = c["nt"], c["nphi"], c["lout"]
     if not (lo <= lin < nt and nphi > 2 * lin and panel > 0):
         raise ValueError("Invalid input band or panel")
@@ -245,7 +256,7 @@ def build(
     if direct_packets:
         if (
             packet_step is None
-            or c.get("layout") != 2
+            or c.get("layout") != (2 if sym == D6H else 3)
             or packet_output_width != c.get("ring_packet_width")
             or "max_m" not in c
         ):
@@ -257,7 +268,7 @@ def build(
     ranks = ring_ranks(c)
     face = load_basis(cache, c)
     row_sign = mirror_signs(om, face)
-    files = layout(om, im, ranks)
+    files = sector_layout if sector_layout is not None else layout(om, im, ranks, sym)
     if only_sectors is not None or sector_ram_gib is not None:
         if not direct_packets or c["storage"] != compressed_rings.STORAGE:
             raise ValueError("sector streaming requires direct cosine packets")
@@ -313,22 +324,29 @@ def build(
     if not cosine:
         rings = load_rings(cache, c)
     mu, w = roots_legendre(nt)
-    beta = nt // 2
-    weight = gpu(w[:beta] * (2 * np.pi / nphi) * (12j / (2 * c["wavelength_um"])))[:, None, None]
+    beta = sym.rings(nt)
+    copies = sym.rotations * (2 if sym.horizontal else 1)
+    weight = gpu(w[:beta] * (2 * np.pi / nphi) * (copies * 1j / (2 * c["wavelength_um"])))[
+        :, None, None
+    ]
     if direct_packets:
         # meridian stores a contiguous (mode, polarization, beta) array.
         # Gather only active columns here, avoiding the full polar table on GPU.
         angles = np.arccos(mu[:beta])
-        partial = only_sectors is not None or min(len(todo), stop_after or len(todo)) <= 2
+        partial = (
+            sym != D6H or only_sectors is not None or min(len(todo), stop_after or len(todo)) <= 2
+        )
         if not partial:
             host = meridian(angles, lin).transpose(2, 1, 0)
     else:
         polar = gpu(meridian(np.arccos(mu[:beta]), lin))
         polar *= weight
         theta = polar.view(beta * 2, -1)
-    phi = (np.arange(nphi // 12) + 0.5) * (2 * np.pi / nphi)
+    phi = (np.arange(nphi // sym.azimuths) + 0.5) * (2 * np.pi / nphi)
     completed = 0
-    for key, ids, both, mirror, offset in sectors(om, ranks, grouped=direct_packets, paired=paired):
+    for key, ids, both, mirror, offset in sectors(
+        om, ranks, grouped=direct_packets, paired=paired, vertical=sym.vertical
+    ):
         if key not in todo:
             continue
         s, h = key
@@ -347,40 +365,63 @@ def build(
             target = np.empty(count, dtype=np.complex64)
         else:
             target = np.memmap(temp, dtype=np.complex64, mode="w+", shape=(count,))
-        ms = [m for m in range(-lin, lin + 1) if m % 6 == s]
+        ms = [m for m in range(-lin, lin + 1) if not sym.vertical or m % 6 == s]
         phases = np.exp(1j * phi[:, None] * ms)
         if cosine:
             rings = compressed_rings.PanelReader(cache, key, len(both), c)
             # D is real orthogonal, so (X D^T)(D A) = X A for both mirrors.
             phases = compressed_rings.project(phases)
         az = gpu(phases)
-        cols = [ic[m, h] for m in ms]
         pos = 0
         column = {}
-        for m, v in zip(ms, cols):
-            column[m] = slice(pos, pos + len(v))
-            pos += len(v)
+        cols = []
+        for m in ms:
+            begin = pos
+            for cross in range(1 if sym.horizontal else 2):
+                k = len(ic[m, h ^ cross])
+                column[m, cross] = slice(pos, pos + k)
+                pos += k
+            cols.append(slice(begin, pos))
         if direct_packets:
-            selected = sector_meridian(angles, lin, s, h) if partial else host[np.concatenate(cols)]
-            basis = gpu(selected).permute(2, 1, 0).contiguous()
-            del selected
+            if sym.horizontal:
+                selected = (
+                    sector_meridian(angles, lin, s, h)
+                    if partial
+                    else host[np.concatenate([ic[m, h] for m in ms])]
+                )
+                basis = gpu(selected).permute(2, 1, 0).contiguous()
+                del selected
+            else:
+                # Generate one parity and residue at a time. Both parities
+                # share the same azimuthal contraction, but separate FFTs.
+                basis = weight.new_empty((beta, 2, pos))
+                for r in [s] if sym.vertical else range(6):
+                    for cross in (0, 1):
+                        selected = gpu(sector_meridian(angles, lin, r, h ^ cross))
+                        start = 0
+                        for m in ms:
+                            if m % 6 == r:
+                                sl = column[m, cross]
+                                end = start + sl.stop - sl.start
+                                basis[:, :, sl].copy_(selected[start:end].permute(2, 1, 0))
+                                start = end
+                        del selected
             basis.mul_(weight)
             basis = basis.view(beta * 2, -1)
-            cols = list(column.values())
-            for sl in cols:
+            for sl in column.values():
                 input_packets(basis[:, sl], packet_width)
         else:
-            cols = [idx(ix) for ix in cols]
+            cols = [idx(ic[m, h]) for m in ms]
             basis = theta
         maps = {}
         # Projection only computes classes 0..3. For classes 4,5 restore
         # both indices with m -> -m and the two polarization signs.
         for q, (_, _, tiles) in enumerate(pieces):
             for tile in tiles:
-                flip = tile.flip or (paired and s in (0, 3) and tile.m < 0)
+                flip = tile.flip or (paired and sym.vertical and s in (0, 3) and tile.m < 0)
                 row = -tile.m if flip else tile.m
                 col = -tile.source if flip else tile.source
-                maps.setdefault(row, []).append((tile, column[col], q, flip))
+                maps.setdefault(row, []).append((tile, column[col, tile.cross], q, flip))
         moved = computed = 0
         readtime = compute = write = 0.0
         row_m = om[1, ids]
@@ -394,7 +435,11 @@ def build(
                 for a in range(0, len(ids), panel)
                 for b in [min(a + panel, len(ids))]
             )
-        column_signs = {m: (1 - 2 * im[2, ic[m, h]]).astype(np.int8) for m in ms}
+        column_signs = (
+            {(m, cross): (1 - 2 * im[2, ic[m, h ^ cross]]).astype(np.int8) for m, cross in column}
+            if sym.vertical
+            else {}
+        )
 
         scatter = PanelScatter(row_m, ordinal, row_sign[ids], maps, column_signs)
         pending = None
@@ -411,9 +456,16 @@ def build(
                 # Paired nonzero rows generate both signs. For m=0 and the legacy
                 # self-conjugate sectors only columns with m_in <= m_out are needed.
                 valid = len(ms)
-                if direct_packets and s in (0, 3) and (not paired or row_m[a] == 0):
+                if (
+                    sym.vertical
+                    and direct_packets
+                    and s in (0, 3)
+                    and (not paired or row_m[a] == 0)
+                ):
                     valid = int(np.searchsorted(ms, row_m[b - 1], side="right"))
-                v = project_panel(x, rev, sign, az[:, :valid], basis, cols[:valid])
+                v = project_panel(
+                    x, rev if sym.vertical else None, sign, az[:, :valid], basis, cols[:valid]
+                )
                 computed += v.numel()
                 del x, rev
                 if direct_packets:
@@ -495,7 +547,7 @@ def matrix_info(d):
     ):
         raise ValueError("unsupported matrix layout")
     im, om = modes(c["lin"]), modes(c["lout"])
-    files = layout(om, im, ring_ranks(c))
+    files = layout(om, im, ring_ranks(c), stream_symmetry(c))
     if c["format"] == packets.FORMAT:
         nbytes = sum(packets.validate(d, key, c, pieces) for key, (_, pieces) in files.items())
         if c["T_bytes"] != nbytes:
@@ -517,6 +569,7 @@ def matrix_info(d):
 def apply_matrix(d, coefficients, *, direct_packets=True):
     """Apply the saved matrix to one or more columns of incoming multipoles on CPU."""
     conf, om, im, files = matrix_info(d)
+    sym = stream_symmetry(conf)
     face = load_basis(d, conf)
     U = matrices(om, face) if face is not None else None
     x = np.asarray(coefficients)
@@ -555,21 +608,22 @@ def apply_matrix(d, coefficients, *, direct_packets=True):
                 data = packets.read_band(d, key, conf, q, pieces[q], restore=not direct)
             for tile in tiles:
                 rows = out[tile.m, h]
-                cols = src[tile.source, h]
+                ih = h ^ tile.cross
+                cols = src[tile.source, ih]
                 off = tile.offset - (begin if packed or fourier else 0)
                 v = data[off : off + tile.n * tile.k].reshape(tile.n, tile.k)
                 response = v @ (primary[tile.source] if packed else x[cols])
                 if U is not None:
                     response = U[tile.m, h][1] @ response
                 ans[rows] += response
-                if q:
+                if q and sym.vertical:
                     # Restore the negative band by vertical reflection.
                     rs = (1 - 2 * om[2, rows]).astype(np.float32)
                     cs = (1 - 2 * im[2, cols]).astype(np.float32)
                     if x.ndim == 2:
                         rs, cs = rs[:, None], cs[:, None]
                     response = v @ (
-                        reflected[tile.source] if packed else cs * x[src[-tile.source, h]]
+                        reflected[tile.source] if packed else cs * x[src[-tile.source, ih]]
                     )
                     if U is not None:
                         response = U[tile.m, h][1] @ response

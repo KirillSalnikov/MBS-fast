@@ -62,7 +62,7 @@ gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
     --k-eq 40 --ri 1.3116 0 --wavelength-um 0.532 --fullauto 0.04 --output results/FA40
 ```
 
-For a **reusable T-matrix** of a transparent regular hexagonal prism, put
+For a **reusable T-matrix** of a homogeneous faceted particle, put
 `--tmatrix` first. The default SciIce column has height/vertex diameter
 1/0.7, relative index 1.3116 and wavelength 0.532 µm. Choose one build.
 
@@ -72,13 +72,22 @@ cpu/bin/mbs_po_mpi --tmatrix --ka 20 --output results/T20
 
 make tmatrix-gpu GPU_ARCH=86 -j8
 gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 40 --output results/T40
+gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 20 --particle 2 1.3 1 \
+  --ri 1.3116 0.025 --abs-points all --output results/bullet20
 ```
 
 This mode uses Python 3.10+, NumPy and SciPy 1.15+. The GPU path also
 needs CUDA 12 and CUDA-enabled PyTorch. It writes `T.npz`, `run.json` and
 `mueller.csv` at 181 angles. Add `--build-only` to skip averaging,
 `--mean-only` to skip saving the matrix, or `--dry-run` to inspect the grid
-and block bytes. Grid presets through ka=80 need a separate convergence check.
+and block bytes. Choose a built-in shape or a closed MBS geometry with
+`--particle-file FILE`. `--ri N KAPPA` accepts passive complex indices.
+Automatic symmetry uses both hemispheres for bullets and the full sphere
+for general particles. CUDA/SSD streaming supports the same shapes and optical
+parameters. Add `--stream` to estimate storage and `--run` to build or resume.
+It selects the polar block size from free memory. Use `--cache-mib` to limit
+decoded packets in host RAM during repeated scans.
+Grid presets through ka=80 need a separate convergence check.
 See [T-matrix flags and SSD streaming](docs/MANUAL.md#t-matrix-mode) ·
 [Руководство](docs/MANUAL_RU.md#режим-т-матрицы) ·
 [Алгоритм и проверки](experiments/po_tmatrix/README.md).

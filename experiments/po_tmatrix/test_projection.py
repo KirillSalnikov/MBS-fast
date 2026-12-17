@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 from fields import detectors, geometry, lab_grid, mapped_fields, sample
+from optics import Shape
 from project import basis, excite, groups, incident, modes, project
 from so3 import angular_mean
 from validate import elements, plane_detectors
@@ -153,11 +154,19 @@ class ProjectionTest(unittest.TestCase):
             self.assertLess(np.linalg.norm(b - a[0]) / np.linalg.norm(a[0]), 1e-8)
 
     def test_so3(self):
+        for shape in (Shape(), Shape((2, 1.3, 1), kappa=0.025), Shape((999, 1), full=True)):
+            with self.subTest(shape=shape):
+                self.check_so3(shape)
+
+    def check_so3(self, shape):
         # Numerical integration over the entire rotation group using synthesized
         # fields, independent of Wigner rotations and mirror reduction in so3.py.
-        ms, b, _ = project(3, 4, 6, 12, 24, 7, Lout=4)
+        ms, b, _ = project(3, 4, 6, 12, 24, 7, Lout=4, shape=shape)
         angles = np.array([0.0, 37.0, 119.0, 180.0])
         ref = angular_mean(ms, b, angles)
+        np.testing.assert_allclose(
+            angular_mean(ms, b, angles, coefficient_bytes=1), ref, atol=1.0e-12
+        )
         x, w = np.polynomial.legendre.leggauss(12)
         t, p, a = np.meshgrid(
             np.arccos(x), np.arange(24) * np.pi / 12, np.arange(12) * np.pi / 6, indexing="ij"
@@ -174,7 +183,9 @@ class ProjectionTest(unittest.TestCase):
         U = np.stack((np.cross(f, d), f), axis=-2) @ np.stack((et, ep), axis=-1)
         H = basis(theta, phi, ms[:, : len(c)]).reshape(len(inc), len(angles), 2, -1)
         j = U @ np.einsum("itam,mib->itab", H, c) @ rot
-        avg = np.einsum("i,itk->tk", np.repeat(w / (2 * 24 * 12), 24 * 12), elements(j))
+        avg = np.einsum(
+            "i,itk->tk", np.repeat(w / (2 * 24 * 12), 24 * 12), elements(j, shape.symmetry.vertical)
+        )
         np.testing.assert_allclose(avg, ref, rtol=1.0e-9, atol=2.0e-11)
 
 

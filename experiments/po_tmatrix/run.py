@@ -1,4 +1,4 @@
-"""Build and validate the rectangular physical-optics T-matrix of the SciIce column."""
+"""Build and validate the rectangular physical-optics T-matrix."""
 
 import argparse
 import json
@@ -8,11 +8,13 @@ from pathlib import Path
 
 import numpy as np
 from fields import DEFAULT_ASPECT, geometry
+from optics import DEFAULT_SHAPE
 from project import project, save
 from so3 import angular_mean
 from validate import compare, direct_average, probes
 
 NAMES = ["M11", "M12", "M21", "M22", "M33", "M34", "M43", "M44"]
+ALL_NAMES = [f"M{i}{j}" for i in range(1, 5) for j in range(1, 5)]
 
 
 def csv(path, x):
@@ -20,7 +22,7 @@ def csv(path, x):
         path,
         np.column_stack([np.arange(181), x]),
         delimiter=",",
-        header="theta_deg," + ",".join(NAMES),
+        header="theta_deg," + ",".join(NAMES if x.shape[1] == 8 else ALL_NAMES),
         comments="",
     )
 
@@ -42,7 +44,7 @@ def differences(t, q):
         "reference_sem_back_pct": float(100 * sem[-1, 0] / ref[-1]),
         "max_abs_normalized": {
             name: float(np.max(abs(t[:, k] / t[:, 0] - mu[:, k] / ref)))
-            for k, name in enumerate(NAMES)
+            for k, name in enumerate(NAMES if t.shape[1] == 8 else ALL_NAMES)
             if k
         },
     }
@@ -80,7 +82,14 @@ def run():
 
 
 def calculate(
-    a, *, index=1.3116, wavelength=0.532, aspect=DEFAULT_ASPECT, mean_only=False, build_only=False
+    a,
+    *,
+    index=1.3116,
+    wavelength=0.532,
+    aspect=DEFAULT_ASPECT,
+    shape=DEFAULT_SHAPE,
+    mean_only=False,
+    build_only=False,
 ):
     d = a.folder
     d.mkdir(exist_ok=False, parents=True)
@@ -92,15 +101,17 @@ def calculate(
         "nt": a.nt,
         "nphi": a.nphi,
         "nout": a.nout,
-        "height_diameter_um": geometry(a.ka, wavelength, aspect),
-        "aspect": aspect,
+        "height_diameter_um": geometry(a.ka, wavelength, aspect) if shape.kind == 1 else None,
+        "shape": shape.info(),
+        "group": shape.symmetry.name,
+        "aspect": shape.aspect if shape.kind != 1 else aspect,
         "backend": "cpu",
         "threads": os.environ.get("OMP_NUM_THREADS"),
         "build_only": build_only,
         "mean_only": mean_only,
         "wavelength_um": wavelength,
         "index": index,
-        "incidences": a.nt * a.nphi // 24,
+        "incidences": shape.symmetry.incidences(a.nt, a.nphi),
         "detectors": 2 * a.nout**2,
     }
     tic = time.perf_counter()
@@ -115,6 +126,7 @@ def calculate(
         wavelength=wavelength,
         index=index,
         aspect=aspect,
+        shape=shape,
     )
     stats.update(build_seconds=t, T_bytes=sum(v.nbytes for v in b.values()))
     if not mean_only:
@@ -128,7 +140,7 @@ def calculate(
     m = angular_mean(ms, b, wavelength=wavelength)
     stats["mean_seconds"] = time.perf_counter() - start
     stats["total_seconds"] = time.perf_counter() - tic
-    if not np.isfinite(m).all() or m[:, 0].min() <= 0:
+    if not shape.valid_mean(index, m):
         raise ArithmeticError("Invalid averaged intensity")
     csv(d / "mueller.csv", m)
     (d / "run.json").write_text(json.dumps(stats, indent=2) + "\n")
@@ -146,6 +158,7 @@ def calculate(
                     index=index,
                     wavelength=wavelength,
                     aspect=aspect,
+                    shape=shape,
                 ),
                 wavelength=wavelength,
             ),
@@ -153,7 +166,13 @@ def calculate(
     if a.qmc_power is not None:
         start = time.perf_counter()
         q = direct_average(
-            a.ka, a.depth, a.qmc_power, index=index, wavelength=wavelength, aspect=aspect
+            a.ka,
+            a.depth,
+            a.qmc_power,
+            index=index,
+            wavelength=wavelength,
+            aspect=aspect,
+            shape=shape,
         )
         stats["reference_seconds"] = time.perf_counter() - start
         stats["reference_count"] = 8 * (2**a.qmc_power)

@@ -1,7 +1,7 @@
 // FP64 coherent PO on a grid fixed to the particle. Binary stdin and stdout.
 #include "HandlerPO.h"
 #include "HandlerPO_fast.h"
-#include "Hexagonal.h"
+#include "po_particle.h"
 #include "Scattering.h"
 #include "TracerPO.h"
 #include "po_simd.h"
@@ -70,26 +70,31 @@ class Field : public HandlerPO {
 // Tracing mutates the particle and its beam list. Each OpenMP worker owns
 // both when different incidences share the same detector grid.
 struct Worker {
-    Hexagonal particle;
+    std::unique_ptr<Particle> particle;
     TracerPO tracer;
     Field field;
     std::vector<Beam> rays;
     PreparedOrientation o;
     std::vector<unsigned char> shapes;
     bool use_simd = false;
+    const bool matched;
 
     Worker(int argc, char **argv)
-        : particle(::complex(std::atof(argv[3]), 0), std::atof(argv[2]), std::atof(argv[1])),
-          tracer(&particle, std::atoi(argv[5]), ""),
-          field(&particle, &tracer.m_incidentLight, 0, std::atof(argv[4])) {
+        : particle(po_particle::create(argc, argv, 6)),
+          tracer(particle.get(), std::atoi(argv[5]), ""),
+          field(particle.get(), &tracer.m_incidentLight, 0, std::atof(argv[4])),
+          matched(po_particle::matched(argc, argv, 6)) {
         field.isCoh = true;
-        if (argc == 7)
+        po_particle::absorption(field, argc, argv, 6);
+        if (argc >= 7)
             field.m_beamCutoffImportanceRel = std::atof(argv[6]);
         tracer.SetHandler(&field);
     }
 
     void prepare(double beta, double gamma, bool simd, bool report) {
-        particle.Rotate(beta, gamma, 0);
+        if (matched)
+            return; // This worker's beam list is always empty.
+        particle->Rotate(beta, gamma, 0);
         rays.clear();
         tracer.m_scattering->FormShadowBeam(rays);
         tracer.m_scattering->ScatterLight(beta, gamma, rays);
@@ -178,6 +183,7 @@ struct Worker {
 // The producer needs one credit on stdin before using a slot. Return its
 // index on stdout after the OpenMP barrier. Only one process writes a slot.
 static int mapped(int argc, char **argv, int fd, bool simd) {
+    if (!po_particle::valid(argc, argv, 6)) return 2;
     struct stat s;
     if (fd < 3 || fstat(fd, &s) || s.st_size < 32)
         return 8;
@@ -251,14 +257,14 @@ static int mapped(int argc, char **argv, int fd, bool simd) {
 }
 #endif
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv) try {
     const bool report = std::getenv("PO_REPORT_BEAMS") != nullptr;
     const bool simd = std::getenv("PO_CPU_SCALAR") == nullptr;
 #ifdef __linux__
-    if ((argc == 8 || argc == 9) && !std::strcmp(argv[argc - 2], "--mmap"))
+    if (argc >= 8 && !std::strcmp(argv[argc - 2], "--mmap"))
         return mapped(argc - 2, argv, std::atoi(argv[argc - 1]), simd);
 #endif
-    if (argc != 6 && argc != 7)
+    if (!po_particle::valid(argc, argv, 6))
         return 2;
     // The optional batch hint changes scheduling only. The binary protocol
     // remains a detector grid followed by headers with a zero grid length.
@@ -307,4 +313,7 @@ int main(int argc, char **argv) {
         std::fflush(stdout);
     }
     return std::ferror(stdin) ? 7 : 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "PO CPU: %s\n", e.what());
+    return 1;
 }

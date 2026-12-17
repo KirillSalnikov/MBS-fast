@@ -14,6 +14,7 @@ import torch
 from face_basis import face_grid, face_indices, face_ranks, prepare
 from fields import geometry
 from gpu_project import CudaSource, idx, output_transform, stamp
+from optics import D6H, DEFAULT_ASPECT, Shape, stream_symmetry
 from packet_basis import WIDTHS
 from project import groups, incident, modes
 
@@ -27,7 +28,7 @@ def ring_ranks(c):
     return [lo - max(1, m) + 1 if m <= c["max_m"] else 0 for m in range(lo + 1)]
 
 
-def sectors(ms, ranks=None, *, grouped=False, paired=False):
+def sectors(ms, ranks=None, *, grouped=False, paired=False, vertical=True):
     """Output row indices, including the reflected rows only once per sector."""
     if paired and not grouped:
         raise ValueError("paired rows require m ordering")
@@ -38,6 +39,15 @@ def sectors(ms, ranks=None, *, grouped=False, paired=False):
             continue
         if active is not None:
             ids = ids[active[ids]]
+        if not vertical:
+            # Keep eight output partitions for scheduling, without imposing
+            # any selection rule on the input. Store both signs explicitly.
+            if s in (1, 2):
+                ids = np.r_[ids, ids - 4 * ms[1, ids]]
+            ids = ids[np.argsort(ms[1, ids], kind="stable")]
+            yield (s, h), ids, ids, None, offset
+            offset += len(ids)
+            continue
         if grouped:
             ids = ids[np.argsort(ms[1, ids], kind="stable")]
         if paired:
@@ -77,7 +87,10 @@ def write_cosine(d, j, z, ranges, conf, workers):
         compressed.write(d, j, key, z[off : off + count], conf, workers=workers)
         for key, (off, count) in ranges.items()
     )
-    print(f"ring {j + 1}/{conf['nt'] // 2} compressed {used} bytes", flush=True)
+    print(
+        f"ring {j + 1}/{stream_symmetry(conf).rings(conf['nt'])} compressed {used} bytes",
+        flush=True,
+    )
 
 
 def acquire(
@@ -101,7 +114,17 @@ def acquire(
     start_ring=0,
     beam_importance=0.0,
     only_sectors=None,
+    optical_shape=None,
+    index=1.3116,
+    wavelength=0.532,
 ):
+    shape = Shape(**(optical_shape or {}))
+    sym = shape.symmetry
+    if sym != D6H and ring_step is None:
+        raise ValueError("general shapes require compressed rings")
+    if optical_shape and face_tol is not None:
+        raise ValueError("the geometric face basis requires the original SciIce column")
+    aspect = shape.aspect or DEFAULT_ASPECT
     direct = packet_output_width is not None
     if direct and (face_tol is not None or packet_output_width not in WIDTHS):
         raise ValueError("direct packets require spherical rows and a valid width")
@@ -111,7 +134,7 @@ def acquire(
         not direct or not 0 < ring_step < 1 or ring_chunk <= 0 or reserve_gib < 0
     ):
         raise ValueError("compressed rings require direct packets, a positive step and chunk")
-    if not 0 <= start_ring < nt // 2:
+    if not 0 <= start_ring < sym.rings(nt):
         raise ValueError("invalid starting ring")
     if only_sectors is not None and ring_step is None:
         raise ValueError("sector passes require independently compressed rings")
@@ -128,7 +151,12 @@ def acquire(
     paired = ring_step is not None and (
         not meta.is_file() or json.loads(meta.read_text()).get("paired_rows", False)
     )
-    parts = {k: b for k, _, b, _, _ in sectors(ms, ranks, grouped=direct, paired=paired)}
+    parts = {
+        k: b
+        for k, _, b, _, _ in sectors(
+            ms, ranks, grouped=direct, paired=paired, vertical=sym.vertical
+        )
+    }
     if only_sectors is not None:
         keys = set(only_sectors)
         if not keys or not keys.issubset(parts):
@@ -139,17 +167,17 @@ def acquire(
         order = np.searchsorted(np.flatnonzero(face_indices(ms, ranks)), order)
     if only_sectors is None and not np.array_equal(np.sort(order), np.arange(len(order))):
         raise ValueError("sector order is not a permutation")
-    inc, _ = incident(nt, nphi)
-    width = nphi // 12
-    rings = nt // 2
+    inc, _ = incident(nt, nphi, sym)
+    width = nphi // sym.azimuths
+    rings = sym.rings(nt)
     dtype = {"fp16": torch.float16, "fp32": torch.float32}[storage]
     size = len(order) * width * 4 * dtype.itemsize
     conf = {
         "ka": ka,
         "depth": depth,
-        "height_diameter_um": geometry(ka),
-        "index": 1.3116,
-        "wavelength_um": 0.532,
+        "height_diameter_um": geometry(ka, wavelength, aspect) if shape.kind == 1 else None,
+        "index": index,
+        "wavelength_um": wavelength,
         "lout": lout,
         "nout": nout,
         "nt": nt,
@@ -158,8 +186,14 @@ def acquire(
         "storage": storage,
         "layout": 1,
     }
+    if optical_shape:
+        conf["shape"] = shape.info()
     if direct:
-        na = 2 * nout if full_azimuth or max_m == lout else face_grid(ka, nout, ranks)
+        na = (
+            2 * nout
+            if full_azimuth or optical_shape or max_m == lout
+            else face_grid(ka, nout, ranks)
+        )
         conf.update(
             layout=2, ring_packet_width=packet_output_width, max_m=max_m, output_azimuths=na
         )
@@ -184,6 +218,8 @@ def acquire(
             reserve_bytes=int(reserve_gib * 2**30),
         )
         conf.pop("ring_bytes")
+        if sym != D6H:
+            conf.update(layout=3, symmetry=sym.name)
         if paired:
             conf["paired_rows"] = True
         ranges = {}
@@ -238,7 +274,17 @@ def acquire(
     trace = project = save = 0.0
     pending = None
     with (
-        CudaSource(ka, depth, grid, batch, beam_importance=beam_importance) as src,
+        CudaSource(
+            ka,
+            depth,
+            grid,
+            batch,
+            beam_importance=beam_importance,
+            shape=shape,
+            aspect=aspect,
+            index=index,
+            wavelength=wavelength,
+        ) as src,
         ThreadPoolExecutor(max_workers=6) as workers,
         ThreadPoolExecutor(max_workers=1) as writer,
     ):

@@ -7,12 +7,15 @@ sequences are transformed separately. Each q band is independently readable.
 import ctypes as ct
 import hashlib
 import json
+import mmap
 import os
 import shutil
 import tempfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import lru_cache
+from threading import Lock
 
 import numpy as np
 from scipy.fft import fft, ifft
@@ -230,6 +233,10 @@ class ByteSector:
 def write_sector(d, key, c, source, pieces, *, levels=False, workers=8, reserve=0):
     width, step = c["packet_width"], c["packet_step"]
     name = sector(key)
+    if isinstance(source, ByteSector) and source.scratch_bytes:
+        # Scatter is complete. From here on the temporary mapping is only
+        # visited once, in increasing band order, by the compression workers.
+        advise_scan(source.tail)
 
     def job(q):
         a, b, tiles = pieces[q]
@@ -326,11 +333,104 @@ def verify_sector(d, key, c, pieces):
     return size
 
 
-def read_band(d, key, c, q, piece, *, restore=True):
+def advise_scan(mapping):
+    """Best-effort only. The kernel may ignore hints on some filesystems."""
+    try:
+        mapping._mmap.madvise(mmap.MADV_SEQUENTIAL)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def available_ram():
+    try:
+        with open("/proc/meminfo") as info:
+            for line in info:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def advise_file(stream, offset, length, advice):
+    try:
+        os.posix_fadvise(stream.fileno(), offset, length, advice)
+    except (AttributeError, OSError):
+        pass
+
+
+class BandCache:
+    """One immutable operator per average. Repeated sweeps defeat a normal LRU.
+
+    Keep the first decoded bands that fit, then bypass the cache for the tail.
+    No payload is admitted until it has passed the normal checksum and decode.
+    """
+
+    def __init__(self, budget_mib, total_bytes):
+        available = available_ram()
+        if budget_mib is not None and budget_mib < 0:
+            raise ValueError("negative band cache budget")
+        self.limit = min(4096 << 20, available // 8) if budget_mib is None else budget_mib << 20
+        self.drop = bool(available and total_bytes > available // 2)
+        self.lock = Lock()
+        self.saved = {}
+        self.used = self.hits = self.read_bytes = self.skipped_bytes = 0
+
+    def stats(self):
+        return dict(
+            limit_bytes=self.limit,
+            decoded_bytes=self.used,
+            hits=self.hits,
+            packet_bytes_read=self.read_bytes,
+            packet_bytes_avoided=self.skipped_bytes,
+            release_consumed_pages=self.drop,
+        )
+
+    def reader(self, stack, d, files):
+        streams = {}
+        for key in files:
+            f = stack.enter_context((d / (sector(key) + ".pkt")).open("rb", buffering=0))
+            advise_file(f, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+            streams[key] = f
+
+        def read(d, key, config, q, piece, *, restore):
+            token = key, q, restore
+            pos, size, _, _ = config["packet_sectors"][sector(key)][q]
+            with self.lock:
+                if token in self.saved:
+                    self.hits += 1
+                    self.skipped_bytes += size
+                    return self.saved[token]
+            f = streams[key]
+            x = read_band(d, key, config, q, piece, restore=restore, stream=f)
+            with self.lock:
+                self.read_bytes += size
+                if self.used + x.nbytes <= self.limit:
+                    self.used += x.nbytes
+                    self.saved[token] = x
+            if self.drop:
+                # Only this job's completed byte range. No system-wide cache flush.
+                advise_file(f, pos, size, os.POSIX_FADV_DONTNEED)
+            return x
+
+        return read
+
+
+def read_band(d, key, c, q, piece, *, restore=True, stream=None):
     name = sector(key)
     a, b, tiles = piece
     pos, n, raw, check = c["packet_sectors"][name][q]
-    data = np.fromfile(d / (name + ".pkt"), np.uint8, count=n, offset=pos)
+    if stream is None:
+        data = np.fromfile(d / (name + ".pkt"), np.uint8, count=n, offset=pos)
+    else:
+        # Different prefetch workers may share the same file descriptor.
+        data = np.empty(n, np.uint8)
+        offset = 0
+        while offset < n:
+            size = os.preadv(stream.fileno(), [data[offset:]], pos + offset)
+            if not size:
+                raise ValueError("short packet read")
+            offset += size
     if len(data) != n or hashlib.blake2b(data, digest_size=12).hexdigest() != check:
         raise ValueError("packet checksum mismatch")
     x = decode(data, raw, b - a, c["packet_step"])
@@ -346,7 +446,7 @@ def read_band(d, key, c, q, piece, *, restore=True):
     return x
 
 
-def prefetch(d, config, files, qmax, *, restore=True, bounded=False):
+def prefetch(d, config, files, qmax, *, restore=True, bounded=False, cache=None):
     """Overlap decoding of the next band with GPU rotations of the current band."""
     if config["format"] != FORMAT:
         for q in range(qmax + 1):
@@ -362,7 +462,8 @@ def prefetch(d, config, files, qmax, *, restore=True, bounded=False):
             if pieces[q][2]
         )
         pending = deque()
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ExitStack() as stack, ThreadPoolExecutor(max_workers=2) as pool:
+            reader = read_band if cache is None else cache.reader(stack, d, files)
 
             def take(key):
                 while len(pending) < 2:
@@ -370,7 +471,7 @@ def prefetch(d, config, files, qmax, *, restore=True, bounded=False):
                     if task is None:
                         break
                     band, k, piece = task
-                    future = pool.submit(read_band, d, k, config, band, piece, restore=restore)
+                    future = pool.submit(reader, d, k, config, band, piece, restore=restore)
                     pending.append((band, k, future))
                 band, k, future = pending.popleft()
                 if (band, k) != (q, key):
