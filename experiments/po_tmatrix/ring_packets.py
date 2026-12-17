@@ -134,13 +134,21 @@ class PanelReader:
         self.items = [Reader(cache, j, key, rows, c) for j in range(sym.rings(c["nt"]))]
         self.width = c["nphi"] // sym.azimuths
 
-    def load(self, a, b, *, workers=None):
-        data = np.empty((len(self.items), b - a, self.width, 2), np.complex64)
+    def load(self, a, b, *, workers=None, out=None):
+        shape = (len(self.items), b - a, self.width, 2)
+        if out is None:
+            out = np.empty(shape, np.complex64)
+        elif out.shape != shape or out.dtype != np.complex64 or not out.flags.c_contiguous:
+            raise ValueError("invalid ring panel destination")
+        # A future per ring would submit over a million tasks per large
+        # sector. Keep enough groups for load balancing across inclinations.
+        group = 8 if len(self.items) >= 128 else 1
 
-        def fill(i):
-            self.items[i].read(a, b, data[i])
+        def fill(first):
+            for i in range(first, min(first + group, len(self.items))):
+                self.items[i].read(a, b, out[i])
 
         reuse = nullcontext(workers) if workers is not None else ThreadPoolExecutor(max_workers=8)
         with reuse as pool:
-            list(pool.map(fill, range(len(self.items))))
-        return data
+            list(pool.map(fill, range(0, len(self.items), group)))
+        return out

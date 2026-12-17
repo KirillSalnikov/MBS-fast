@@ -90,6 +90,41 @@ class BigTest(unittest.TestCase):
                 reader.read(5, 39, z)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires GPU")
+    def test_reused_panel_buffer(self):
+        from bands import paired_panels
+
+        # A partial group of rings, a short paired panel and m=0 at the end.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            key = (0, 0)
+            n, pairs, width = 43, 39, 32
+            c = {
+                "nt": 258,
+                "nphi": 12 * width,
+                "ring_step": 1.0e-5,
+                "ring_chunk": 32,
+                "reserve_bytes": 0,
+                "paired_rows": True,
+            }
+            rng = np.random.default_rng(26)
+            for i in range(129):
+                z = rng.normal(size=(n + pairs, 2 * width, 2)).astype("f4").view("c8")[..., 0]
+                ring_packets.write(root, i, key, z, c)
+            reader = ring_packets.PanelReader(root, key, n + pairs, c)
+            original = reader.load(0, n + pairs)
+            with self.assertRaisesRegex(ValueError, "destination"):
+                reader.load(0, 1, out=original)
+            blocks = list(paired_panels(reader, n, pairs, panel=16))
+            for a, b, x, rev in blocks:
+                if a < pairs:
+                    ref = original[:, 2 * a : 2 * b]
+                    np.testing.assert_array_equal(x.cpu().numpy(), ref[:, ::2])
+                    np.testing.assert_array_equal(rev.cpu().numpy(), ref[:, 1::2])
+                else:
+                    np.testing.assert_array_equal(x.cpu().numpy(), original[:, pairs + a : pairs + b])
+                    self.assertIs(x, rev)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires GPU")
     def test_roll(self):
         torch.manual_seed(2)
         for L in (5, 22):

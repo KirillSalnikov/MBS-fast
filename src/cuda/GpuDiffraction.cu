@@ -1359,7 +1359,7 @@ __device__ inline bool compute_beam_integral_ds_fused_gpu(const BeamT &b,
 #endif
 
 template <int MaxVertices, bool UnitWave = false,
-          bool NativePhase = false, typename BeamT>
+          bool NativePhase = false, bool BoundedPhase = false, typename BeamT>
 __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
                                                               int nv,
                                                               GpuReal waveIndex,
@@ -1386,7 +1386,7 @@ __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
 #ifdef MBS_GPU_DS_FUSED_PHASE
 #ifdef MBS_GPU_PO_CONTOUR
     if (UnitWave && !NativePhase && !legacySign && singularCorrection
-        && PoContour::po_integral(b, nv, complWaveR, complWaveI, invComplWaveR, invComplWaveI,
+        && PoContour::po_integral<BoundedPhase>(b, nv, complWaveR, complWaveI, invComplWaveR, invComplWaveI,
                                   A, B, commonPhase, usedSmallPhase, fr, fi))
         return true;
 #endif
@@ -1514,7 +1514,7 @@ __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
 }
 
 template <typename BeamT, int MaxVertices, bool UnitWave = false,
-          int FixedVertices = 0>
+          int FixedVertices = 0, bool BoundedPhase = false>
 __device__ inline bool compute_beam_jones_context_limited_gpu(const BeamT &b,
                                                               GpuReal cp,
                                                               GpuReal sp,
@@ -1591,7 +1591,7 @@ __device__ inline bool compute_beam_jones_context_limited_gpu(const BeamT &b,
 
     GpuReal fr, fi;
     bool usedSmallPhase = false;
-    bool integralOk = compute_beam_integral_cached_gpu<MaxVertices, UnitWave>(
+    bool integralOk = compute_beam_integral_cached_gpu<MaxVertices, UnitWave, false, BoundedPhase>(
         b, nv, waveIndex, wi2, eps1, eps2,
         complWaveR, complWaveI, invComplWaveR, invComplWaveI,
         legacySign, singularCorrection,

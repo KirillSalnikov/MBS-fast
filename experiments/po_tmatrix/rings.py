@@ -86,6 +86,7 @@ def write_cosine(d, j, z, ranges, conf, workers):
     used = sum(
         compressed.write(d, j, key, z[off : off + count], conf, workers=workers)
         for key, (off, count) in ranges.items()
+        if not compressed.path(d, j, key).is_file()
     )
     print(
         f"ring {j + 1}/{stream_symmetry(conf).rings(conf['nt'])} compressed {used} bytes",
@@ -273,6 +274,7 @@ def acquire(
     )
     trace = project = save = 0.0
     pending = None
+    host_ring = None
     with (
         CudaSource(
             ka,
@@ -322,8 +324,13 @@ def acquire(
                 # one and propagate any writer failure before checkpointing.
                 if pending is not None:
                     pending.result()
+                # Reuse the same pageable buffer after the previous writer
+                # has finished. The blocking copy precedes submission.
+                if host_ring is None:
+                    host_ring = torch.empty_like(values, device="cpu")
+                host_ring.copy_(values)
                 pending = writer.submit(
-                    write_cosine, d, j, values.cpu().numpy(), ranges, conf, workers
+                    write_cosine, d, j, host_ring.numpy(), ranges, conf, workers
                 )
                 del values
                 if step == len(todo):

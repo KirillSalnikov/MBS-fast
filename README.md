@@ -85,8 +85,10 @@ and block bytes. Choose a built-in shape or a closed MBS geometry with
 Automatic symmetry uses both hemispheres for bullets and the full sphere
 for general particles. CUDA/SSD streaming supports the same shapes and optical
 parameters. Add `--stream` to estimate storage and `--run` to build or resume.
-It selects the polar block size from free memory. Use `--cache-mib` to limit
-decoded packets in host RAM during repeated scans.
+If disk and GPU memory permit, add `--merge-remaining` to combine the remaining
+field passes. The mean selects the polar block size from free memory. Use `--cache-mib` to limit
+decoded packets in host RAM during repeated scans. For large streamed matrices,
+`--compact-mean` reduces basis storage so more polar nodes fit in one scan.
 Grid presets through ka=80 need a separate convergence check.
 See [T-matrix flags and SSD streaming](docs/MANUAL.md#t-matrix-mode) ·
 [Руководство](docs/MANUAL_RU.md#режим-т-матрицы) ·

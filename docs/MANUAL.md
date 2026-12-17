@@ -349,7 +349,13 @@ $exe --tmatrix --stream --ka 400 --output results/S400 --run
 
 Without `--run` the planner prints three disk scenarios. Repeat the same command with `--run` to resume. Keep the whole directory. `--passes` selects 1 to 8 passes. `--sector-ram-gib` budgets RAM for sector codes (24 GiB), and `--reserve-gib` sets the free disk reserve (33 GiB). More passes trade additional tracing for smaller temporary files. This format is separate from `T.npz`. Check order, cutoff and quantization errors independently.
 
+If completed sectors compress well, add `--merge-remaining` to trace the field once for all unfinished sectors. Keep the original `--passes` value. This requires more disk space and GPU memory. Check the estimate without `--run`, then test a single ring with `--run --ring-limit 1`. Omit the merge flag to resume the original schedule.
+
 The mean selects the number of polar nodes per scan from free host and GPU memory. A restart preserves the first saved block size. Use `--node-block N` to override it. A smaller block needs more scans. For multiple scans `--cache-mib N` caps decoded packets in host memory. The default is one eighth of available RAM, capped at 4096 MiB. Zero disables reuse. This budget is separate from the sector buffer and GPU tables. The counters under `cache_this_run` in `mean.json` count packet reads by the program, including reads served by the Linux page cache.
+
+For large streamed matrices add `--compact-mean` to reuse symmetry in the spherical harmonics and rotation matrices. This frees GPU memory for larger blocks with the same quadrature nodes and weights. If all nodes already fit in a single scan, the default can be faster. The option affects only averaging. It works with existing sector files for any supported particle.
+
+To read each packet once for multiple node blocks, combine `--band-window-mib N` with `--compact-mean`. The window uses up to N MiB in place of the usual band cache. Rebuild `po_cuda` to generate the incident harmonics in FP64 on the GPU, one node block at a time. With the CPU fallback, reserve extra host memory for all pending input tables. Leave room for decompression in both cases. Each window checkpoints partial covariances while preserving the original quadrature and expansion orders.
 
 See the [implementation guide](../experiments/po_tmatrix/README.md) for formulas, compression controls, validation and file formats.
 

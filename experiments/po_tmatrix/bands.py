@@ -122,11 +122,28 @@ def paired_panels(rings, n, pairs, panel):
         for a in range(start, end, panel)
     ]
 
+    # Reuse one contiguous buffer. A blocking H2D copy finishes before the
+    # next load is submitted. The GPU projects its own copy independently.
+    def bounds(a, b):
+        return (2 * a, 2 * b) if a < pairs else (a + pairs, b + pairs)
+
+    height = max(hi - lo for lo, hi in (bounds(*span) for span in spans))
+    size = len(rings.items) * height * rings.width * 2
+    host = None
+    if 1 << 20 <= size * 8 <= min(1 << 30, packets.available_ram() // 16):
+        try:
+            host = torch.empty(size, dtype=torch.complex64, pin_memory=True).numpy()
+        except RuntimeError:
+            # Page-locked memory can be unavailable even with enough RAM.
+            pass
+    if host is None:
+        host = np.empty(size, np.complex64)
+
     def load(span):
-        a, b = span
-        if a < pairs:
-            return rings.load(2 * a, 2 * b, workers=workers)
-        return rings.load(a + pairs, b + pairs, workers=workers)
+        a, b = bounds(*span)
+        shape = (len(rings.items), b - a, rings.width, 2)
+        out = host[: len(rings.items) * (b - a) * rings.width * 2].reshape(shape)
+        return rings.load(a, b, workers=workers, out=out)
 
     with ThreadPoolExecutor(max_workers=8) as workers, ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(load, spans[0])
@@ -244,7 +261,7 @@ def build(
     if path_tol is not None and packet_step is not None:
         raise ValueError("choose a single input basis")
     compressed = path_tol is not None or packet_step is not None
-    start = time.perf_counter()
+    build_started = time.perf_counter()
     c = json.loads((cache / "rings.json").read_text())
     sym = stream_symmetry(c)
     nt, nphi, lo = c["nt"], c["nphi"], c["lout"]
@@ -507,7 +524,7 @@ def build(
                 target,
                 pieces,
                 levels=direct_packets,
-                workers=3 if cosine else 8,
+                workers=None if cosine else 8,
                 reserve=reserve,
             )
             del target
@@ -537,7 +554,7 @@ def build(
             f.write(json.dumps(info) + "\n")
         if stop_after and completed >= stop_after:
             break
-    print("Elapsed", stamp() - start, flush=True)
+    print("Elapsed", stamp() - build_started, flush=True)
 
 
 def matrix_info(d):

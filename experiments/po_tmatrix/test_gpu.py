@@ -147,14 +147,43 @@ class CudaTest(unittest.TestCase):
         inc[1] = (np.pi / 2, 0.0)
         with patch.dict(os.environ):
             os.environ.pop("PO_CUDA_WIDE", None)
+            os.environ.pop("PO_CUDA_GLOBAL_BEAMS", None)
+            os.environ.pop("PO_CUDA_GENERIC_PHASE", None)
             with CudaSource(20, 8, grid, len(inc), ipc=False) as src:
                 compact = src.sample(inc)
+            os.environ["PO_CUDA_GENERIC_PHASE"] = "1"
+            with CudaSource(20, 8, grid, len(inc), ipc=False) as src:
+                generic_phase = src.sample(inc)
+            os.environ["PO_CUDA_GLOBAL_BEAMS"] = "1"
+            with CudaSource(20, 8, grid, len(inc), ipc=False) as src:
+                global_memory = src.sample(inc)
             os.environ["PO_CUDA_WIDE"] = "1"
             with CudaSource(20, 8, grid, len(inc), ipc=False) as src:
                 wide = src.sample(inc)
+        np.testing.assert_array_equal(compact, generic_phase)
+        np.testing.assert_array_equal(compact, global_memory)
         np.testing.assert_array_equal(compact, wide)
         ref = sample(20, 8, inc, grid)
         self.assertLess(np.linalg.norm(compact - ref) / np.linalg.norm(ref), 2e-5)
+
+    def test_large_phase_bounds(self):
+        from gpu_project import CudaSource
+
+        theta = np.linspace(0, np.pi, 137)
+        grid = detectors(theta, 2 * theta)
+        inc = incident(16, 36)[0][::9]
+        with patch.dict(os.environ):
+            os.environ.pop("PO_CUDA_GENERIC_PHASE", None)
+            os.environ.pop("PO_CUDA_GLOBAL_BEAMS", None)
+            os.environ.pop("PO_CUDA_WIDE", None)
+            for ka in (760, 4096):
+                with CudaSource(ka, 8, grid, len(inc), ipc=False) as src:
+                    bounded = src.sample(inc)
+                os.environ["PO_CUDA_GENERIC_PHASE"] = "1"
+                with CudaSource(ka, 8, grid, len(inc), ipc=False) as src:
+                    generic = src.sample(inc)
+                os.environ.pop("PO_CUDA_GENERIC_PHASE")
+                np.testing.assert_array_equal(bounded.view(np.uint32), generic.view(np.uint32))
 
     def test_deep_filtered_worker(self):
         from gpu_project import CudaSource

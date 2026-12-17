@@ -44,6 +44,15 @@ def groups(passes):
         i += n
 
 
+def schedule(files, passes, done, merge):
+    """The pass count in stream.json describes the original acquisition plan."""
+    if merge:
+        # Small sectors need less scratch when all the new rings are live.
+        active = sorted((k for k in KEYS if k not in done), key=lambda k: files[k][0])
+        return [active] if active else []
+    return [[k for k in g if k not in done] for g in groups(passes)]
+
+
 def dimensions(opts, lin):
     """Same q offsets as layout(), without constructing the per-mode tables."""
     m = np.arange(-opts["max_m"], opts["max_m"] + 1, dtype=np.int64)
@@ -65,14 +74,16 @@ def dimensions(opts, lin):
     return files, rows
 
 
-def estimate(opts, lin, passes, sector_ram_gib, cache_fraction, matrix_fraction):
-    """Estimate free disk required from an empty run. Fractions are hypotheses."""
+def estimate(
+    opts, lin, passes, sector_ram_gib, cache_fraction, matrix_fraction, *, merge=False, done=()
+):
+    """Budget for unsaved sectors. Partial rings are conservatively counted again."""
     files, rows = dimensions(opts, lin)
     directions = stream_symmetry(opts).incidences(opts["nt"], opts["nphi"])
     cache = {k: 8 * n * directions * cache_fraction for k, n in rows.items()}
     packet = {k: 8 * v[0] * matrix_fraction for k, v in files.items()}
     peak = peak_rings = saved = 0
-    for group in groups(passes):
+    for group in schedule(files, passes, done, merge):
         remaining = sum(cache[k] for k in group)
         peak_rings = max(peak_rings, remaining)
         for k in group:
@@ -87,6 +98,39 @@ def estimate(opts, lin, passes, sector_ram_gib, cache_fraction, matrix_fraction)
         "peak_with_reserve_gib": round(peak / GIB + opts["reserve_gib"], 2),
         "max_sector_gib": round(max(2 * v[0] for v in files.values()) / GIB, 2),
     }
+
+
+def measured_fractions(root, opts, lin, passes, done):
+    """Estimate compression from completed sectors of the same stream.
+
+    Historical logs only counted the combined rings held at assembly time.
+    Use those records only for original single-sector passes.
+    """
+    log = root / "stream.jsonl"
+    if not done or not log.is_file():
+        return None
+    files, rows = dimensions(opts, lin)
+    directions = stream_symmetry(opts).incidences(opts["nt"], opts["nphi"])
+    singleton = {g[0] for g in groups(passes) if len(g) == 1}
+    names = {packets.sector(k): k for k in done}
+    fractions = []
+    for line in log.read_text().splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # Interrupted append. The matrix header owns the checkpoint.
+        k = names.get(record.get("sector"))
+        if k is None or not rows[k] or not files[k][0]:
+            continue
+        size = record.get("sector_ring_bytes")
+        if size is None and k in singleton:
+            size = record.get("rings_bytes")
+        path = root / (packets.sector(k) + ".pkt")
+        if size and path.is_file():
+            fractions.append(
+                (size / (8 * rows[k] * directions), path.stat().st_size / (8 * files[k][0]))
+            )
+    return tuple(map(max, zip(*fractions))) if fractions else None
 
 
 def ring_paths(cache, key, nr):
@@ -123,6 +167,9 @@ def run_locked(
     resident_mib=0,
     cache_mib=None,
     mean_limit=None,
+    compact_mean=False,
+    band_window_mib=None,
+    merge_remaining=False,
 ):
     cache = root / "rings"
     marker = root / "stream.json"
@@ -165,11 +212,11 @@ def run_locked(
                     retire(root, key, meta, pieces, nr)
                 done.add(key)
     start = time.perf_counter()
-    for index, group in enumerate(groups(passes), 1):
-        active = [key for key in group if key not in done]
+    plan = schedule(files, passes, done, merge_remaining)
+    for index, active in enumerate(plan, 1):
         if not active:
             continue
-        print(f"pass {index}/{passes}, sectors {active}", flush=True)
+        print(f"pass {index}/{len(plan)}, sectors {active}", flush=True)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         acquire(cache, **opts, only_sectors=active, stop_after=ring_limit)
@@ -196,9 +243,11 @@ def run_locked(
                 sector_layout=files,
             )
             meta = json.loads(header.read_text())
+            sector_rings = sum(f.stat().st_size for f in ring_paths(cache, key, nr))
             record = {
                 "sector": name,
                 "rings_bytes": held,
+                "sector_ring_bytes": sector_rings,
                 "scratch_bytes": scratch,
                 "matrix_bytes": meta["T_bytes"],
                 "acquire_peak": acq_peak,
@@ -206,7 +255,7 @@ def run_locked(
                 "disk_bytes": held + scratch + meta["T_bytes"],
                 "elapsed": time.perf_counter() - start,
             }
-            held -= sum(f.stat().st_size for f in ring_paths(cache, key, nr))
+            held -= sector_rings
             retire(root, key, meta, pieces, nr)
             with (root / "stream.jsonl").open("a") as out:
                 print(json.dumps(record), file=out)
@@ -221,7 +270,13 @@ def run_locked(
         matrix_info(root)
         return True
     ans, stats = blocked_mean(
-        root, block=block, stop_after=mean_limit, resident_mib=resident_mib, cache_mib=cache_mib
+        root,
+        block=block,
+        stop_after=mean_limit,
+        resident_mib=resident_mib,
+        cache_mib=cache_mib,
+        compact=compact_mean,
+        band_window_mib=band_window_mib,
     )
     if ans is None:
         return False
@@ -274,6 +329,11 @@ def parser(*, integrated=False):
         help="number of field passes (default: choose from free disk or resume saved count)",
     )
     p.add_argument(
+        "--merge-remaining",
+        action="store_true",
+        help="trace missing sectors together and assemble small sectors first (needs more SSD/VRAM)",
+    )
+    p.add_argument(
         "--sector-ram-gib",
         type=float,
         default=24,
@@ -296,6 +356,10 @@ def parser(*, integrated=False):
         type=int,
         help="mean nodes per matrix scan (default: reuse checkpoint or estimate from free RAM/VRAM)",
     )
+    p.add_argument(
+        "--compact-mean", action="store_true", help="fold input and rotation bases during averaging"
+    )
+    p.add_argument("--band-window-mib", type=int, help="MiB of host RAM for bands shared across compact node blocks")
     p.add_argument("--build-only", action="store_true")
     p.add_argument("--stop-after", type=int, help="pause after this many additional sectors")
     p.add_argument("--ring-limit", type=int, help="limit new incident rings in each pass")
@@ -362,6 +426,7 @@ def settings(a):
         and 0 <= a.reserve_gib < math.inf
         and min(a.depth, a.resident_mib) >= 0
         and (a.cache_mib is None or a.cache_mib >= 0)
+        and (a.band_window_mib is None or (a.band_window_mib > 0 and a.compact_mean))
         and a.batch <= 4096
         and all(
             n is None or n > 0
@@ -408,10 +473,36 @@ def main(argv=None):
             indent=2,
         )
     )
+    done = set()
+    if a.merge_remaining:
+        header = a.folder / "matrix.json"
+        if marker.is_file() and header.is_file():
+            saved = json.loads(header.read_text())["packet_sectors"]
+            done = {k for k in KEYS if packets.sector(k) in saved}
+        print(f"One combined pass for {len(KEYS) - len(done)} unsaved sectors")
+        if done:
+            saved_config = json.loads(marker.read_text())
+            if saved_config["optics"] == opts and saved_config["projection"] == params:
+                measured = measured_fractions(a.folder, opts, params["lin"], a.passes, done)
+                if measured:
+                    projected = estimate(
+                        opts, params["lin"], a.passes, a.sector_ram_gib, *measured,
+                        merge=True, done=done,
+                    )
+                    print("Estimate from saved sectors (not a bound)", json.dumps(projected))
     for f, g in SCENARIOS:
-        plan = estimate(opts, params["lin"], a.passes, a.sector_ram_gib, f, g)
+        plan = estimate(
+            opts,
+            params["lin"],
+            a.passes,
+            a.sector_ram_gib,
+            f,
+            g,
+            merge=a.merge_remaining,
+            done=done,
+        )
         print(json.dumps(dict(cache_fraction=f, matrix_fraction=g, **plan)))
-    if not marker.exists() and plan["peak_with_reserve_gib"] > free:
+    if (a.merge_remaining or not marker.exists()) and plan["peak_with_reserve_gib"] > free:
         print("Warning: the high disk estimate exceeds free space. Writes enforce the reserve.")
     if not a.run:
         print("Disk scenarios only. No scattering or convergence test performed.")
@@ -431,6 +522,9 @@ def main(argv=None):
         resident_mib=a.resident_mib,
         cache_mib=a.cache_mib,
         mean_limit=a.mean_limit,
+        compact_mean=a.compact_mean,
+        band_window_mib=a.band_window_mib,
+        merge_remaining=a.merge_remaining,
     )
     print("complete" if complete else "checkpoint saved")
 

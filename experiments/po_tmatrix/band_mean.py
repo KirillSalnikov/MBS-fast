@@ -2,20 +2,24 @@
 
 import argparse
 import json
+import os
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+import torch
+from scipy.linalg import eigh_tridiagonal
+from scipy.special import roots_legendre
+
 import packet_basis as packets
 import path_basis as paths
-import torch
 from bands import filename, input_packets, matrix_info, mode_ids
+from compact_mean import FoldedInputs, FoldedRotations, mean_kernels
 from face_basis import load_basis, matrices
 from gpu_project import gpu, idx, stamp
 from optics import Shape, stream_symmetry
 from polar import meridian
 from run import csv
-from scipy.linalg import eigh_tridiagonal
-from scipy.special import roots_legendre
 from so3 import mueller as covariance_mueller
 
 
@@ -139,6 +143,8 @@ class RotationBlocks:
 
 
 def rotate(raw, operators):
+    if isinstance(operators, FoldedRotations):
+        return operators.apply(raw)
     for sl, u, phase in operators:
         tmp = u.mH @ raw[sl].view(len(u), -1)
         tmp.view(len(u), 2, -1, 2).mul_(phase[:, None, :, None])
@@ -197,7 +203,8 @@ class AngleRollMean:
     k=m+s, s=+/-1. Only a 4x4 covariance per requested angle survives.
     """
 
-    def __init__(self, om, group=32, *, budget=None):
+    def __init__(self, om, group=32, *, budget=None, kernels=None):
+        self.kernels = kernels
         L = int(om[0, -1])
         theta = np.deg2rad(np.arange(181))
         if budget is None:
@@ -257,10 +264,14 @@ class AngleRollMean:
             coeff = raw.index_select(0, rows).view(g, width, 2 * n)
             z = torch.bmm(basis, coeff).view(g, 181, 2, n, 2)
             # Rows shifted by two correspond to k+1 and k-1 respectively.
-            y = z[2:] @ self.minus + z[:-2] @ self.plus
-            v = y.permute(1, 2, 4, 0, 3).reshape(181, 4, -1)
+            if self.kernels is not None:
+                v = self.kernels.project(z)
+            else:
+                y = z[2:] @ self.minus + z[:-2] @ self.plus
+                v = y.permute(1, 2, 4, 0, 3).reshape(181, 4, -1)
+                del y
             self.cov.add_(v @ v.mH)
-            del basis, coeff, z, y, v
+            del basis, coeff, z, v
 
     def finish(self, mirror=True):
         return mueller(self.cov, mirror)
@@ -269,37 +280,63 @@ class AngleRollMean:
 class StreamBasis:
     """Build the expensive node-independent data just once per invocation."""
 
-    def __init__(self, resident_mib=0):
+    def __init__(self, resident_mib=0, *, compact=False, fused=True):
+        self.kernels = (
+            mean_kernels() if compact and fused and "PO_PYTHON_MEAN" not in os.environ else None
+        )
+        self.compact = compact
         self.budget = TableBudget(resident_mib)
         self.rotation = self.roll = None
+        self.output_ids = None
 
     def prepare(self, om, t):
         degree = int(om[0, -1])
         if self.rotation is None:
-            self.rotation = RotationBlocks(degree, self.budget)
-            self.roll = AngleRollMean(om, budget=self.budget)
+            self.rotation = (
+                FoldedRotations(degree, self.budget, kernels=self.kernels)
+                if self.compact
+                else RotationBlocks(degree, self.budget)
+            )
+            self.roll = AngleRollMean(om, budget=self.budget, kernels=self.kernels)
         elif self.rotation.lout != degree:
             raise ValueError("stream basis belongs to a different output order")
         self.roll.cov.zero_()
         return self.rotation.nodes(t), self.roll
 
 
+SLAB_ELEMENTS = (32 << 20) // np.dtype(np.complex64).itemsize
+
+
+def expand_levels(codes, extra, step, device="cuda"):
+    """Match packet_basis.decode: exact integer conversion, then one FP32 multiply."""
+    x = torch.from_numpy(codes).to(device)
+    if len(extra):
+        overflow = torch.from_numpy(extra).to(device)
+        mask = x == -128
+        # Every escape uses the next signed int32. Clamp regular positions
+        # before the first escape to a valid index (their result is discarded).
+        loc = mask.cumsum(0, dtype=torch.int32).sub_(1).clamp_min_(0)
+        x = torch.where(mask, overflow.index_select(0, loc), x)
+    return x.float().mul_(float(step)).view(torch.complex64)
+
+
 def device_tiles(data, begin, tiles, chunk):
     """Copy complete (m_out, m_in) tiles, keeping only one slab in VRAM."""
-    i = 0
-    while i < len(tiles):
+    if isinstance(data, packets.PacketLevels):
+        slabs = (
+            (i, j, expand_levels(codes, extra, data.step)) for i, j, codes, extra in data.slabs
+        )
+    else:
+        slabs = (
+            (i, j, gpu(data[first - begin : end - begin]))
+            for i, j, first, end in packets.tile_ranges(tiles, chunk)
+        )
+    for i, j, block in slabs:
         first = tiles[i].offset
-        j = i + 1
-        while j < len(tiles) and tiles[j].offset + tiles[j].n * tiles[j].k - first <= chunk:
-            j += 1
-        last = tiles[j - 1]
-        end = last.offset + last.n * last.k
-        block = gpu(data[first - begin : end - begin])
         for tile in tiles[i:j]:
             offset = tile.offset - first
             yield tile, block[offset : offset + tile.n * tile.k].view(tile.n, tile.k)
         del block
-        i = j
 
 
 def unpack_output(raw, rows, width):
@@ -309,6 +346,11 @@ def unpack_output(raw, rows, width):
         blocks = a.view(-1, width, 2, *a.shape[1:])
         blocks.copy_(torch.fft.ifft(blocks, dim=1, norm="ortho"))
         raw.index_copy_(0, ids, a)
+
+
+@lru_cache(maxsize=1)
+def polar_nodes(limit):
+    return roots_legendre(2 * (limit // 2 + 1))
 
 
 def angular_mean_bands(
@@ -321,6 +363,9 @@ def angular_mean_bands(
     stream=None,
     matrix=None,
     cache=None,
+    band_range=None,
+    initial_cov=None,
+    table=None,
 ):
     start = stamp()
     c, om, im, files = matrix if matrix is not None else matrix_info(d)
@@ -333,7 +378,7 @@ def angular_mean_bands(
     if not lo <= lin <= c["lin"]:
         raise ValueError("input cutoff out of range")
     limit = lin + lo
-    mu, w = roots_legendre(2 * (limit // 2 + 1))
+    mu, w = polar_nodes(limit)
     n = sym.rings(len(mu))
     a, b = (0, n) if node_range is None else node_range
     if not 0 <= a < b <= n:
@@ -341,8 +386,12 @@ def angular_mean_bands(
     n = b - a
     t = np.arccos(mu[a:b])
     weight = gpu(-2j * c["wavelength_um"] * np.sqrt(w[a:b] if sym.horizontal else w[a:b] / 2))
-    out = device_indices(mode_ids(om))
-    inp = mode_ids(im[:, : 2 * lin * (lin + 2)])
+    if stream is None:
+        out = device_indices(mode_ids(om))
+    else:
+        if stream.output_ids is None:
+            stream.output_ids = device_indices(mode_ids(om))
+        out = stream.output_ids
     packed = c["format"] == paths.FORMAT
     # A shorter requested order may split the final input packet. In this
     # case restore the original basis before selecting the leading columns.
@@ -359,7 +408,14 @@ def angular_mean_bands(
             ]
         )
         packet_rows = rows.split(8192) if len(rows) else []
-    incoming = input_blocks(t, lin, inp, c["packet_width"] if direct else 1)
+    width = c["packet_width"] if direct else 1
+    if table is not None:
+        incoming = FoldedInputs.from_table(table, lin, stream.kernels)
+    elif stream is not None and stream.compact:
+        incoming = FoldedInputs(t, lin, width, stream.kernels)
+    else:
+        inp = mode_ids(im[:, : 2 * lin * (lin + 2)])
+        incoming = input_blocks(t, lin, inp, width)
     if packed:
         ic = mode_ids(im)
         reduced = {}
@@ -377,6 +433,8 @@ def angular_mean_bands(
         roll = AngleRollMean(om) if angle_roll else RollMean(om)
     else:
         operators, roll = stream.prepare(om, t)
+    if initial_cov is not None:
+        roll.cov.copy_(initial_cov)
     setup = stamp() - start
     excite = rotation = power = 0.0
     # After the azimuthal rotation of the output the amplitude carries
@@ -385,8 +443,14 @@ def angular_mean_bands(
     # The polar quadrature still needs all degrees up to Lout. In azimuth
     # every band above this bound is exactly zero in the stored operator.
     qmax = len(sym.bands(lin + (max(face) if face is not None else c.get("max_m", lo)))) - 1
+    first = 0
+    if band_range is not None:
+        first, stop = band_range
+        if not 0 <= first < stop <= qmax + 1:
+            raise ValueError("invalid band window")
+        qmax = stop - 1
     for q, decoded in packets.prefetch(
-        d, c, files, qmax, restore=not direct, bounded=stream is not None, cache=cache
+        d, c, files, qmax, restore=not direct, bounded=stream is not None, cache=cache, first=first
     ):
         a = stamp()
         raw = torch.zeros((om.shape[1], n, 2), device="cuda", dtype=torch.complex64)
@@ -402,7 +466,7 @@ def angular_mean_bands(
                 data = np.fromfile(
                     filename(d, key), np.complex64, count=end - begin, offset=8 * begin
                 )
-            chunk = len(data) if stream is None else (32 << 20) // data.itemsize
+            chunk = len(data) if stream is None else SLAB_ELEMENTS
             for tile, z in device_tiles(data, begin, tiles, chunk):
                 if abs(tile.source) > lin:
                     del z
@@ -418,7 +482,7 @@ def angular_mean_bands(
                     raw[rows] += response.view(len(rows), n, 2)
                 else:
                     raw[rows] = response.view(len(rows), n, 2)
-                del z, response
+                del z, response, cols
             del data
         if packet_rows:
             unpack_output(raw, packet_rows, output_width)
@@ -475,7 +539,30 @@ def choose_block(lin, lout, nq, gpu_free, host_free, resident_mib=0):
     return max(1, min(nq, device_cap, host_cap))
 
 
-def blocked_mean(d, lin=None, block=128, stop_after=None, *, resident_mib=None, cache_mib=None):
+def choose_compact_block(lin, lout, nq, gpu_free, host_free):
+    """Plan after actual table allocation. Balance scans to avoid small tail blocks."""
+    # One triangular input, full two-polarization response, short rotation
+    # phases and roll scratch. Keep room for cuBLAS and allocator rounding.
+    per_node = 8 * lin * (lin + 3) + 32 * lout * (lout + 2) + (8 << 20)
+    device_cap = (gpu_free - (1536 << 20)) // per_node
+    # The temporary host meridian is gone before packet prefetch starts.
+    host_cap = host_free // (3 * 16 * (lin + 1) ** 2) if host_free else 64
+    cap = max(1, min(nq, device_cap, host_cap))
+    scans = (nq + cap - 1) // cap
+    return (nq + scans - 1) // scans
+
+
+def blocked_mean(
+    d,
+    lin=None,
+    block=128,
+    stop_after=None,
+    *,
+    resident_mib=None,
+    cache_mib=None,
+    compact=False,
+    band_window_mib=None,
+):
     """Checkpoint contributions from disjoint Gauss nodes at the original order."""
     import hashlib
 
@@ -492,12 +579,23 @@ def blocked_mean(d, lin=None, block=128, stop_after=None, *, resident_mib=None, 
     tag = hashlib.sha256((d / "matrix.json").read_bytes()).hexdigest()[:20]
     folder = d / f"mean-{lin}-{tag}"
     folder.mkdir(exist_ok=True)
+    stream = (
+        StreamBasis(resident_mib or 0, compact=compact)
+        if compact or resident_mib is not None
+        else None
+    )
     if block is None:
         # Preserve the block boundaries of interrupted runs, including the
         # original 64-node default. Explicit --node-block always wins.
         saved = [int(f.stem[8:]) for f in folder.glob("nodes-0-*.npz") if f.stem[8:].isdigit()]
         if saved:
             block = max(saved)
+        elif compact:
+            stream.prepare(matrix[1], np.empty(0))
+            torch.cuda.empty_cache()
+            block = choose_compact_block(
+                lin, c["lout"], nq, torch.cuda.mem_get_info()[0], packets.available_ram()
+            )
         else:
             torch.cuda.empty_cache()
             block = choose_block(
@@ -508,17 +606,48 @@ def blocked_mean(d, lin=None, block=128, stop_after=None, *, resident_mib=None, 
                 packets.available_ram(),
                 resident_mib or 0,
             )
-    print(f"Mean: {nq} polar nodes, block {block}, {(nq + block - 1) // block} scans", flush=True)
+    print(f"Mean: {nq} polar nodes, block {block}, {(nq + block - 1) // block} blocks", flush=True)
     total = np.zeros((181, 8 if sym.vertical else 16), float)
     stats = []
     count = 0
-    stream = None if resident_mib is None else StreamBasis(resident_mib)
     nodes = [(lo, min(lo + block, nq)) for lo in range(0, nq, block)]
     pending = sum(not (folder / f"nodes-{lo}-{hi}.npz").is_file() for lo, hi in nodes)
+    sweep_stats = None
+    if band_window_mib is not None:
+        if not compact or lin != c["lin"] or "face_ranks" in c or band_window_mib <= 0:
+            raise ValueError(
+                "band windows require a positive budget and compact full-order packets"
+            )
+        if "PO_CUDA_HOST_DECODE" in os.environ:
+            raise ValueError("band windows require integer packet levels")
+        missing = [(a, b) for a, b in nodes if not (folder / f"nodes-{a}-{b}.npz").is_file()]
+        if stop_after is not None:
+            missing = missing[:stop_after]
+        if len(missing) > 1:
+            from band_sweep import sweep
+
+            sweep_stats = sweep(
+                d,
+                folder,
+                matrix,
+                stream,
+                missing,
+                band_window_mib,
+                angular_mean_bands,
+                polar_nodes(lin + c["lout"])[0],
+                SLAB_ELEMENTS,
+            )
+            if sweep_stats is not None and len(missing) < pending:
+                return None, None
     cache = None
-    if stream is not None:
+    if stream is not None and sweep_stats is None:
         reuse = pending > 1 and stop_after != 1
-        cache = packets.BandCache(cache_mib if reuse else 0, c["T_bytes"])
+        gpu_levels = compact and lin == c["lin"] and "PO_CUDA_HOST_DECODE" not in os.environ
+        cache = packets.BandCache(
+            cache_mib if reuse else 0,
+            c["T_bytes"],
+            level_chunk=SLAB_ELEMENTS if gpu_levels else None,
+        )
     for lo, hi in nodes:
         f = folder / f"nodes-{lo}-{hi}.npz"
         if not f.is_file():
@@ -547,8 +676,11 @@ def blocked_mean(d, lin=None, block=128, stop_after=None, *, resident_mib=None, 
     if not Shape(**c.get("shape", {})).valid_mean(c["index"], total):
         raise FloatingPointError("bad average")
     return total, {
-        "cache_this_run": cache.stats() if cache is not None else None,
+        "cache_this_run": sweep_stats
+        if sweep_stats is not None
+        else (cache.stats() if cache is not None else None),
         "node_block": block,
+        "compact_mean": compact,
         "blocks": stats,
         "total": sum(item["total"] for item in stats),
         "peak": max(item["peak"] for item in stats),
@@ -575,16 +707,35 @@ if __name__ == "__main__":
         type=int,
         help="stream rotation/angle tables, retaining this many MiB on GPU (0 for full streaming)",
     )
+    p.add_argument(
+        "--compact-mean",
+        action="store_true",
+        help="fold input and rotation bases for packets and size node blocks automatically",
+    )
+    p.add_argument(
+        "--band-window-mib",
+        type=int,
+        help="host budget for single-pass full-order compact averaging",
+    )
     args = p.parse_args()
-    if args.stop_after is not None and (not args.node_block or args.stop_after < 1):
-        p.error("--stop-after requires --node-block and a positive count")
+    if args.band_window_mib is not None and (not args.compact_mean or args.band_window_mib < 1):
+        p.error("--band-window-mib requires --compact-mean and a positive value")
+    blocked = args.node_block is not None or args.compact_mean
+    if args.stop_after is not None and (not blocked or args.stop_after < 1):
+        p.error("--stop-after requires --node-block or --compact-mean and a positive count")
     if args.resident_mib is not None and args.resident_mib < 0:
         p.error("--resident-mib must be nonnegative")
     torch.set_num_threads(1)
     torch.backends.cuda.matmul.allow_tf32 = False
-    if args.node_block:
+    if blocked:
         ans, stats = blocked_mean(
-            args.folder, args.lin, args.node_block, args.stop_after, resident_mib=args.resident_mib
+            args.folder,
+            args.lin,
+            args.node_block,
+            args.stop_after,
+            resident_mib=args.resident_mib,
+            compact=args.compact_mean,
+            band_window_mib=args.band_window_mib,
         )
         if ans is None:
             print("partial average saved")

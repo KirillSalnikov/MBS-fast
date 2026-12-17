@@ -40,13 +40,13 @@ def _codec():
     return lib
 
 
-def _compress(raw):
+def _compress(raw, *, trim=True):
     lib = _codec()
     dest = np.empty(lib.ZSTD_compressBound(raw.nbytes), np.uint8)
     size = lib.ZSTD_compress(dest.ctypes.data, dest.nbytes, raw.ctypes.data, raw.nbytes, 1)
     if lib.ZSTD_isError(size):
         raise ValueError("packet compression failed")
-    return dest[:size].copy()
+    return dest[:size].copy() if trim else dest[:size]
 
 
 def _decompress(data, length):
@@ -123,6 +123,46 @@ def encode_levels(y):
     y[mask] = -128
     raw = np.concatenate((y.astype(np.int8).view(np.uint8), extra.view(np.uint8)))
     return _compress(raw), len(raw)
+
+
+def tile_ranges(tiles, chunk):
+    """Contiguous whole (out m, in m) tiles, limited in complex coefficients."""
+    i = 0
+    while i < len(tiles):
+        first = tiles[i].offset
+        j = i + 1
+        while j < len(tiles) and tiles[j].offset + tiles[j].n * tiles[j].k - first <= chunk:
+            j += 1
+        last = tiles[j - 1]
+        yield i, j, first, last.offset + last.n * last.k
+        i = j
+
+
+class PacketLevels:
+    """Preserve the exact int8 and int32 levels until their slab reaches CUDA.
+
+    Split the escape stream at tile boundaries in a reader thread. That way
+    the device never needs to synchronize to tell us how much to transfer.
+    """
+
+    def __init__(self, data, length, piece, step, chunk):
+        a, b, tiles = piece
+        size = 2 * (b - a)
+        if not size <= length <= 5 * size or (length - size) % 4:
+            raise ValueError("invalid packet size")
+        raw = _decompress(data, length)
+        codes, extra = raw[:size].view(np.int8), raw[size:].view("<i4")
+        self.nbytes = length
+        self.step = np.float32(step)
+        self.slabs = []
+        used = 0
+        for i, j, first, end in tile_ranges(tiles, chunk):
+            slab = codes[2 * (first - a) : 2 * (end - a)]
+            stop = used + np.count_nonzero(slab == -128)
+            self.slabs.append((i, j, slab, extra[used:stop]))
+            used = stop
+        if used != len(extra):
+            raise ValueError("invalid overflow stream")
 
 
 def decode(data, length, count, step, *, out=None):
@@ -227,12 +267,34 @@ class ByteSector:
         if q in self.extra:
             chunks = sorted(self.extra[q], key=lambda part: part[0])
             raw = np.concatenate([raw, *(v.view(np.uint8) for _, v in chunks)])
-        return _compress(raw), len(raw)
+        # The writer consumes a bounded set of these buffers once. Keep
+        # the view to avoid copying hundreds of MiB per compressed band.
+        return _compress(raw, trim=False), len(raw)
+
+    def pack_workers(self, pieces):
+        """Bound live raw and compressed bands by half of available RAM."""
+        if not pieces:
+            return 1
+        # A worker may hold a slice of the mapping, a contiguous copy with
+        # the extra int32 levels and a Zstd buffer. Include one buffer for
+        # the writer while the workers continue on subsequent bands.
+        largest = max(
+            2 * (b - a) + sum(v.nbytes for _, v in self.extra.get(q, ()))
+            for q, (a, b, _) in enumerate(pieces)
+        )
+        if largest == 0:
+            return 1
+        bound = _codec().ZSTD_compressBound(largest)
+        room = available_ram() // 2
+        limit = (room - bound) // (2 * largest + bound) if room else 1
+        return max(1, min(7, len(pieces), os.cpu_count() or 1, limit))
 
 
 def write_sector(d, key, c, source, pieces, *, levels=False, workers=8, reserve=0):
     width, step = c["packet_width"], c["packet_step"]
     name = sector(key)
+    if workers is None:
+        workers = source.pack_workers(pieces) if isinstance(source, ByteSector) else 3
     if isinstance(source, ByteSector) and source.scratch_bytes:
         # Scatter is complete. From here on the temporary mapping is only
         # visited once, in increasing band order, by the compression workers.
@@ -256,16 +318,22 @@ def write_sector(d, key, c, source, pieces, *, levels=False, workers=8, reserve=
     tmp = d / (name + ".part")
     meta = []
     with tmp.open("wb") as stream, ThreadPoolExecutor(max_workers=workers) as pool:
-        for i in range(0, len(pieces), workers):
-            for result in pool.map(job, range(i, min(i + workers, len(pieces)))):
-                if result is None:
-                    meta.append(None)
-                    continue
-                packed, n, checksum = result
-                if reserve and shutil.disk_usage(d).free < reserve + len(packed):
-                    raise OSError("insufficient space for packet and reserve")
-                meta.append([stream.tell(), len(packed), n, checksum])
-                packed.tofile(stream)
+        # Keep a rolling window. A completed band can be written while
+        # later bands are still being packed. Preserve byte order on disk.
+        pending = deque(pool.submit(job, j) for j in range(min(workers, len(pieces))))
+        for q in range(len(pieces)):
+            result = pending.popleft().result()
+            if q + workers < len(pieces):
+                pending.append(pool.submit(job, q + workers))
+            if result is None:
+                meta.append(None)
+                continue
+            packed, n, checksum = result
+            if reserve and shutil.disk_usage(d).free < reserve + len(packed):
+                raise OSError("insufficient space for packet and reserve")
+            meta.append([stream.tell(), len(packed), n, checksum])
+            packed.tofile(stream)
+            del packed, result
         stream.flush()
         os.fsync(stream.fileno())
     tmp.replace(d / (name + ".pkt"))
@@ -302,26 +370,44 @@ def validate(d, key, c, pieces):
     return offset
 
 
+def verify_packets(stream, records, workers):
+    """Read each packet back independently. One bounded read buffer per worker."""
+    fd = stream.fileno()
+
+    def check_packet(rec):
+        pos, n, _, check = rec
+        digest = hashlib.blake2b(digest_size=12)
+        buf = memoryview(bytearray(min(n, 8 << 20)))
+        while n:
+            count = os.preadv(fd, [buf[:n]], pos)
+            if not count:
+                raise ValueError("short packet read")
+            digest.update(buf[:count])
+            pos += count
+            n -= count
+        if digest.hexdigest() != check:
+            raise ValueError("packet checksum mismatch, retaining rings")
+
+    active = (r for r in records if r is not None)
+    if workers == 1:
+        for record in active:
+            check_packet(record)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            # Await every result before retiring any ring files.
+            for _ in pool.map(check_packet, active):
+                pass
+
+
 def verify_sector(d, key, c, pieces):
     """Verify all bytes and persist the renames before retiring the source."""
+    # validate checks every offset and the total size before positional I/O.
     size = validate(d, key, c, pieces)
     name = sector(key)
+    records = c["packet_sectors"][name]
+    workers = min(6, len(records), os.cpu_count() or 1) if size >= 128 << 20 else 1
     with (d / (name + ".pkt")).open("rb") as stream:
-        for rec in c["packet_sectors"][name]:
-            if rec is None:
-                continue
-            pos, n, _, check = rec
-            digest = hashlib.blake2b(digest_size=12)
-            if stream.tell() != pos:
-                raise ValueError("packet offset mismatch")
-            while n:
-                chunk = stream.read(min(n, 8 << 20))
-                if not chunk:
-                    raise ValueError("short packet read")
-                digest.update(chunk)
-                n -= len(chunk)
-            if digest.hexdigest() != check:
-                raise ValueError("packet checksum mismatch, retaining rings")
+        verify_packets(stream, records, workers)
         os.fsync(stream.fileno())
     with (d / "matrix.json").open("rb") as stream:
         os.fsync(stream.fileno())
@@ -366,7 +452,9 @@ class BandCache:
     No payload is admitted until it has passed the normal checksum and decode.
     """
 
-    def __init__(self, budget_mib, total_bytes):
+    def __init__(self, budget_mib, total_bytes, *, level_chunk=None, window=False):
+        self.window = window
+        self.level_chunk = level_chunk
         available = available_ram()
         if budget_mib is not None and budget_mib < 0:
             raise ValueError("negative band cache budget")
@@ -380,6 +468,7 @@ class BandCache:
         return dict(
             limit_bytes=self.limit,
             decoded_bytes=self.used,
+            packet_levels=self.level_chunk is not None,
             hits=self.hits,
             packet_bytes_read=self.read_bytes,
             packet_bytes_avoided=self.skipped_bytes,
@@ -402,7 +491,9 @@ class BandCache:
                     self.skipped_bytes += size
                     return self.saved[token]
             f = streams[key]
-            x = read_band(d, key, config, q, piece, restore=restore, stream=f)
+            x = read_band(
+                d, key, config, q, piece, restore=restore, stream=f, level_chunk=self.level_chunk
+            )
             with self.lock:
                 self.read_bytes += size
                 if self.used + x.nbytes <= self.limit:
@@ -416,7 +507,7 @@ class BandCache:
         return read
 
 
-def read_band(d, key, c, q, piece, *, restore=True, stream=None):
+def read_band(d, key, c, q, piece, *, restore=True, stream=None, level_chunk=None):
     name = sector(key)
     a, b, tiles = piece
     pos, n, raw, check = c["packet_sectors"][name][q]
@@ -433,6 +524,8 @@ def read_band(d, key, c, q, piece, *, restore=True, stream=None):
             offset += size
     if len(data) != n or hashlib.blake2b(data, digest_size=12).hexdigest() != check:
         raise ValueError("packet checksum mismatch")
+    if level_chunk and not restore:
+        return PacketLevels(data, raw, piece, c["packet_step"], level_chunk)
     x = decode(data, raw, b - a, c["packet_step"])
     if restore:
         transform(
@@ -446,27 +539,44 @@ def read_band(d, key, c, q, piece, *, restore=True, stream=None):
     return x
 
 
-def prefetch(d, config, files, qmax, *, restore=True, bounded=False, cache=None):
+def prefetch(d, config, files, qmax, *, restore=True, bounded=False, cache=None, first=0):
     """Overlap decoding of the next band with GPU rotations of the current band."""
     if config["format"] != FORMAT:
-        for q in range(qmax + 1):
+        for q in range(first, qmax + 1):
             yield q, None
         return
     if bounded:
-        # Submit the next sector only after the previous host buffer has
-        # been consumed. The caller visits nonempty pieces in file order.
+        # Process pieces in file order, with a bounded lookahead across
+        # band boundaries. Do not retain a whole decoded complex band.
         tasks = iter(
             (q, key, pieces[q])
-            for q in range(qmax + 1)
+            for q in range(first, qmax + 1)
             for key, (_, pieces) in files.items()
             if pieces[q][2]
         )
         pending = deque()
-        with ExitStack() as stack, ThreadPoolExecutor(max_workers=2) as pool:
+        depth = 2
+        if cache is not None and cache.level_chunk and not restore:
+            # At most a third of currently available host memory after
+            # reserving the cache. Include both compressed and raw bytes.
+            # A complete window already budgets the raw bytes of each band.
+            largest = max(
+                (
+                    r[1] + (0 if cache.window else r[2])
+                    for key in files
+                    for r in config["packet_sectors"][sector(key)][first : qmax + 1]
+                    if r
+                ),
+                default=0,
+            )
+            if largest:
+                room = max(0, available_ram() - (cache.limit - cache.used)) // 3
+                depth = max(1, min(8, room // largest)) if room else 1
+        with ExitStack() as stack, ThreadPoolExecutor(max_workers=depth) as pool:
             reader = read_band if cache is None else cache.reader(stack, d, files)
 
             def take(key):
-                while len(pending) < 2:
+                while len(pending) < depth:
                     task = next(tasks, None)
                     if task is None:
                         break
@@ -478,7 +588,7 @@ def prefetch(d, config, files, qmax, *, restore=True, bounded=False, cache=None)
                     raise ValueError("sector read out of order")
                 return future.result()
 
-            for q in range(qmax + 1):
+            for q in range(first, qmax + 1):
                 yield q, take
         return
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -490,8 +600,8 @@ def prefetch(d, config, files, qmax, *, restore=True, bounded=False, cache=None)
                 if pieces[q][2]
             }
 
-        pending = issue(0)
-        for q in range(qmax + 1):
+        pending = issue(first)
+        for q in range(first, qmax + 1):
             current = pending
             if q < qmax:
                 pending = issue(q + 1)

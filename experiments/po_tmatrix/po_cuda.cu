@@ -55,22 +55,56 @@ __device__ void rotate(const Frame &r, GpuReal x, GpuReal y, GpuReal z, GpuReal 
     b = r.sg * x + r.cg * y;
     c = -r.sb * t + r.cb * z;
 }
-template <int Max>
+#if defined(MBS_GPU_DS_FUSED_PHASE) && defined(MBS_GPU_PO_CONTOUR)
+// With |detector|, |frame| and |axes| components <= 1.01, the rotated
+// components are bounded by (3.1, 2.1, 3.1), so |A|,|B| < 10. For scaled
+// coordinates <= 2048 each product is < 20480 and the complete phase
+// is < 65536. The dot2 residual is < .004, the normalized centre residual
+// < .001 and the final TwoSum residual < .002. Even together they are
+// well inside po_sincos's 1/16 low-word limit. Check once per beam.
+bool bounded_beam(const GpuCompactBeam<8> &b) {
+    for (float v : {b.horAx,b.horAy,b.horAz,b.verAx,b.verAy,b.verAz,b.bdx,b.bdy})
+        if (!(fabsf(v) <= 1.01f))
+            return false;
+    for (float v : {b.cenx,b.ceny,b.cenz})
+        if (!(fabsf(v) <= 2048.f))
+            return false;
+    for (int j = 0; j < b.nVertices; ++j)
+        if (!(fabsf(b.x[j]) <= 2048.f && fabsf(b.y[j]) <= 2048.f))
+            return false;
+    if (b.contour.paired)
+        for (float v : {b.contour.mx,b.contour.my,b.contour.mxx,b.contour.myy})
+            if (!(fabsf(v) <= 2048.f))
+                return false;
+    return true;
+}
+#endif
+template <bool Bounded, int Max>
 __device__ __forceinline__ bool contribution(const GpuCompactBeam<Max> &b, GpuReal x, GpuReal y, GpuReal z,
                                              GpuReal u, GpuReal v, GpuReal w, GpuReal tx, GpuReal ty,
                                              GpuReal tz, GpuReal k, GpuReal wave, GpuReal *a) {
-    return compute_beam_jones_context_limited_gpu<GpuCompactBeam<Max>, Max, true>(
+    return compute_beam_jones_context_limited_gpu<GpuCompactBeam<Max>, Max, true, 0, Bounded>(
         b, x, y, 1, -z, x, y, z, u, v, w, tx, ty, tz, k, k * k, 1e9 * DBL_EPSILON, 1e6 * DBL_EPSILON, 0,
         -wave / (4 * M_PI * M_PI), 0, 1 / wave, 0, 1, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
 }
-// Allow up to 72 registers per thread on GA102 to limit spills in the edge loop.
-template <int Max>
-__global__ void __launch_bounds__(128, 7)
+// One CTA handles 128 detectors of a single incidence. Every lane uses
+// the same beams in the same order: stage their geometry once per CTA.
+// Keep the global-memory kernel for wide polygons and A/B comparisons.
+template <int Max, int Shared = 0, bool Bounded = false>
+__global__ void __launch_bounds__(128, (Shared ? 6 : 7))
     jones_kernel(const GpuCompactBeam<Max> *__restrict__ beams, const int *offsets, const Frame *frames,
                  const Detector *grid, int count, GpuReal wave, GpuReal k, GpuReal *dst) {
     int q = blockIdx.x * blockDim.x + threadIdx.x, i = blockIdx.y;
-    if (q >= count)
+    const bool valid = q < count;
+    if (!Shared && !valid)
         return;
+    // The final partial CTA still has to participate in both barriers.
+    if (!valid)
+        q = 0;
+    using Beam = GpuCompactBeam<Max>;
+    static_assert(sizeof(Beam) % sizeof(unsigned) == 0, "unaligned beam");
+    constexpr int words = sizeof(Beam) / sizeof(unsigned);
+    __shared__ __align__(16) unsigned scratch[Shared ? Shared * words : 1];
     const auto &r = frames[i];
     const auto &g = grid[q];
     GpuReal x, y, z, u, v, w, tx, ty, tz;
@@ -82,14 +116,30 @@ __global__ void __launch_bounds__(128, 7)
         GpuReal a[8];
         // The primitive only uses cp,sp multiplied by sin(theta).
         // Pass x,y,1 to avoid a pole singularity in the particle frame.
-        const auto &beam = beams[b];
-        const bool ok = contribution(beam, x, y, z, u, v, w, tx, ty, tz, k, wave, a);
+        constexpr int stride = Shared ? Shared : 1;
+        const int slot = (b - offsets[i]) % stride;
+        if (Shared && !slot) {
+            __syncthreads();
+            const int size = min(offsets[i + 1] - b, Shared) * words;
+            const auto *src = reinterpret_cast<const unsigned char *>(beams + b);
+            for (int j = threadIdx.x; j < size; j += blockDim.x)
+                memcpy(scratch + j, src + j * sizeof(unsigned), sizeof(unsigned));
+            __syncthreads();
+        }
+        const auto &beam = Shared ? reinterpret_cast<const Beam *>(scratch)[slot] : beams[b];
+        // The packer accepts polygons only. Make this bound visible to
+        // the compiler so the unused degenerate contour fallback drops out.
+        if (Shared && beam.nVertices < 3)
+            continue;
+        const bool ok = contribution<Bounded>(beam, x, y, z, u, v, w, tx, ty, tz, k, wave, a);
         if (ok) {
 #pragma unroll
             for (int t = 0; t < 8; ++t)
                 j[t] += a[t];
         }
     }
+    if (!valid)
+        return;
 #pragma unroll
     for (int t = 0; t < 8; ++t)
         dst[(i * count + q) * 8 + t] = j[t];
@@ -174,6 +224,13 @@ int main(int argc, char **argv) try {
     // Keep an identical 32-vertex path for a batch containing any larger
     // polygon and for regression comparisons of both layouts.
     const bool forceWide = std::getenv("PO_CUDA_WIDE") != nullptr;
+    const bool stageBeams = std::getenv("PO_CUDA_GLOBAL_BEAMS") == nullptr;
+#if defined(MBS_GPU_DS_FUSED_PHASE) && defined(MBS_GPU_PO_CONTOUR)
+    const bool boundedGrid = stageBeams && !std::getenv("PO_CUDA_GENERIC_PHASE") &&
+        std::all_of(grid.begin(), grid.end(), [](const Detector &g) {
+            return fabsf(g.x) <= 1.01f && fabsf(g.y) <= 1.01f && fabsf(g.z) <= 1.01f;
+        });
+#endif
     bool compact;
     Buffer<Frame> df;
     Buffer<int> di;
@@ -248,7 +305,19 @@ int main(int argc, char **argv) try {
             const dim3 blocks((nd + 127) / 128, n);
             if (compact) {
                 db.upload(beams);
-                jones_kernel<<<blocks, 128>>>(db.p, di.p, df.p, dg.p, nd, wave, k, output.p);
+#if defined(MBS_GPU_DS_FUSED_PHASE) && defined(MBS_GPU_PO_CONTOUR)
+                if (boundedGrid && std::all_of(beams.begin(), beams.end(), bounded_beam) &&
+                    std::all_of(frames.begin(), frames.end(), [](const Frame &f) {
+                        return fabsf(f.cb) <= 1.01f && fabsf(f.sb) <= 1.01f &&
+                               fabsf(f.cg) <= 1.01f && fabsf(f.sg) <= 1.01f;
+                    }))
+                    jones_kernel<8, 16, true><<<blocks, 128>>>(db.p, di.p, df.p, dg.p, nd, wave, k, output.p);
+                else
+#endif
+                if (stageBeams)
+                    jones_kernel<8, 16><<<blocks, 128>>>(db.p, di.p, df.p, dg.p, nd, wave, k, output.p);
+                else
+                    jones_kernel<<<blocks, 128>>>(db.p, di.p, df.p, dg.p, nd, wave, k, output.p);
             } else {
                 large.upload(wide);
                 jones_kernel<<<blocks, 128>>>(large.p, di.p, df.p, dg.p, nd, wave, k, output.p);

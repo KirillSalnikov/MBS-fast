@@ -56,9 +56,10 @@ inline void pack(const PreparedBeam &b, double coordinateScale, double scale2, G
 // Reduce the high and low parts against the two words of pi/2 with
 // separate FMAs. Only the small argument of the polynomial is rounded
 // to one float. Retain the general reduction for out-of-range phases.
+template <bool Bounded>
 __device__ __forceinline__ void po_sincos(DsReal x, float *s, float *c) {
     using namespace MbsDS;
-    if (!(fabsf(x.hi) <= 1048576.f && fabsf(x.lo) <= .0625f)) {
+    if (!Bounded && !(fabsf(x.hi) <= 1048576.f && fabsf(x.lo) <= .0625f)) {
         MbsDS::sincos_float_loose(x, s, c);
         return;
     }
@@ -84,11 +85,12 @@ __device__ __forceinline__ void po_sincos(DsReal x, float *s, float *c) {
     *c = ((quadrant + 1) & 2) ? -cs : cs;
 }
 
+template <bool Bounded>
 __device__ __forceinline__ float aperture_sinc(DsReal x) {
     if (fabsf(x.hi) < 0.125f)
         return MbsDS::sinc_small(x.hi + x.lo);
     float sn, cs;
-    po_sincos(x, &sn, &cs);
+    po_sincos<Bounded>(x, &sn, &cs);
     return __fdividef(sn, x.hi + x.lo);
 }
 
@@ -110,17 +112,17 @@ __device__ __forceinline__ void add_edge(float cross, float step, float c, float
     }
 }
 
-template <int Max>
+template <bool Bounded, int Max>
 __device__ __forceinline__ bool
 po_integral(const GpuCompactBeam<Max> &b, int nv, float wr, float wi, float ir, float ii, float A, float B,
             DsReal commonPhase, bool &usedSmallPhase, float &fr, float &fi) {
     if (nv < 3)
         return false;
     if (b.contour.paired) {
-        const float ax = aperture_sinc(MbsDS::dot2(A, b.contour.mx, B, b.contour.my));
-        const float ay = aperture_sinc(MbsDS::dot2(A, b.contour.mxx, B, b.contour.myy));
+        const float ax = aperture_sinc<Bounded>(MbsDS::dot2(A, b.contour.mx, B, b.contour.my));
+        const float ay = aperture_sinc<Bounded>(MbsDS::dot2(A, b.contour.mxx, B, b.contour.myy));
         float sc, cc;
-        po_sincos(commonPhase, &sc, &cc);
+        po_sincos<Bounded>(commonPhase, &sc, &cc);
         const float val = -ii * b.contour.mxy * ax * ay;
         fr = -sc * val;
         fi = cc * val;
@@ -132,7 +134,7 @@ po_integral(const GpuCompactBeam<Max> &b, int nv, float wr, float wi, float ir, 
     const DsReal initial = MbsDS::dot2(A, x, B, y);
     float maxLocal = fabsf(initial.hi);
     float c0, s0;
-    po_sincos(MbsDS::add_loose(initial, commonPhase), &s0, &c0);
+    po_sincos<Bounded>(MbsDS::add_loose(initial, commonPhase), &s0, &c0);
     float c = c0, s = s0;
     DsReal prev = initial;
     for (int next = 1; next < nv; ++next) {
@@ -140,7 +142,7 @@ po_integral(const GpuCompactBeam<Max> &b, int nv, float wr, float wi, float ir, 
         const DsReal local = MbsDS::dot2(A, xn, B, yn);
         maxLocal = fmaxf(maxLocal, fabsf(local.hi));
         float sn, cn;
-        po_sincos(MbsDS::add_loose(local, commonPhase), &sn, &cn);
+        po_sincos<Bounded>(MbsDS::add_loose(local, commonPhase), &sn, &cn);
         // Green's theorem with q=(A,B). The outward normal along the
         // oriented edge gives B*dx-A*dy in the phased-integral convention.
         // Reuse the two-word endpoint phases in the divided difference.
@@ -177,6 +179,7 @@ po_integral(const GpuCompactBeam<Max> &b, int nv, float wr, float wi, float ir, 
 
 // The large, mixed-layout beam is also used for unscaled grids and
 // multi-size paths. Leave it on the reference evaluator.
+template <bool Bounded>
 __device__ __forceinline__ bool po_integral(const GpuBeam &,int,float,float,float,float,float,float,
                                           DsReal,bool &,float &,float &) {
     return false;
