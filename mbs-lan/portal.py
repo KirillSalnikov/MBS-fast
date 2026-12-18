@@ -807,6 +807,23 @@ def direct_matrix(host:str,job_id:str,request:Request):
                     headers={'Content-Disposition':f'attachment; filename="{spec["method"]}_{job_id}.dat"'})
 
 
+@app.get('/api/jobs/{host}/{job_id}/angles')
+def job_angles(host:str, job_id:str):
+    from job_detail import live_angles
+    row = next((r for r in queue() if r['host']==host and r['id']==job_id),None)
+    if (not row or row.get('state') != 'running' or row.get('method') in ('adda','go')
+            or not (row.get('direct') or matrices.publishable(row.get('shape')))):
+        raise HTTPException(404,'Активный расчёт физической оптики не найден.')
+    try:
+        return Response(live_angles(row),media_type='application/json',headers={'Cache-Control':'no-store'})
+    except FileNotFoundError:
+        raise HTTPException(409,'Матрица обновилась. Повторите после следующего опроса очереди.')
+    except KeyError:
+        raise HTTPException(404,'Для этой матрицы нет доступной таблицы точности по углам.')
+    except Exception:
+        raise HTTPException(503,'Не удалось прочитать угловую статистику с сервера.')
+
+
 @app.get('/api/jobs/{host}/{job_id}/detail')
 def job_history(host:str, job_id:str):
     record = next((j for j in queue() if j['id']==job_id and j['host']==host),None)

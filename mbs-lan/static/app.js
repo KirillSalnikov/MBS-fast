@@ -337,6 +337,7 @@ async function queues(){
  const panel=$('jobProgress');
  if(panel){
   const current=queue.find(j=>j.host===panel.dataset.host&&j.id===panel.dataset.job);
+  if(current)updateLiveAngles(current,inspectorSeq);
   if(current)panel.innerHTML=current.state==='running'?progressPanel(current):'<p class="hint">Статус изменился. Откройте расчёт повторно для обновления истории.</p>';
  }
 }

@@ -1,0 +1,65 @@
+"""Read one immutable FullAuto snapshot on demand. Runs on Python 3.6 nodes."""
+import csv
+import json
+
+import re
+from pathlib import Path
+
+if __name__ != '__main__':
+    from fullauto_progress import _accuracy_path, _live_json
+
+
+def sample_count(folder):
+    # Use only the replicas attached to this publication, never the active round.
+    path = folder / 'integral_replicas.tsv'
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024:
+        return None
+    with path.open(encoding='utf-8') as f:
+        ids = [row.get('seed') for row in csv.DictReader(f, delimiter='\t')]
+    if ids and all(s and s.isdigit() for s in ids) and len(ids) == len(set(ids)):
+        return len(ids)
+
+
+def live_points(output, direct, published, number):
+    if direct:
+        output = output / 'result'
+    elif not (output / 'fullauto_status.json').is_file():
+        output = output / 'work'
+    marker, stamp = _live_json(output / 'intermediate_current.json')
+    if stamp != published or marker.get('round') != number:
+        return {'changed': True}
+    path = _accuracy_path(output, marker)
+    if (path is None or path.resolve() != path or not path.is_file()
+            or path.stat().st_size > 24 * 1024 * 1024):
+        return None
+    points = []
+    with path.open(encoding='utf-8', newline='') as f:
+        rows = csv.DictReader(f)
+        fields = rows.fieldnames or []
+        ratios = [k for k in fields if re.fullmatch('estimated95_M[1-4][1-4]_over_M11', k)]
+        levels = [k for k in fields if re.fullmatch(r'N_level\d+(_per_seed)?|N_per_seed', k)]
+        if len(levels) > 16 or 'estimated95_M11_scaled_M11' not in fields:
+            return None
+        for row in rows:
+            theta = float(row['theta_deg'])
+            width = float(row['estimated95_M11_scaled_M11'])
+            if not 0 <= theta <= 180 or len(points) >= 32000 or not 0 <= width < 1e99:
+                return None
+            point = dict(theta=theta, error=width,
+                         kind={'1':'support', '0':'guard'}.get(row.get('is_support'), 'computed'))
+            if width >= 1:
+                flagged = [k[12:15] for k in ratios if float(row[k]) >= 1e99]
+                if flagged:
+                    point['unresolved'] = flagged
+            if levels:
+                counts = [int(row[k]) for k in levels]
+                if not all(0 <= n < 2**40 for n in counts):
+                    return None
+                point['per_seed'] = counts
+            if row.get('phi_points'):
+                point['phi'] = int(row['phi_points'])
+            points.append(point)
+    if not points:
+        return None
+    points.sort(key=lambda p: p['theta'])
+    return dict(points=points, seeds=sample_count(path.parent), published=stamp, round=number)

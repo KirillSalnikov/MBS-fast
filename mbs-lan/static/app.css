@@ -226,3 +226,7 @@ aside{overflow-y:auto}
  .liveGrid strong{font-size:.92rem;overflow-wrap:anywhere}
  .liveProgress small{font-size:.77rem}
 }
+#liveAngles{margin:0 0 16px}
+#liveAngles [data-load]{max-width:100%;white-space:normal}
+#liveAngles [role=status]{display:inline-block;margin:.4rem .6rem;color:#59677d;font-size:.86rem}
+.historyAngles .angleNote{display:block;line-height:1.55;margin-top:8px;color:#516078}

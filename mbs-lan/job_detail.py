@@ -1,6 +1,7 @@
 """Bounded on-demand reads of one native campaign job and its published integral table."""
 from collections import OrderedDict
 from concurrent.futures import Future
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
@@ -57,3 +58,30 @@ def get_detail(host, job_id, publication_path=None, *, stored_output=None):
     finally:
         with _LOCK:
             _PENDING.pop(key, None)
+
+
+def live_angles(row):
+    """The queue supplies the output path and timestamp. Clients only select a job."""
+    live = row.get('live') or {}
+    path = Path(row.get('output') or '')
+    if (row['host'] not in HOSTS or not path.is_absolute() or '..' in path.parts
+            or not live.get('published') or type(live.get('matrix_round')) is not int):
+        raise KeyError('no published matrix')
+    return _snapshot_angles(row['host'], str(path), bool(row.get('direct')),
+                            live['published'], live['matrix_round'])
+
+
+@lru_cache(maxsize=8)
+def _snapshot_angles(host, path, direct, stamp, number):
+    source = '\n'.join(Path(__file__).with_name(k).read_text()
+                       for k in ('fullauto_progress.py','live_angles_remote.py'))
+    args = repr((direct, stamp, number))
+    code = source + '\nprint(json.dumps(live_points(Path(%r), *%s), allow_nan=False, separators=(",",":")))' % (path, args)
+    raw = run_remote(host, code, timeout=18)
+    if len(raw) > 8 * 1024 * 1024:
+        raise ValueError('Snapshot too large')
+    if raw.strip() == 'null':
+        raise KeyError('no angle table')
+    if raw.strip() == '{"changed":true}':
+        raise FileNotFoundError('newer round')
+    return raw

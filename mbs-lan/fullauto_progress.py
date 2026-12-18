@@ -27,19 +27,25 @@ def _live_json(path):
     return {}, None
 
 
-def _ratio_angles(output, marker, cached):
-    """Count only rows with both an unresolved M11 denominator and a flagged ratio."""
+def _accuracy_path(output, marker):
     folder = Path(str(marker.get('snapshot_folder', '')))
     if (folder.parent not in (output/'public_snapshots', output/'round_snapshots')
             or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', folder.name)):
         return None
-    path = folder / 'parameters_accuracy.csv'
+    return folder / 'parameters_accuracy.csv'
+
+
+def _ratio_angles(output, marker, cached):
+    """Count only rows with both an unresolved M11 denominator and a flagged ratio."""
+    path = _accuracy_path(output, marker)
+    if path is None:
+        return None
     try:
         if (path.resolve() != path or not path.is_file() or path.stat().st_size > 24 * 1024 * 1024):
             return None
         with path.open(encoding='utf-8', newline='') as f:
             st = os.fstat(f.fileno())
-            key = [folder.name, marker['round'], st.st_mtime_ns, st.st_size]
+            key = [path.parent.name, marker['round'], st.st_mtime_ns, st.st_size]
             if cached and cached.get('key') == key:
                 return cached
             rows = csv.reader(f)
