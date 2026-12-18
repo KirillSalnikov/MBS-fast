@@ -32,3 +32,22 @@ test('round comparison hides invalid bounds and skips their deltas',()=>{
  const after=context.assemblyMetric('Ошибка',2,1e102,'%');
  assert.match(after,/2%/);assert.doesNotMatch(after,/e\+|00000/);
 });
+test('live progress distinguishes calibration, an older matrix and an unresolved interval',()=>{
+ Object.assign(context,{esc:String,clock:String,dateTime:String,duration:String});
+ const j={state:'running',target_percent:4,live:{phase:'calibrating',updated:50,depth_passed:false,
+   reference_failed:true,reference_depth:28,comparison_depth:30,reference_upper95:.1233,budget:.01},n:28};
+ assert.match(queueAccuracy(j),/калибровка/);
+ assert.match(context.progressPanel(j),/12.33% при допуске на глубину 1%/);
+ assert(context.needsEstimate(j));
+ j.live={matrix_round:5,round:6,matrix_error:1.2};
+ assert.match(queueAccuracy(j),/Матрица раунда 5 · 120%/);
+ j.error=1e100;
+ j.live.angles={count:42,total:3231,theta:166,peak:1.62};
+ const panel=context.progressPanel(j);
+ assert.match(panel,/раунд 6/);
+ assert.match(panel,/матрице раунда 5/);
+ assert.match(panel,/42 из 3231/);
+ assert.match(panel,/162% при θ = 166/);
+ assert(!context.needsEstimate({state:'running',method:'adda'}));
+ assert(!context.needsEstimate({...j,error:1.2}));
+});

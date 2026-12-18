@@ -394,6 +394,8 @@ def queue():
                         command=shlex.join(spec['argv']),started=progress.get('start'),can_stop=False,
                         elapsed_seconds=progress.get('elapsed'),round=progress.get('round'),seen=r['updated'],
                         online=bool(progress.get('elapsed') is not None and r['next_try']<=time.time()))
+            if info['state']=='running' and progress.get('live'):
+                info.update({k:progress.get(k) for k in ('live','error','phase','phi','counts')})
             if info['state'] in ('converged','failed','incomplete'):info['finished']=r['updated']
         if r['state']=='cancelled' and info['state'] in WAITING_STATES:
             info['state']='cancelled'
@@ -813,6 +815,9 @@ def job_history(host:str, job_id:str):
                  finished=record.get('finished'),elapsed_seconds=record.get('elapsed_seconds'),
                  parameters={},events=[],integrals={},log_paths=[])
     basic.update(queue_output=record.get('output'), binary_path=record.get('binary_path'), planned_binary=record.get('planned_binary'))
+    if record['state']=='running':
+        basic['progress']={k:record.get(k) for k in ('live','state','phase','error','target_percent',
+                              'round','n','depth_selection_fallback','online','seen','method','acceptance')}
     if record.get('direct'):
         root=record['output']
         basic.update(parameters=dict(method=record['method'],threads=record['threads'],command=record['command']),

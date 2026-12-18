@@ -11,7 +11,7 @@ from settings import SERVERS
 from ssh_transport import remote, root
 HOSTS = tuple(SERVERS)
 probe = '\n'.join((HERE/f).read_text() for f in (
-    'gpu_health.py', 'windows_engine.py', 'lifecycle.py', 'monitor_remote.py'))
+    'gpu_health.py', 'windows_engine.py', 'lifecycle.py', 'fullauto_progress.py', 'monitor_remote.py'))
 
 
 class Monitor:
@@ -33,12 +33,14 @@ class Monitor:
             with self.lock:
                 cached = {j['id']: j['acceptance'] for j in self.data.get(host, {}).get('jobs', [])
                           if j.get('acceptance', {}).get('cache_key')}
+                angles = {j['id']: j['live']['angles'] for j in self.data.get(host, {}).get('jobs', [])
+                          if j.get('live', {}).get('angles')}
             code = probe.replace('CAMPAIGN_ROOT', root(host)).replace('EXPECTED_HOST', repr(host))
             node = SERVERS[host]
             if node.get("standalone"):
                 args=(host,node["cpu_binary"],node["adda_binary"],node["pip_binary"])
                 code="expected,binary,adda,pip="+repr(args)+"\n"+(HERE/'node_probe.py').read_text()
-            data = json.loads(remote(host, 'cached_acceptance = ' + repr(cached) + '\n' + code, 18))
+            data = json.loads(remote(host, 'cached_acceptance, cached_angles = ' + repr((cached, angles)) + '\n' + code, 18))
             data.update(online=True, last_good=time.time())
         except Exception:
             data = dict(self.data.get(host, {}), online=False)

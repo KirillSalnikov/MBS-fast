@@ -94,14 +94,15 @@ jobs = []
 for name, rec in s.get('jobs', {}).items():
     meta = manifest.get(name, {})
     a = rec.get('fullauto') or {}
+    native_status = {}
     # Some scheduler versions retain accuracy but omit the depth decision.
     if rec.get('output') and (rec.get('state') in ('running','stopped') or
             (name.startswith('lan_') and rec.get('state') in ('converged','incomplete'))):
         path = Path(rec['output']) / 'fullauto_status.json'
         if not path.is_file():
             path = path.parent / 'work' / path.name
-        native_status = read(path)
-        if isinstance(native_status,dict):
+        native_status, _ = _live_json(path)
+        if native_status:
             a = dict(a)
             for key in ('target_depth','depth_selection_fallback','automatic_depth','final_checks'):
                 if key in native_status:
@@ -114,6 +115,14 @@ for name, rec in s.get('jobs', {}).items():
                error=a.get('combined_error95'), n=a.get('target_depth'), phi=a.get('phi'),
                round=a.get('round'), rows=a.get('evaluated_theta'), counts=a.get('counts_per_seed'),
                phase=a.get('status'), error_time=rec.get('accuracy_updated_unix'))
+    if rec.get('state') == 'running' and rec.get('output') and native_status:
+        row['live'] = fullauto_live(path.parent, native_status, cached_angles.get(name))
+        # Prefer the same controller file used for the diagnosis to the scheduler's
+        # cached summary, which can still describe a previous round.
+        for dst, src in [('error','combined_error95'),('phase','status'),('round','round'),
+                         ('counts','counts_per_seed'),('phi','phi'),('rows','evaluated_theta')]:
+            if src in native_status:
+                row[dst] = native_status[src]
     if s.get('lan_lifecycle_version'):
         if rec.get('state') in ('running','stopped'):
             saved = checkpoint(rec)

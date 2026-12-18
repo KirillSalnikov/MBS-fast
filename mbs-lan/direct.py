@@ -9,12 +9,12 @@ import particles
 import ssh_transport
 from settings import HERE, SERVERS, campaign, data_path
 
-REMOTE=(HERE/'direct_remote.py').read_text()
+REMOTE=(HERE/'fullauto_progress.py').read_text()+'\n'+(HERE/'direct_remote.py').read_text()
 WORKER=(HERE/'direct_worker.py').read_text()
 
 
-def execute(host,root,p=None):
-    task=dict(root=str(root),node=host if SERVERS[host].get('standalone') else None,campaign=campaign(host))
+def execute(host,root,p=None,cached_angles=None):
+    task=dict(root=str(root),cached_angles=cached_angles,node=host if SERVERS[host].get('standalone') else None,campaign=campaign(host))
     data=b''
     if p:
         run=task['run']=p['_direct']
@@ -52,10 +52,11 @@ def tick(host,connect):
     delay=0
     progress=row["cpu_progress"]
     try:
-        res=execute(host,root,json.loads(row['params']) if launching else None)
+        cached=(json.loads(progress or '{}').get('live') or {}).get('angles')
+        res=execute(host,root,json.loads(row['params']) if launching else None,cached)
         state,detail=res['state'],res['detail']
         progress=json.dumps({key:res.get(key) for key in ('start','elapsed','round','target_depth',
-                            'automatic_depth','depth_selection_fallback','final_checks')})
+                            'automatic_depth','depth_selection_fallback','final_checks','live','error','phase','phi','counts')})
     except (ValueError,FileNotFoundError) as e:
         state,detail='failed',str(e)
     except Exception:

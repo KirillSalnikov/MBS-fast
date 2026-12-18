@@ -24,6 +24,10 @@ def main():
                     return dict(state='failed',detail='Процесс завершился вне очереди. Проверьте stdout.log.')
         try:
             native=json.loads((root/'result'/'fullauto_status.json').read_text())
+            if r['state']=='running':
+                r.update(live=fullauto_live(root/'result',native,task.get('cached_angles')),
+                         error=native.get('combined_error95'),phase=native.get('status'),
+                         phi=native.get('phi'),counts=native.get('counts_per_seed'),round=native.get('round'))
             for key in ('target_depth','depth_selection_fallback','automatic_depth','final_checks'):
                 if key in native:
                     r[key]=native[key]
@@ -33,9 +37,7 @@ def main():
         if progress.exists():
             try:
                 phase=json.loads(progress.read_text())
-                r['round']=phase.get('round')
-                if r['state']=='running':
-                    r['detail']+=' · '+str(phase.get('phase',''))+' · блоков за этап '+str(phase.get('phase_native_blocks_committed',0))
+                r['round']=phase.get('round',r.get('round'))
             except (OSError,ValueError):
                 pass
         r['elapsed']=max(0,(time.time() if r['state']=='running' else r['updated'])-r['start'])
