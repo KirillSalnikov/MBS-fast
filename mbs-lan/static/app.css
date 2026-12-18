@@ -230,3 +230,9 @@ aside{overflow-y:auto}
 #liveAngles [data-load]{max-width:100%;white-space:normal}
 #liveAngles [role=status]{display:inline-block;margin:.4rem .6rem;color:#59677d;font-size:.86rem}
 .historyAngles .angleNote{display:block;line-height:1.55;margin-top:8px;color:#516078}
+.roundChanges{margin:12px 0;padding:11px 12px;border-radius:9px;background:#f2f5fb;color:#334260;font-variant-numeric:tabular-nums}
+.roundChanges small{display:block;color:#546782;margin:.3rem 0 .5rem}
+.roundChanges>div{display:flex;flex-wrap:wrap;gap:6px}
+.roundChanges button.secondary{padding:6px 9px;margin:0;font:inherit;width:auto;white-space:normal;min-height:0;background:#fff}
+.roundChanges button b{margin-left:4px}
+.roundChanges button.secondary[aria-pressed=true]{background:#354a85;color:white}

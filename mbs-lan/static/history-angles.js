@@ -1,5 +1,18 @@
 'use strict';
 
+function roundChanges(points){
+ const shared=points.filter(p=>p.previous);
+ const flagged=shared.filter(p=>p.previous[3]);
+ const still=flagged.filter(p=>p.unresolved?.length);
+ return {
+   increased:['N без повторов выросло', shared.filter(p=>p.n>p.previous[1])],
+   gained:['Появилась оценка Mij/M11', flagged.filter(p=>!p.unresolved?.length)],
+   pending:['Без оценки, N выросло', still.filter(p=>p.n>p.previous[1])],
+   unchanged:['Без оценки, N прежнее', still.filter(p=>p.n===p.previous[1])],
+   lost:['Пропала оценка Mij/M11', shared.filter(p=>!p.previous[3]&&p.unresolved?.length)]
+ };
+}
+
 async function showHistoryAngles(root,row,d,seq,snapshot=null){
  const current=()=>seq===inspectorSeq&&dialog.open&&root.isConnected;
  const types={support:['Опорные','#087c78'],guard:['Контрольные','#8595b9'],interpolated:['Только интерполяция','#bd92ca'],
@@ -20,6 +33,8 @@ async function showHistoryAngles(root,row,d,seq,snapshot=null){
      p.pct=estimatePoint(err,true);
    }
    const unresolved=points.filter(p=>p.unresolved?.length);
+   const comparison=snapshot?.comparison;
+   const changes=comparison?roundChanges(points):{};
    const measures={};
    if(snapshot)measures.pct='Неопределённость M11 (95%), %';
    if(width){
@@ -43,6 +58,19 @@ async function showHistoryAngles(root,row,d,seq,snapshot=null){
      const n=seeds?'Показаны суммы по всем наборам ('+fmt(seeds,0)+').':'Число наборов неизвестно. Показаны ориентации на один набор.';
      el('.angleBar').insertAdjacentHTML('afterend','<small class="angleNote">Матрица раунда '+fmt(snapshot.round,0)+' · '+esc(dateTime(snapshot.published))+
        '. Только рассчитанные углы. '+n+' Для N без повторов берётся максимум по уровням, для N по всем уровням — сумма.</small>');
+     if(comparison){
+       const groups=Object.entries(changes).filter(([,v])=>v[1].length);
+       const buttons=groups.map(([key,[label,items]])=>'<button type="button" class="secondary" data-change="'+key+'">'+label+' <b>'+fmt(items.length,0)+'</b></button>').join('');
+       el('.angleNote').insertAdjacentHTML('afterend','<section class="roundChanges"><strong>Раунды '+fmt(comparison.round,0)+' → '+fmt(snapshot.round,0)+'</strong> · '+fmt(comparison.common,0)+' общих углов'+
+         (comparison.common===points.length&&comparison.total===points.length?'':' из '+fmt(comparison.total,0)+' и '+fmt(points.length,0))+
+         '<small>Сравнение по совпадающим θ. N без повторов. Группы могут пересекаться.</small><div>'+buttons+'</div></section>');
+       el('.roundChanges').onclick=e=>{
+         const button=e.target.closest('[data-change]');
+         if(!button)return;
+         type.value=type.value===button.dataset.change?'all':button.dataset.change;
+         limits=full;draw();
+       };
+     }
      if(unresolved.length)type.innerHTML=option('unresolved','Без оценки Mij/M11');
    }
    if(row.method==='go'&&measures.m11)metric.value='m11';
@@ -91,9 +119,17 @@ async function showHistoryAngles(root,row,d,seq,snapshot=null){
      type.innerHTML=option('all',isN?'Все рассчитанные':'Все углы')+kinds.map(k=>option(k,types[k][0])).join('');
      const missing=eligible.filter(p=>p.unresolved?.length);
      if(missing.length)type.insertAdjacentHTML('beforeend',option('unresolved','Без оценки Mij/M11 · '+ints.format(missing.length)));
-     if(kinds.includes(old)||(old==='unresolved'&&missing.length))type.value=old;
-     type.hidden=kinds.length<=1&&!missing.length;
-     data=type.value==='unresolved'?missing:eligible.filter(p=>type.value==='all'||type.value===p.kind);
+     const subsets={unresolved:missing};
+     for(const [key,[label,items]] of Object.entries(changes)){
+       const group=items.filter(p=>p[m]!=null);
+       if(!group.length)continue;
+       subsets[key]=group;
+       type.insertAdjacentHTML('beforeend',option(key,label+' · '+ints.format(group.length)));
+     }
+     if(kinds.includes(old)||subsets[old]?.length)type.value=old;
+     type.hidden=kinds.length<=1&&!missing.length&&Object.keys(subsets).length===1;
+     data=subsets[type.value]||eligible.filter(p=>type.value==='all'||type.value===p.kind);
+     for(const b of root.querySelectorAll('[data-change]'))b.setAttribute('aria-pressed',String(type.value===b.dataset.change));
      if(snapshot)el('[data-csv]').textContent='↓ CSV · '+ints.format(data.length);
      const sorted=data.map(p=>p[m]).sort((a,b)=>a-b),max=sorted.at(-1),min=sorted[0];
      const ids=[];
@@ -106,6 +142,7 @@ async function showHistoryAngles(root,row,d,seq,snapshot=null){
          marker:{color,size:peak?9:5,opacity:peak?1:.8},hovertemplate:'<b>θ = %{x:.7f}°</b><br>%{text}<extra></extra>',
          text:rows.map(p=>[types[p.kind][0],p.n!=null?'N без повторов '+ints.format(p.n):'',p.phi!=null?'Азимуты φ '+ints.format(p.phi):'',
            p.sum!=null&&width>1?'N по уровням '+ints.format(p.sum):'',p.m11!=null?'M11 '+scientific.format(p.m11):'',p.s11!=null?'S11 '+scientific.format(p.s11):'',
+           p.previous?'Раунд '+comparison.round+' · N '+ints.format(p.previous[1])+' · M11 (95%) '+pct.format(100*p.previous[0])+' %':'',
            p.unresolved?.length?'Нет оценки Mij/M11':'',
            p.pct!=null?(snapshot?'M11 · 95% · ':statistical?'Стат. 95 % · ':'Ошибка ')+pct.format(p.pct)+' %':''].filter(Boolean).join('<br>'))});
      }
@@ -158,10 +195,10 @@ async function showHistoryAngles(root,row,d,seq,snapshot=null){
        }
        const top=data.map((p,i)=>i).sort((a,b)=>data[b].pct-data[a].pct).slice(0,100);
        detail.querySelector('summary').textContent='Углы по убыванию неопределённости M11 · '+ints.format(top.length)+' из '+ints.format(data.length);
-       detail.querySelector('.scrolltable').innerHTML='<table class="runAngleTable"><thead><tr><th>Угол θ</th><th>M11 · 95%</th><th>N без повторов</th><th>N по уровням</th><th>φ</th><th>Без оценки Mij/M11</th></tr></thead><tbody>'+
+       detail.querySelector('.scrolltable').innerHTML='<table class="runAngleTable"><thead><tr><th>Угол θ</th><th>M11 · 95%</th><th>N без повторов</th>'+(comparison?'<th>M11 · 95% ранее</th><th>N ранее</th>':'')+'<th>N по уровням</th><th>φ</th><th>Без оценки Mij/M11</th></tr></thead><tbody>'+
          top.map(i=>{
            const p=data[i];
-           return '<tr><td><button class="jobLink" data-pick="'+i+'">'+deg(p.theta)+'</button></td><td>'+display(p.pct,'pct')+'</td><td>'+fmt(p.n,0)+'</td><td>'+fmt(p.sum,0)+'</td><td>'+fmt(p.phi,0)+'</td><td>'+fmt(p.unresolved?.length||0,0)+'</td></tr>';
+           return '<tr><td><button class="jobLink" data-pick="'+i+'">'+deg(p.theta)+'</button></td><td>'+display(p.pct,'pct')+'</td><td>'+fmt(p.n,0)+'</td>'+(comparison?'<td>'+(p.previous?display(p.previous[0]*100,'pct'):'—')+'</td><td>'+fmt(p.previous?.[1],0)+'</td>':'')+'<td>'+fmt(p.sum,0)+'</td><td>'+fmt(p.phi,0)+'</td><td>'+fmt(p.unresolved?.length||0,0)+'</td></tr>';
          }).join('')+'</tbody></table>';
      }
    }
@@ -180,7 +217,12 @@ async function showHistoryAngles(root,row,d,seq,snapshot=null){
      if(snapshot){
        headers.splice(2,2,'M11_relative95_pct','unresolved_numerators','round');
      }
-     const lines=snapshot?data.map(p=>[p.theta,p.kind,p.pct,(p.unresolved||[]).join('|'),snapshot.round,p.n,p.sum,p.phi,seeds,...(p.levels||Array(width).fill(null))].join(',')):points.map(p=>[p.theta,p.kind,p.m11??p.s11,p.pct,p.n,p.sum,p.phi,seeds,...(p.levels||Array(width).fill(null))].join(','));
+     if(comparison)headers.push('previous_round','previous_M11_relative95_pct','previous_N_distinct','previous_N_sum','previous_unresolved');
+     const lines=snapshot?data.map(p=>{
+       const values=[p.theta,p.kind,p.pct,(p.unresolved||[]).join('|'),snapshot.round,p.n,p.sum,p.phi,seeds,...(p.levels||Array(width).fill(null))];
+       if(comparison)values.push(...(p.previous?[comparison.round,p.previous[0]*100,p.previous[1],p.previous[2],Number(p.previous[3])]:Array(5).fill(null)));
+       return values.join(',');
+     }):points.map(p=>[p.theta,p.kind,p.m11??p.s11,p.pct,p.n,p.sum,p.phi,seeds,...(p.levels||Array(width).fill(null))].join(','));
      const link=document.createElement('a');
      link.href=URL.createObjectURL(new Blob([[headers.join(','),...lines].join('\r\n')],{type:'text/csv;charset=utf-8'}));
      link.download='angles_'+row.key+(snapshot?'_round'+snapshot.round+'_'+type.value:'')+'.csv';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000);
