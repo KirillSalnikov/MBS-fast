@@ -131,6 +131,8 @@ def calculate(
         diffraction=stats["diffraction"],
         outgoing_eps=getattr(a, "outgoing_eps", None),
     )
+    if stats["diffraction"] == "fresnel-paired":
+        stats["pair_order"] = a.lout
     if "detectors" in t:
         stats.update(detectors=t["detectors"], outgoing_eps=t["outgoing_epsilon"])
     stats.update(build_seconds=t, T_bytes=sum(v.nbytes for v in b.values()))
@@ -164,7 +166,7 @@ def calculate(
                     wavelength=wavelength,
                     aspect=aspect,
                     shape=shape,
-                    diffraction=stats["diffraction"],
+                    diffraction=stats["diffraction"], pair_order=stats.get("pair_order"),
                 ),
                 wavelength=wavelength,
             ),
@@ -179,7 +181,7 @@ def calculate(
             wavelength=wavelength,
             aspect=aspect,
             shape=shape,
-            diffraction=stats["diffraction"],
+            diffraction=stats["diffraction"], pair_order=stats.get("pair_order"),
         )
         stats["reference_seconds"] = time.perf_counter() - start
         stats["reference_count"] = 8 * (2**a.qmc_power)

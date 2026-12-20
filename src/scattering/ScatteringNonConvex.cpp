@@ -2989,7 +2989,16 @@ bool ScatteringNonConvex::SetOpticalBeamParams(const Facet &facet, const Beam &i
                 {
                     const int id = static_cast<int>(&facet - m_facets);
                     if (id >= 6 && id < 12)
+                    {
+                        // incBeam above is optical data only. Its TIR aperture
+                        // must retain the parent track for reverse path pairing.
+                        if (capture->pair_paths)
+                        {
+                            incBeam.CopyTrack(incidentBeam);
+                            incBeam.nActs = incidentBeam.nActs;
+                        }
                         capture->reflect(incBeam, inBeam, normal, id, &facet);
+                    }
                 }
 #endif
                 splitting.ComputeCRBeamParams(normal, incBeam, inBeam);

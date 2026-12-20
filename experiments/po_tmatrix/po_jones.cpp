@@ -32,6 +32,10 @@ static bool keepFragments = false;
 static bool edgePower = false;
 #endif
 using Row = std::array<double, 8>;
+#ifdef PO_FRESNEL
+#include "path_pairs.h"
+static int pairOrder = 0;
+#endif
 struct Detector {
     double x, y, z, fx, fy, fz;
 };
@@ -47,9 +51,13 @@ class Field : public HandlerPO {
 #ifdef PO_INTERIOR
     po_volume::Capture volume;
 #endif
-    Row evaluate(const PreparedOrientation &o, const Point3d &d, const Point3d &f) const {
-        Row j = {};
+    template<bool Split = false>
+    Row evaluate(const PreparedOrientation &o, const Point3d &d, const Point3d &f,
+                 std::vector<Row> *split = nullptr) const {
+        Row total = {};
+        if (Split) split->assign(o.beams.size(), Row{});
         for (const auto &b : o.beams) {
+            Row &j = Split ? (*split)[&b-o.beams.data()] : total;
             const auto &e = b.edgeData;
             if (!e.valid) {
                 auto a = ApplyPreparedFallback(b, d, f);
@@ -89,7 +97,7 @@ class Field : public HandlerPO {
                     j[2 * v + p + 1] += imag(q) * x + real(q) * y;
                 }
         }
-        return j;
+        return total;
     }
 };
 
@@ -104,6 +112,9 @@ struct Worker {
     std::vector<unsigned char> shapes;
     bool use_simd = false;
     const bool matched;
+#ifdef PO_FRESNEL
+    Row difference = {};
+#endif
 
     Worker(int argc, char **argv)
         : particle(po_particle::create(argc, argv, 6)),
@@ -126,10 +137,18 @@ struct Worker {
 #endif
         tracer.SetHandler(&field);
 #ifdef PO_FRESNEL
+        if (pairOrder) {
+            if (std::atoi(argv[5]) > 30 || (particle->nFacets != 8 && particle->nFacets != 18) ||
+                (argc > 7 && (argc < 14 || std::strcmp(argv[12], "--particle") ||
+                              (std::atof(argv[13]) != 1. && std::atof(argv[13]) != 10.))))
+                throw std::invalid_argument("Backward pairing needs type 1 or 10, depth 1..30");
+            tracer.m_scattering->SetTrackIdsRequired(true);
+        }
         if (edgePower && argc > 7 &&
             (argc < 14 || std::strcmp(argv[12], "--particle") || (std::atof(argv[13]) != 1. && std::atof(argv[13]) != 10.)))
             throw std::invalid_argument("Edge power requires particle type 1 or 10");
         field.volume.edge_power = edgePower;
+        field.volume.pair_paths = pairOrder > 0;
         tracer.m_scattering->SetSurfaceShadow(true);
 #endif
     }
@@ -172,6 +191,14 @@ struct Worker {
         field.PrepareBeams(rays, 1., o);
 #ifdef PO_INTERIOR
         po_volume::prepare(field.volume,o);
+#endif
+#ifdef PO_FRESNEL
+        if (pairOrder) {
+            // Recover each Jones component *before* squaring, in fixed transverse axes.
+            std::vector<Row> pieces;
+            field.evaluate<true>(o, Point3d(0.,0.,1.), Point3d(0.,-1.,0.), &pieces);
+            difference = pathpair::correction(rays, field.volume.exterior, particle->nFacets, pieces);
+        }
 #endif
         if (report)
             std::fprintf(stderr, "%zu %zu\n", rays.size(), o.beams.size());
@@ -328,6 +355,15 @@ struct Worker {
             auto &g = grid[q];
             output[q] = field.evaluate(o, rot(g.x, g.y, g.z), rot(g.fx, g.fy, g.fz));
         }
+#ifdef PO_FRESNEL
+        if (pairOrder) {
+#pragma omp parallel for schedule(static) if (parallel && points >= 512)
+            for (int i = 0; i < int(points); ++i) {
+                const auto &g = grid[i];
+                pathpair::apply(output[i], difference, pairOrder, rot(g.x,g.y,g.z), rot(g.fx,g.fy,g.fz));
+            }
+        }
+#endif
     }
 };
 
@@ -474,6 +510,16 @@ int main(int argc, char **argv) try {
     if (argc > 1 && !std::strcmp(argv[1], "--facets"))
         return writeFacets(argc - 1, argv + 1);
 #ifdef PO_FRESNEL
+    if (argc > 1 && !std::strcmp(argv[1], "--pair-order")) {
+        if (argc < 3) return 2;
+        char *end = nullptr;
+        const long order = std::strtol(argv[2], &end, 10);
+        if (!end || *end || order < 1 || order > 65536) return 2;
+        pairOrder = int(order);
+        edgePower = true;
+        argc -= 2;
+        argv += 2;
+    }
     if (argc > 1 && !std::strcmp(argv[1], "--edge-power")) {
         edgePower = true;
         --argc;

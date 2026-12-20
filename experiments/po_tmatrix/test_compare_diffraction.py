@@ -28,7 +28,7 @@ class SurveyTest(unittest.TestCase):
         a = SimpleNamespace(ka=5., depth=3, power=4, ri=(1.3116, 0), wavelength_um=.532)
         th = np.r_[0., 4.5, 68., 150., 179.1, 180.]
         for shape in (Shape(), Shape((10, 1, .7, 48.81407483429036))):
-            for law in ("surface", "surface-strict", "volume", "fresnel-tir", "fresnel-edge"):
+            for law in ("surface", "surface-strict", "volume", "fresnel-tir", "fresnel-edge", "fresnel-paired"):
                 actual = scramble(a, shape, law, th, 707)
                 ref = direct_average(a.ka, a.depth, a.power, reps=1, angles=th,
                                      shape=shape, diffraction=law)[0]

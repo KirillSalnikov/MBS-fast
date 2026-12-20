@@ -94,7 +94,7 @@ class InteriorTests(unittest.TestCase):
             detectors(np.pi - u, v),
         ]
         for shape in (Shape(), HOLLOW):
-            for law in (*LAWS, "surface-strict", "fresnel-edge"):
+            for law in (*LAWS, "surface-strict", "fresnel-edge", "fresnel-paired"):
                 with self.subTest(law=law, shape=shape):
                     a = sample(10, 6, inc, grid, shape=shape, diffraction=law).copy()
                     with patch.dict(os.environ, {"PO_CPU_SCALAR": "1"}):
@@ -135,7 +135,7 @@ class InteriorTests(unittest.TestCase):
 
     def test_cli(self):
         with tempfile.TemporaryDirectory() as td:
-            for law in (*LAWS, "fresnel-edge"):
+            for law in (*LAWS, "fresnel-edge", "fresnel-paired"):
                 d = Path(td) / law
                 cmd = [
                     sys.executable,
@@ -170,6 +170,8 @@ class InteriorTests(unittest.TestCase):
                 run = json.loads((d / "run.json").read_text())
                 self.assertEqual(dry["detectors"], run["detectors"])
                 self.assertEqual(law, run["diffraction"])
+                if law == "fresnel-paired":
+                    self.assertEqual(run["pair_order"], 6)
                 self.assertTrue((d / "T.npz").is_file() and (d / "mueller.csv").is_file())
                 bad = subprocess.run([*cmd, "--backend", "cuda", "--dry-run"], capture_output=True)
                 self.assertEqual(bad.returncode, 2)

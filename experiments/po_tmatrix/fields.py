@@ -36,19 +36,20 @@ def detectors(t, p):
 WORKERS = {
     "surface": "po_jones", "surface-strict": "po_jones",
     "volume": "po_volume", "fresnel-tir": "po_fresnel",
-    "fresnel-edge": "po_fresnel",
+    "fresnel-edge": "po_fresnel", "fresnel-paired": "po_fresnel",
 }
 
 
 def _command(
     ka, depth, index, wavelength, beam_importance, aspect=DEFAULT_ASPECT, shape=DEFAULT_SHAPE,
     diffraction="surface",
+    pair_order=None,
 ):
     if diffraction not in WORKERS:
         raise ValueError("Unknown diffraction formula")
     if diffraction == "surface-strict" and shape.kind not in (1, 10):
         raise ValueError("surface-strict requires type 1 or 10")
-    if diffraction in ("volume", "fresnel-tir", "fresnel-edge") and (
+    if diffraction in ("volume", "fresnel-tir", "fresnel-edge", "fresnel-paired") and (
         not (np.isfinite(index) and index >= 1) or shape.kappa or depth < 1 or beam_importance or shape.kind not in (1, 10)
     ):
         raise ValueError("Internal diffraction requires kind 1 or 10, real n >= 1, depth >= 1 and no cutoff")
@@ -62,6 +63,18 @@ def _command(
         cmd.insert(1, "--keep-fragments")
     if diffraction == "fresnel-edge":
         cmd.insert(1, "--edge-power")
+    if diffraction == "fresnel-paired":
+        if shape.kind not in (1, 10) or depth > 30:
+            raise ValueError("Backward pairing requires type 1 or 10, depth 1..30")
+        if pair_order is None:
+            # Direct surveys use the circumscribed sphere. A T projection passes Lout.
+            from outgrid import radii
+            pair_order = int(np.ceil(radii(ka, shape, aspect, True)[0]))
+        if not isinstance(pair_order, (int, np.integer)) or not 1 <= pair_order <= 65536:
+            raise ValueError("pair_order must be a positive integer in 1..65536")
+        cmd[1:1] = ["--pair-order", str(int(pair_order))]
+    elif pair_order is not None:
+        raise ValueError("pair_order requires fresnel-paired")
     shape.extend(cmd, ka, beam_importance)
     return cmd
 
@@ -139,10 +152,11 @@ def mapped_fields(
     aspect=DEFAULT_ASPECT,
     shape=DEFAULT_SHAPE,
     diffraction="surface",
+    pair_order=None,
 ):
     if len(inc) * len(grid) < MIN_MAPPED_PAIRS or batch == 1:
         return None
-    return _mapped(_command(ka, depth, index, wavelength, 0, aspect, shape, diffraction), inc, grid, batch)
+    return _mapped(_command(ka, depth, index, wavelength, 0, aspect, shape, diffraction, pair_order), inc, grid, batch)
 
 
 def sample(
@@ -157,9 +171,10 @@ def sample(
     aspect=DEFAULT_ASPECT,
     shape=DEFAULT_SHAPE,
     diffraction="surface",
+    pair_order=None,
 ):
     """Constant (n,6) grid or individual (ninc,n,6) grids. All angles in radians."""
-    cmd = _command(ka, depth, index, wavelength, beam_importance, aspect, shape, diffraction)
+    cmd = _command(ka, depth, index, wavelength, beam_importance, aspect, shape, diffraction, pair_order)
     grid = np.ascontiguousarray(grid, dtype=np.float64)
     if (
         grid.ndim not in (2, 3)

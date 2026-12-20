@@ -194,7 +194,7 @@ def project(
         now = time.perf_counter()
         for offset, j in _fields(
             ka, depth, chunk, grid, wavelength, batch, index=index, aspect=aspect, shape=shape,
-            diffraction=diffraction,
+            diffraction=diffraction, pair_order=Lout if diffraction == "fresnel-paired" else None,
         ):
             n = len(j)
             # Only count the part of tracing not overlapped by projection.

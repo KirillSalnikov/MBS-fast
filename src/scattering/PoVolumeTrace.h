@@ -65,6 +65,7 @@ struct Source {
 struct Capture {
     double index = 0., wavelength = 0.;
     bool edge_power = false;
+    bool pair_paths = false;
     size_t exterior = 0;
     std::vector<Beam> apertures;
     std::vector<Source> sources;
