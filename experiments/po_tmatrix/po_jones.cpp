@@ -5,6 +5,9 @@
 #include "Scattering.h"
 #include "TracerPO.h"
 #include "po_simd.h"
+#ifdef PO_INTERIOR
+#include "po_volume.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -14,6 +17,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <limits>
 #include <omp.h>
 #include <vector>
 #ifdef __linux__
@@ -21,6 +25,12 @@
 #include <sys/stat.h>
 #endif
 
+// Set before any OpenMP worker starts. Only the opt-in surface-strict
+// mode and the two internal-field probes keep all nondegenerate fragments.
+static bool keepFragments = false;
+#ifdef PO_FRESNEL
+static bool edgePower = false;
+#endif
 using Row = std::array<double, 8>;
 struct Detector {
     double x, y, z, fx, fy, fz;
@@ -33,6 +43,9 @@ class Field : public HandlerPO {
     po_simd::Wave wave() const {
         return {m_waveIndex, m_wi2, m_eps1, m_eps2, m_complWave, -m_invComplWave};
     }
+#endif
+#ifdef PO_INTERIOR
+    po_volume::Capture volume;
 #endif
     Row evaluate(const PreparedOrientation &o, const Point3d &d, const Point3d &f) const {
         Row j = {};
@@ -50,6 +63,18 @@ class Field : public HandlerPO {
                                      e.edge_valid_y, b.horAx, b.horAy, b.horAz, b.verAx, b.verAy,
                                      b.verAz, b.bdx, b.bdy, b.bdz, d.x, d.y, d.z, b.beam_area,
                                      m_waveIndex, m_wi2, m_eps1, m_eps2, m_complWave, -m_invComplWave);
+#ifdef PO_INTERIOR
+            const size_t i = &b - o.beams.data();
+            if (i >= volume.exterior) {
+                const auto &src = volume.sources[i - volume.exterior];
+                q *= fast_exp_im(m_waveIndex * (src.path - (d.x*b.cenx + d.y*b.ceny + d.z*b.cenz)));
+                double x, y, z;
+                compute_transverse_basis_inline(f.x, f.y, f.z, d.x, d.y, d.z, x, y, z);
+                po_volume::collect<double>(j.data(), src, volume.index, {d.x, d.y, d.z}, {x, y, z},
+                                           {f.x, f.y, f.z}, real(q), imag(q));
+                continue;
+            }
+#endif
             q *= fast_exp_im(-m_waveIndex * (d.x * b.cenx + d.y * b.ceny + d.z * b.cenz));
             double r[4];
             rotate_jones_inline(b.pNTx, b.pNTy, b.pNTz, b.pNPx, b.pNPy, b.pNPz, b.pnxDTx, b.pnxDTy,
@@ -89,7 +114,24 @@ struct Worker {
         po_particle::absorption(field, argc, argv, 6);
         if (argc >= 7)
             field.m_beamCutoffImportanceRel = std::atof(argv[6]);
+        if (keepFragments)
+            tracer.m_scattering->restriction = std::numeric_limits<double>::infinity();
+#ifdef PO_INTERIOR
+        field.volume.index = std::atof(argv[3]);
+        field.volume.wavelength = std::atof(argv[4]);
+        if (!(field.volume.index >= 1.) || !std::isfinite(field.volume.index) ||
+            std::atoi(argv[5]) < 1 || (argc > 6 && std::atof(argv[6]) != 0.) ||
+            (argc > 7 && std::atof(argv[8]) != 0.))
+            throw std::invalid_argument("Internal diffraction needs real n>=1, depth>=1 and no cutoff");
+#endif
         tracer.SetHandler(&field);
+#ifdef PO_FRESNEL
+        if (edgePower && argc > 7 &&
+            (argc < 14 || std::strcmp(argv[12], "--particle") || (std::atof(argv[13]) != 1. && std::atof(argv[13]) != 10.)))
+            throw std::invalid_argument("Edge power requires particle type 1 or 10");
+        field.volume.edge_power = edgePower;
+        tracer.m_scattering->SetSurfaceShadow(true);
+#endif
     }
 
     void trace(double beta, double gamma) {
@@ -97,18 +139,45 @@ struct Worker {
             return; // This worker's beam list is always empty.
         particle->Rotate(beta, gamma, 0);
         rays.clear();
+#ifdef PO_INTERIOR
+        po_volume::Scope observer(field.volume);
+#ifdef PO_FRESNEL
         tracer.m_scattering->FormShadowBeam(rays);
-        tracer.m_scattering->ScatterLight(beta, gamma, rays);
+#endif
+        if (!tracer.m_scattering->ScatterLight(beta, gamma, rays))
+            throw std::runtime_error("Incomplete set of internal rays");
+        field.volume.finish(rays);
+        if (rays.empty())
+            throw std::runtime_error("No rays for the internal diffraction integral");
+#else
+        tracer.m_scattering->FormShadowBeam(rays);
+        if (!tracer.m_scattering->ScatterLight(beta, gamma, rays) && keepFragments)
+            throw std::runtime_error("Incomplete set of surface rays");
+#endif
     }
 
-    void prepare(double beta, double gamma, bool simd, bool report) {
+    // An exception must not escape an OpenMP worker. Each worker is owned
+    // by just one thread. Fail the complete batch before writing any result.
+    std::exception_ptr failure;
+    void check() const {
+        if (failure)
+            std::rethrow_exception(failure);
+    }
+    void prepare(double beta, double gamma, bool simd, bool report) try {
+        if (failure)
+            return;
         trace(beta, gamma);
         if (matched)
             return;
         field.PrepareBeams(rays, 1., o);
+#ifdef PO_INTERIOR
+        po_volume::prepare(field.volume,o);
+#endif
         if (report)
             std::fprintf(stderr, "%zu %zu\n", rays.size(), o.beams.size());
         classify(simd);
+    } catch (...) {
+        failure = std::current_exception();
     }
 
     void classify(bool simd) {
@@ -192,6 +261,8 @@ struct Worker {
 
     void propagate(double beta, double gamma, const Detector *grid, size_t points, Row *output,
                    bool parallel) const {
+        if (failure)
+            return;
         const double cb = cos(beta), sb = sin(beta), cg = cos(gamma), sg = sin(gamma);
         // R_y(beta) R_z(gamma) maps the incident (e_theta,e_phi,d) to (-x,y,-z).
         auto rot = [&](double x, double y, double z) {
@@ -216,6 +287,21 @@ struct Worker {
                     }
                 for (size_t i = 0; i < o.beams.size(); ++i) {
                     const auto &beam = o.beams[i];
+#ifdef PO_INTERIOR
+                    const auto &v = field.volume;
+                    if (i >= v.exterior) {
+                        const auto &src = v.sources[i - v.exterior];
+                        for (int k = 0; k < n; ++k) {
+                            if (shapes[i] == 2)
+                                po_volume::accumulate<2>(acc[k], beam, dir[k], wave, src, v.index);
+                            else if (shapes[i] == 4)
+                                po_volume::accumulate<4>(acc[k], beam, dir[k], wave, src, v.index);
+                            else
+                                po_volume::accumulate<0>(acc[k], beam, dir[k], wave, src, v.index);
+                        }
+                        continue;
+                    }
+#endif
                     switch (shapes[i]) {
                     case 2:
                         for (int k = 0; k < n; ++k)
@@ -317,6 +403,7 @@ static int mapped(int argc, char **argv, int fd, bool simd) {
                                                      dst + i * points, false, simd, false);
             }
         }
+        for (const auto &w : pool) w->check();
         if (std::putc(slot, stdout) == EOF || std::fflush(stdout))
             return 9;
     }
@@ -362,11 +449,48 @@ static int planes(int argc, char **argv, int lower, bool simd) {
         }
     }
     if (failure) std::rethrow_exception(failure);
+    for (const auto &w : pool) w->check();
     return std::fwrite(out.data(), sizeof(Row), out.size(), stdout) == out.size() ? 0 : 6;
 }
 
+static int writeFacets(int argc, char **argv) {
+    if (!po_particle::valid(argc, argv, 6))
+        return 2;
+    auto p = po_particle::create(argc, argv, 6);
+    p->Rotate(0., 0., 0.);
+    std::printf("%d %.17g\n", int(p->nFacets), p->Volume());
+    for (int i = 0; i < p->nFacets; ++i) {
+        const auto &face = p->facets[i];
+        std::printf("%d", int(face.nVertices));
+        for (int j = 0; j < face.nVertices; ++j)
+            for (int k = 0; k < 3; ++k)
+                std::printf(" %.17g", face.arr[j].coordinates[k]);
+        std::putchar('\n');
+    }
+    return std::ferror(stdout) ? 6 : 0;
+}
+
 int main(int argc, char **argv) try {
+    if (argc > 1 && !std::strcmp(argv[1], "--facets"))
+        return writeFacets(argc - 1, argv + 1);
+#ifdef PO_FRESNEL
+    if (argc > 1 && !std::strcmp(argv[1], "--edge-power")) {
+        edgePower = true;
+        --argc;
+        ++argv;
+    }
+#endif
+    if (argc > 1 && !std::strcmp(argv[1], "--keep-fragments")) {
+        keepFragments = true;
+        --argc;
+        ++argv;
+    }
     const bool report = std::getenv("PO_REPORT_BEAMS") != nullptr;
+#ifdef PO_INTERIOR
+    keepFragments = true;
+    if (argc >= 8 && !std::strcmp(argv[argc - 2], "--planes") && std::atoi(argv[argc - 1]) >= 0)
+        throw std::invalid_argument("Paired depths require two independent internal-field calculations");
+#endif
     const bool simd = std::getenv("PO_CPU_SCALAR") == nullptr;
     if (argc >= 8 && !std::strcmp(argv[argc - 2], "--planes"))
         return planes(argc - 2, argv, std::atoi(argv[argc - 1]), simd);
@@ -418,6 +542,7 @@ int main(int argc, char **argv) try {
                                                      false, simd, false);
             }
         }
+        for (const auto &w : pool) w->check();
         if (std::fwrite(output.data(), sizeof(Row), output.size(), stdout) != output.size())
             return 6;
         std::fflush(stdout);

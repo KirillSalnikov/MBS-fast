@@ -384,7 +384,7 @@ else
 endif
 
 clean:
-	rm -f $(TMATRIX_DIR)/po_jones $(TMATRIX_DIR)/po_cuda $(TMATRIX_DIR)/po_polar.so
+	rm -f $(TMATRIX_DIR)/po_jones $(TMATRIX_DIR)/po_volume $(TMATRIX_DIR)/po_fresnel $(TMATRIX_DIR)/po_cuda $(TMATRIX_DIR)/po_polar.so
 	find $(SRC_DIR) -name '*.o' -delete
 	find $(SRC_DIR) -name '*.d' -delete
 	find src/bigint -name '*.o' -delete 2>/dev/null; true
@@ -505,7 +505,7 @@ test: test_fullauto_release
 
 .PHONY: tmatrix-cpu tmatrix-gpu
 tmatrix-cpu:
-	$(MAKE) -C cpu -f Makefile -f ../$(TMATRIX_DIR)/probe.mk all po_jones
+	$(MAKE) -C cpu -f Makefile -f ../$(TMATRIX_DIR)/probe.mk all po_jones po_volume po_fresnel
 
 tmatrix-gpu:
 	$(MAKE) -C gpu -f Makefile -f ../$(TMATRIX_DIR)/gpu.mk GPU_PRECISION=fp32 GPU_PHASE_TRIG=double_single GPU_DS_APERTURE=contour GPU_FAST_MATH=0 all po_cuda

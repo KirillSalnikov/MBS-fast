@@ -33,15 +33,35 @@ def detectors(t, p):
     ).reshape(-1, 6)
 
 
+WORKERS = {
+    "surface": "po_jones", "surface-strict": "po_jones",
+    "volume": "po_volume", "fresnel-tir": "po_fresnel",
+    "fresnel-edge": "po_fresnel",
+}
+
+
 def _command(
-    ka, depth, index, wavelength, beam_importance, aspect=DEFAULT_ASPECT, shape=DEFAULT_SHAPE
+    ka, depth, index, wavelength, beam_importance, aspect=DEFAULT_ASPECT, shape=DEFAULT_SHAPE,
+    diffraction="surface",
 ):
+    if diffraction not in WORKERS:
+        raise ValueError("Unknown diffraction formula")
+    if diffraction == "surface-strict" and shape.kind not in (1, 10):
+        raise ValueError("surface-strict requires type 1 or 10")
+    if diffraction in ("volume", "fresnel-tir", "fresnel-edge") and (
+        not (np.isfinite(index) and index >= 1) or shape.kappa or depth < 1 or beam_importance or shape.kind not in (1, 10)
+    ):
+        raise ValueError("Internal diffraction requires kind 1 or 10, real n >= 1, depth >= 1 and no cutoff")
     cmd = [
-        Path(__file__).with_name("po_jones"),
+        Path(__file__).with_name(WORKERS[diffraction]),
         *map(str, (*geometry(ka, wavelength, aspect), index, wavelength, depth)),
     ]
     if not 0 <= beam_importance < 1:
         raise ValueError("relative beam importance must be in [0,1)")
+    if diffraction == "surface-strict":
+        cmd.insert(1, "--keep-fragments")
+    if diffraction == "fresnel-edge":
+        cmd.insert(1, "--edge-power")
     shape.extend(cmd, ka, beam_importance)
     return cmd
 
@@ -118,10 +138,11 @@ def mapped_fields(
     index=1.3116,
     aspect=DEFAULT_ASPECT,
     shape=DEFAULT_SHAPE,
+    diffraction="surface",
 ):
     if len(inc) * len(grid) < MIN_MAPPED_PAIRS or batch == 1:
         return None
-    return _mapped(_command(ka, depth, index, wavelength, 0, aspect, shape), inc, grid, batch)
+    return _mapped(_command(ka, depth, index, wavelength, 0, aspect, shape, diffraction), inc, grid, batch)
 
 
 def sample(
@@ -135,9 +156,10 @@ def sample(
     beam_importance=0.0,
     aspect=DEFAULT_ASPECT,
     shape=DEFAULT_SHAPE,
+    diffraction="surface",
 ):
     """Constant (n,6) grid or individual (ninc,n,6) grids. All angles in radians."""
-    cmd = _command(ka, depth, index, wavelength, beam_importance, aspect, shape)
+    cmd = _command(ka, depth, index, wavelength, beam_importance, aspect, shape, diffraction)
     grid = np.ascontiguousarray(grid, dtype=np.float64)
     if (
         grid.ndim not in (2, 3)

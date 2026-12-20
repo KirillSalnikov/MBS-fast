@@ -115,6 +115,8 @@ def project(
     index=1.3116,
     aspect=DEFAULT_ASPECT,
     shape=DEFAULT_SHAPE,
+    diffraction="surface",
+    outgoing_eps=None,
 ):
     tic = time.perf_counter()
     Lout = L if Lout is None else Lout
@@ -126,12 +128,25 @@ def project(
     _l, m, p = ms
     sym = shape.symmetry
     inc, wi = incident(nin, nphi, sym)
-    npo = 2 * nout
-    mu, wo = roots_legendre(nout)
-    to = np.arccos(mu)
-    grid = detectors(to[:, None], np.arange(npo) * 2 * np.pi / npo)
+    rings, info = None, {}
+    if outgoing_eps is None:
+        npo = 2 * nout
+        mu, wo = roots_legendre(nout)
+        to = np.arccos(mu)
+        grid = detectors(to[:, None], np.arange(npo) * 2 * np.pi / npo)
+        weights = wo * (2 * np.pi / npo)
+    else:
+        import outgrid
+
+        if diffraction not in ("surface", "surface-strict", "volume"):
+            raise ValueError("the outgoing bandwidth bound does not cover the Fresnel filter")
+
+        to, weights, grid, rings, info = outgrid.outgoing(
+            ka, nout, Lout, shape, aspect, diffraction == "volume", outgoing_eps
+        )
+        nout = len(to)
     b = meridian(to, Lout, dtype=np.complex128)
-    b *= wo[:, None, None] * (2 * np.pi / npo)
+    b *= weights[:, None, None]
     left = [
         (az, ids, b[:, :, ids].reshape(2 * nout, -1).conj().T.copy())
         for az in range(-Lout, Lout + 1)
@@ -178,18 +193,22 @@ def project(
         chunk = inc[start * npin : stop * npin]
         now = time.perf_counter()
         for offset, j in _fields(
-            ka, depth, chunk, grid, wavelength, batch, index=index, aspect=aspect, shape=shape
+            ka, depth, chunk, grid, wavelength, batch, index=index, aspect=aspect, shape=shape,
+            diffraction=diffraction,
         ):
             n = len(j)
             # Only count the part of tracing not overlapped by projection.
             times["trace_and_po"] += time.perf_counter() - now
             now = time.perf_counter()
-            z = fft(j.reshape(n, nout, npo, 2, 2), axis=2)
+            if rings is None:
+                z = fft(j.reshape(n, nout, npo, 2, 2), axis=2)
+                for az, ids, op in left:
+                    a = z[:, :, az].transpose(1, 2, 0, 3).reshape(nout * 2, n * 2)
+                    out[ids, 2 * offset : 2 * (offset + n)] = op @ a
+                del z
+            else:
+                outgrid.contract(j, rings, left, out, offset)
             del j
-            for az, ids, op in left:
-                a = z[:, :, az].transpose(1, 2, 0, 3).reshape(nout * 2, n * 2)
-                out[ids, 2 * offset : 2 * (offset + n)] = op @ a
-            del z
             times["project_out"] += time.perf_counter() - now
             now = time.perf_counter()
         now = time.perf_counter()
@@ -218,6 +237,7 @@ def project(
     # F = -4 pi i / k * Phi_out T Phi_in^H for exp(+ik r) / r.
     for block in blocks.values():
         block *= 1j * (sym.multiplicity // (2 if sym.vertical else 1)) / (2 * wavelength)
+    times.update(info)
     times["total"] = time.perf_counter() - tic
     return ms, blocks, times
 

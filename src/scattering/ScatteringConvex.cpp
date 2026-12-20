@@ -1,4 +1,7 @@
 #include "ScatteringConvex.h"
+#ifdef PO_INTERIOR
+#include "PoVolumeTrace.h"
+#endif
 #include "FacetRayBounds.h"
 #include "ReturnedBeams.h"
 #include <cstdlib>
@@ -168,6 +171,11 @@ bool ScatteringConvex::TraceInternalBeams(std::vector<Beam> &outBeams, ReturnedB
             continue;
         }
 
+#if defined(PO_INTERIOR) && !defined(PO_FRESNEL)
+        if (beam.nActs == 0 && po_volume::active())
+            po_volume::active()->add(beam, beam, m_facets[beam.lastFacetId].ex_normal,
+                                     beam.lastFacetId);
+#endif
         // A rejected facet does not produce a child. Reuse the scratch child
         // instead of constructing its Jones matrix and track id for every
         // candidate facet. SplitSecondaryBeams overwrites it on every hit.
@@ -206,8 +214,18 @@ bool ScatteringConvex::TraceInternalBeams(std::vector<Beam> &outBeams, ReturnedB
 
             inBeam.locations = beam.locations;
             // PushBeamToTree sets child depth before checking cutoff.
+#if defined(PO_INTERIOR) && !defined(PO_FRESNEL)
+            const int before = m_treeSize;
+#endif
             if (!PushBeamToTree(inBeam, id, beam.nActs+1, Location::In))
                 return false;
+#if defined(PO_INTERIOR) && !defined(PO_FRESNEL)
+            if (po_volume::active()) {
+                const bool next = m_treeSize > before && inBeam.nActs < m_nActs;
+                po_volume::active()->add(beam, inBeam, m_facets[id].ex_normal, id,
+                                         next ? &inBeam : nullptr);
+            }
+#endif
         }
     }
 
@@ -276,6 +294,10 @@ bool ScatteringConvex::SplitSecondaryBeams(Beam &incidentBeam, int facetID,
 
         if (splitting.IsCompleteReflection())
         {
+#ifdef PO_FRESNEL
+            if (auto* capture = po_volume::active())
+                capture->reflect(incBeam, inBeam, normal, facetID);
+#endif
             splitting.ComputeCRBeamParams(normal, incBeam, inBeam);
             return true;
         }

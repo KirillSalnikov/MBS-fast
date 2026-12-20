@@ -57,6 +57,14 @@ def parser(default_backend):
     p.add_argument("--ka", "--k-eq", type=float, required=True, help="k times equal-volume radius")
     p.add_argument("--output", dest="folder", required=True, type=Path, help="new directory")
     p.add_argument(
+        "--diffraction", choices=("surface", "surface-strict", "volume", "fresnel-tir", "fresnel-edge"), default="surface",
+        help="CPU: surface (default), surface-strict keeps small fragments, experimental volume, TIR filter or TIR with an edge power estimate (type 1 or 10, outer sidewalls only for 10)",
+    )
+    p.add_argument(
+        "--outgoing-eps", type=float,
+        help="optional CPU azimuth/polar thinning for type 1/10, absolute phase tail in [1e-14,0.01]",
+    )
+    p.add_argument(
         "--backend", choices=("cpu", "cuda"), default=default_backend, help="default: %(default)s"
     )
     p.add_argument("--method", choices=("po",), default="po")
@@ -150,6 +158,16 @@ def check(p, a):
         "aspect": shape.aspect or DEFAULT_ASPECT,
         "shape": shape,
     }
+    if a.diffraction != "surface" or a.outgoing_eps is not None:
+        if a.backend != "cpu" or a.hybrid is not None:
+            p.error("internal diffraction and --outgoing-eps need the direct CPU T-matrix mode")
+        if shape.kind not in (1, 10):
+            p.error("internal diffraction and --outgoing-eps cover particle types 1 and 10 only")
+    if a.diffraction in ("volume", "fresnel-tir", "fresnel-edge") and (shape.kappa or a.ri[0] < 1 or a.depth < 1):
+        p.error("internal diffraction needs real n >= 1 and depth >= 1")
+    if a.outgoing_eps is not None:
+        if not 1e-14 <= a.outgoing_eps <= .01 or a.diffraction in ("fresnel-tir", "fresnel-edge"):
+            p.error("require 1e-14 <= --outgoing-eps <= 0.01 and a surface or volume law")
     if a.hybrid is not None:
         if not 0 < a.hybrid < 1 or not 0 <= a.beam_importance < 1:
             p.error("require 0 < hybrid < 1 and 0 <= beam-importance < 1")
@@ -263,6 +281,13 @@ def main(default_backend, argv):
         if a.depth_pair is not None or a.control_from is not None:
             print(json.dumps({**vars(a), "group": sym.name}, indent=2, default=str))
             return
+        detector_count = 2 * a.nout**2
+        if a.outgoing_eps is not None:
+            from outgrid import plan
+
+            _, _, rings = plan(a.ka, a.nout, a.lout, optics["shape"], optics["aspect"],
+                               a.diffraction == "volume", a.outgoing_eps)
+            detector_count = sum(m * n for m, n in rings)
         print(
             json.dumps(
                 {
@@ -271,7 +296,7 @@ def main(default_backend, argv):
                     "incidences": sym.incidences(a.nt, a.nphi),
                     "group": sym.name,
                     "shape": optics["shape"].info(),
-                    "detectors": 2 * a.nout**2,
+                    "detectors": detector_count,
                     "T_bytes": block_bytes(a, sym),
                 },
                 indent=2,
@@ -296,6 +321,10 @@ def main(default_backend, argv):
 
         return calculate(a, optics)
     worker = "po_cuda" if a.backend == "cuda" else "po_jones"
+    if a.diffraction != "surface":
+        from fields import WORKERS
+
+        worker = WORKERS[a.diffraction]
     if not os.access(Path(__file__).with_name(worker), os.X_OK):
         target = "gpu" if a.backend == "cuda" else "cpu"
         p.error(f"missing {worker}. Build from the project root with make tmatrix-{target}")

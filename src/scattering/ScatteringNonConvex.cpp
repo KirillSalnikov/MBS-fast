@@ -1,5 +1,8 @@
 #include "ReturnedBeams.h"
 #include "ScatteringNonConvex.h"
+#ifdef PO_INTERIOR
+#include "PoVolumeTrace.h"
+#endif
 
 #include "macro.h"
 #include <tgmath.h>
@@ -2978,6 +2981,17 @@ bool ScatteringNonConvex::SetOpticalBeamParams(const Facet &facet, const Beam &i
             }
             else // complete internal reflection incidence
             {
+#ifdef PO_FRESNEL
+                // The caller passes m_facets[facetId]. On a type-10 column
+                // only the six exterior sidewalls have a free half-space.
+                // Facets in the pits require a separate visibility treatment.
+                if (auto* capture = po_volume::active())
+                {
+                    const int id = static_cast<int>(&facet - m_facets);
+                    if (id >= 6 && id < 12)
+                        capture->reflect(incBeam, inBeam, normal, id, &facet);
+                }
+#endif
                 splitting.ComputeCRBeamParams(normal, incBeam, inBeam);
             }
         }
@@ -3552,6 +3566,28 @@ bool ScatteringNonConvex::SplitBeamByFacet(const Polygon &intersection,
         ok = PushBeamToTree(inBeam, beam, newId, facetId, Location::In);
         if (!ok)
             return false;
+#if defined(PO_INTERIOR) && !defined(PO_FRESNEL)
+        // Pair the end caps of each *reached* material segment. A cap
+        // projected from a complete parent before the occlusion cuts would
+        // leave a fictitious source on clipped slivers for n approaching 1.
+        if (beam.location == Location::In && po_volume::active())
+        {
+            const Facet &start = m_facets[beam.lastFacetId];
+            const double cosIn = DotProduct(beam.direction, start.ex_normal);
+            if (std::abs(cosIn) > 1e-14)
+            {
+                Polygon entrance = reachedIntersection;
+                for (int j = 0; j < entrance.nVertices; ++j)
+                {
+                    Point3f &a = entrance.arr[j];
+                    const double h = DotProduct(a - start.arr[0], start.ex_normal);
+                    a = a - beam.direction * (h / cosIn);
+                }
+                po_volume::active()->add(beam, entrance, start.ex_normal, beam.lastFacetId);
+                po_volume::active()->add(beam, reachedIntersection, facet.ex_normal, facetId);
+            }
+        }
+#endif
 
         if (hasOutBeam)
         {

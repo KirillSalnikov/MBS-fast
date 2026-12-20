@@ -106,6 +106,7 @@ def calculate(
         "group": shape.symmetry.name,
         "aspect": shape.aspect if shape.kind != 1 else aspect,
         "backend": "cpu",
+        "diffraction": getattr(a, "diffraction", "surface"),
         "threads": os.environ.get("OMP_NUM_THREADS"),
         "build_only": build_only,
         "mean_only": mean_only,
@@ -127,7 +128,11 @@ def calculate(
         index=index,
         aspect=aspect,
         shape=shape,
+        diffraction=stats["diffraction"],
+        outgoing_eps=getattr(a, "outgoing_eps", None),
     )
+    if "detectors" in t:
+        stats.update(detectors=t["detectors"], outgoing_eps=t["outgoing_epsilon"])
     stats.update(build_seconds=t, T_bytes=sum(v.nbytes for v in b.values()))
     if not mean_only:
         save(d / "T.npz", ms, b)
@@ -159,6 +164,7 @@ def calculate(
                     wavelength=wavelength,
                     aspect=aspect,
                     shape=shape,
+                    diffraction=stats["diffraction"],
                 ),
                 wavelength=wavelength,
             ),
@@ -173,6 +179,7 @@ def calculate(
             wavelength=wavelength,
             aspect=aspect,
             shape=shape,
+            diffraction=stats["diffraction"],
         )
         stats["reference_seconds"] = time.perf_counter() - start
         stats["reference_count"] = 8 * (2**a.qmc_power)
