@@ -92,7 +92,8 @@ decoded packets in host RAM during repeated scans. For large streamed matrices,
 Grid presets through ka=80 need a separate convergence check.
 See [T-matrix flags and SSD streaming](docs/MANUAL.md#t-matrix-mode) ·
 [Руководство](docs/MANUAL_RU.md#режим-т-матрицы) ·
-[Алгоритм и проверки](experiments/po_tmatrix/README.md).
+[Алгоритм и проверки](experiments/po_tmatrix/README.md) ·
+[Парные пути и дифракция на CPU и CUDA](docs/surface_paired_ru/).
 
 For a **hybrid orientation mean**, build the CPU helpers and use
 `--tmatrix --hybrid 0.01`. A pilot selects the control orders. Paired

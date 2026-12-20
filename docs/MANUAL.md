@@ -272,6 +272,8 @@ A cone calculation does not supply full-sphere scattering integrals.
 
 Choose `--tmatrix` for a reusable coherent physical-optics scattering operator and its uniform orientation mean. Choose `--fullauto EPS` for automatic sampling with a numerical tolerance. The modes have separate command lines.
 
+For dense T-matrices of particle types 1 and 10, both backends support `--diffraction surface` (default), `surface-strict` and `surface-paired`, with optional `--outgoing-eps`. The paired model requires a real refractive index of at least one and depth 1–30. Tracing and path pairing run on the host. CUDA accelerates diffraction and projection. The volume and Fresnel models require the CPU backend. See the [Russian guide to reciprocal paths](surface_paired_ru/) for examples, accuracy checks and timing data.
+
 ### Build and run
 
 Use Linux, Python 3.10+, NumPy and SciPy 1.15+. The CUDA backend needs CUDA 12 with `libcudart.so.12` and CUDA-enabled PyTorch. Compressed streaming also needs `libzstd.so.1`. Build either target from the repository root. Set `GPU_ARCH` for your card, here 86 for RTX 3090 Ti.
