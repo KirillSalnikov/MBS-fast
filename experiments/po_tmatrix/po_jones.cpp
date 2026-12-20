@@ -32,9 +32,13 @@ static bool keepFragments = false;
 static bool edgePower = false;
 #endif
 using Row = std::array<double, 8>;
-#ifdef PO_FRESNEL
+// The surface worker and the finite-aperture worker can optionally
+// reconstruct reciprocal paths. The volume integral has no surface exit list.
+#if !defined(PO_INTERIOR) || defined(PO_FRESNEL)
+#define PO_PATH_PAIRS
 #include "path_pairs.h"
 static int pairOrder = 0;
+static bool splitCorrection = false;
 #endif
 struct Detector {
     double x, y, z, fx, fy, fz;
@@ -112,7 +116,7 @@ struct Worker {
     std::vector<unsigned char> shapes;
     bool use_simd = false;
     const bool matched;
-#ifdef PO_FRESNEL
+#ifdef PO_PATH_PAIRS
     Row difference = {};
 #endif
 
@@ -136,14 +140,24 @@ struct Worker {
             throw std::invalid_argument("Internal diffraction needs real n>=1, depth>=1 and no cutoff");
 #endif
         tracer.SetHandler(&field);
-#ifdef PO_FRESNEL
+#ifdef PO_PATH_PAIRS
         if (pairOrder) {
-            if (std::atoi(argv[5]) > 30 || (particle->nFacets != 8 && particle->nFacets != 18) ||
-                (argc > 7 && (argc < 14 || std::strcmp(argv[12], "--particle") ||
+            // The compact protocol describes the regular hexagonal prism.
+            // Extended requests carry the native --particle type and kappa.
+            const bool extended = argc > 7;
+            const int depth = std::atoi(argv[5]);
+            const double n = std::atof(argv[3]);
+            if (depth < 1 || depth > 30 || !(n >= 1.) || !std::isfinite(n) ||
+                (argc > 6 && std::atof(argv[6]) != 0.) ||
+                (particle->nFacets != 8 && particle->nFacets != 18) ||
+                (extended && (argc < 14 || std::atof(argv[8]) != 0. ||
+                              std::strcmp(argv[12], "--particle") ||
                               (std::atof(argv[13]) != 1. && std::atof(argv[13]) != 10.))))
-                throw std::invalid_argument("Backward pairing needs type 1 or 10, depth 1..30");
+                throw std::invalid_argument("Pairing requires type 1 or 10, real n>=1, no cutoff, depth 1..30");
             tracer.m_scattering->SetTrackIdsRequired(true);
         }
+#endif
+#ifdef PO_FRESNEL
         if (edgePower && argc > 7 &&
             (argc < 14 || std::strcmp(argv[12], "--particle") || (std::atof(argv[13]) != 1. && std::atof(argv[13]) != 10.)))
             throw std::invalid_argument("Edge power requires particle type 1 or 10");
@@ -170,7 +184,7 @@ struct Worker {
             throw std::runtime_error("No rays for the internal diffraction integral");
 #else
         tracer.m_scattering->FormShadowBeam(rays);
-        if (!tracer.m_scattering->ScatterLight(beta, gamma, rays) && keepFragments)
+        if (!tracer.m_scattering->ScatterLight(beta, gamma, rays) && (keepFragments || pairOrder))
             throw std::runtime_error("Incomplete set of surface rays");
 #endif
     }
@@ -192,12 +206,17 @@ struct Worker {
 #ifdef PO_INTERIOR
         po_volume::prepare(field.volume,o);
 #endif
-#ifdef PO_FRESNEL
+#ifdef PO_PATH_PAIRS
         if (pairOrder) {
             // Recover each Jones component *before* squaring, in fixed transverse axes.
             std::vector<Row> pieces;
             field.evaluate<true>(o, Point3d(0.,0.,1.), Point3d(0.,-1.,0.), &pieces);
-            difference = pathpair::correction(rays, field.volume.exterior, particle->nFacets, pieces);
+#ifdef PO_FRESNEL
+            const size_t exterior = field.volume.exterior;
+#else
+            const size_t exterior = rays.size();
+#endif
+            difference = pathpair::correction(rays, exterior, particle->nFacets, pieces);
         }
 #endif
         if (report)
@@ -290,6 +309,14 @@ struct Worker {
                    bool parallel) const {
         if (failure)
             return;
+#ifdef PO_PATH_PAIRS
+        // The T projector reserves one extra detector for the common-axis
+        // 2x2 increment. Its exact outgoing transform is a rank-two product.
+        if (splitCorrection) {
+            if (!points) return;
+            output[--points] = difference;
+        }
+#endif
         const double cb = cos(beta), sb = sin(beta), cg = cos(gamma), sg = sin(gamma);
         // R_y(beta) R_z(gamma) maps the incident (e_theta,e_phi,d) to (-x,y,-z).
         auto rot = [&](double x, double y, double z) {
@@ -355,8 +382,8 @@ struct Worker {
             auto &g = grid[q];
             output[q] = field.evaluate(o, rot(g.x, g.y, g.z), rot(g.fx, g.fy, g.fz));
         }
-#ifdef PO_FRESNEL
-        if (pairOrder) {
+#ifdef PO_PATH_PAIRS
+        if (pairOrder && !splitCorrection) {
 #pragma omp parallel for schedule(static) if (parallel && points >= 512)
             for (int i = 0; i < int(points); ++i) {
                 const auto &g = grid[i];
@@ -509,17 +536,29 @@ static int writeFacets(int argc, char **argv) {
 int main(int argc, char **argv) try {
     if (argc > 1 && !std::strcmp(argv[1], "--facets"))
         return writeFacets(argc - 1, argv + 1);
-#ifdef PO_FRESNEL
-    if (argc > 1 && !std::strcmp(argv[1], "--pair-order")) {
+#ifdef PO_PATH_PAIRS
+    if (argc > 1 && (!std::strcmp(argv[1], "--pair-order") ||
+                     !std::strcmp(argv[1], "--split-pair-order"))) {
+        splitCorrection = !std::strcmp(argv[1], "--split-pair-order");
         if (argc < 3) return 2;
         char *end = nullptr;
         const long order = std::strtol(argv[2], &end, 10);
         if (!end || *end || order < 1 || order > 65536) return 2;
         pairOrder = int(order);
+#ifdef PO_FRESNEL
         edgePower = true;
+#endif
         argc -= 2;
         argv += 2;
     }
+    if (pairOrder && argc >= 8 && !std::strcmp(argv[argc - 2], "--planes")) {
+        if (splitCorrection)
+            throw std::invalid_argument("A split pole increment needs a common detector grid");
+        if (std::atoi(argv[argc - 1]) >= 0)
+            throw std::invalid_argument("Backward pairing requires a separate trace for each depth");
+    }
+#endif
+#ifdef PO_FRESNEL
     if (argc > 1 && !std::strcmp(argv[1], "--edge-power")) {
         edgePower = true;
         --argc;

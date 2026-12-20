@@ -62,16 +62,25 @@ class ProjectionTest(unittest.TestCase):
                     self.assertLess(np.linalg.norm(a - b) / np.linalg.norm(b), 1e-10)
 
     def test_projection_against_direct_quadrature(self):
+        for law in ("surface", "surface-paired", "fresnel-paired"):
+            for shape in (Shape(), Shape((10, 1, 0.7, 48.81407483429036))):
+                with self.subTest(law=law, kind=shape.kind):
+                    self.check_quadrature(law, shape)
+
+    def check_quadrature(self, law, shape):
         # Force multiple slabs. Compute the reference with the full angular
         # basis, without FFT, polar recurrences or factoring the m dependence.
         with patch("project.SLAB_BYTES", 2 * 32 * 48 * 3), patch("project.MAX_JONES_PAIRS", 2 * 72):
-            ms, blocks, _ = project(3, 4, 7, 12, 36, 6, Lout=4)
+            ms, blocks, _ = project(3, 4, 7, 12, 36, 6, Lout=4, shape=shape, diffraction=law)
         inc, w = incident(12, 36)
         x, weights = np.polynomial.legendre.leggauss(6)
         theta, phi = np.arccos(x)[:, None], np.arange(12) * np.pi / 6
         b = basis(theta, phi, modes(4))
         b *= np.repeat(weights * np.pi / 6, 12)[:, None, None]
-        j = sample(3, 4, inc, detectors(theta, phi))
+        # The independent reference samples the whole scattered field.
+        # This also tests the split analytical paired term with Lin != Lout.
+        opts = {} if law == "surface" else {"pair_order": 4}
+        j = sample(3, 4, inc, detectors(theta, phi), shape=shape, diffraction=law, **opts)
         out = b.reshape(-1, b.shape[-1]).conj().T @ j.transpose(1, 2, 0, 3).reshape(
             -1, 2 * len(inc)
         )

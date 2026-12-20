@@ -57,8 +57,8 @@ def parser(default_backend):
     p.add_argument("--ka", "--k-eq", type=float, required=True, help="k times equal-volume radius")
     p.add_argument("--output", dest="folder", required=True, type=Path, help="new directory")
     p.add_argument(
-        "--diffraction", choices=("surface", "surface-strict", "volume", "fresnel-tir", "fresnel-edge", "fresnel-paired"), default="surface",
-        help="CPU: surface (default), surface-strict keeps small fragments, experimental volume, TIR filter or TIR with an edge power estimate (type 1 or 10, outer sidewalls only for 10). fresnel-paired adds backward path pairs for type 1 or 10, depth 1..30",
+        "--diffraction", choices=("surface", "surface-strict", "surface-paired", "volume", "fresnel-tir", "fresnel-edge", "fresnel-paired"), default="surface",
+        help="CPU: surface (default), surface-strict keeps small fragments, experimental volume, TIR filter or TIR with an edge power estimate (type 1 or 10, outer sidewalls only for 10). surface-paired and fresnel-paired include backward path pairs for type 1 or 10, depth 1..30",
     )
     p.add_argument(
         "--outgoing-eps", type=float,
@@ -160,13 +160,13 @@ def check(p, a):
     }
     if a.diffraction != "surface" or a.outgoing_eps is not None:
         if a.backend != "cpu" or a.hybrid is not None:
-            p.error("internal diffraction and --outgoing-eps need the direct CPU T-matrix mode")
+            p.error("experimental diffraction and --outgoing-eps need the direct CPU T-matrix mode")
         if shape.kind not in (1, 10):
-            p.error("internal diffraction and --outgoing-eps cover particle types 1 and 10 only")
-    if a.diffraction in ("volume", "fresnel-tir", "fresnel-edge", "fresnel-paired") and (shape.kappa or a.ri[0] < 1 or a.depth < 1):
-        p.error("internal diffraction needs real n >= 1 and depth >= 1")
-    if a.diffraction == "fresnel-paired" and a.depth > 30:
-        p.error("fresnel-paired needs depth 1..30")
+            p.error("experimental diffraction and --outgoing-eps cover particle types 1 and 10 only")
+    if a.diffraction in ("surface-paired", "volume", "fresnel-tir", "fresnel-edge", "fresnel-paired") and (shape.kappa or a.ri[0] < 1 or a.depth < 1):
+        p.error("this diffraction law needs real n >= 1 and depth >= 1")
+    if a.diffraction in ("surface-paired", "fresnel-paired") and a.depth > 30:
+        p.error("path pairing needs depth 1..30")
     if a.outgoing_eps is not None:
         if not 1e-14 <= a.outgoing_eps <= .01 or a.diffraction in ("fresnel-tir", "fresnel-edge", "fresnel-paired"):
             p.error("require 1e-14 <= --outgoing-eps <= 0.01 and a surface or volume law")

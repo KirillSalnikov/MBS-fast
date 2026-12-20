@@ -4,7 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from fields import DEFAULT_ASPECT, MAX_JONES_PAIRS, detectors, mapped_fields, sample
+from fields import DEFAULT_ASPECT, MAX_JONES_PAIRS, PAIRED_LAWS, detectors, mapped_fields, sample
 from optics import D6H, DEFAULT_SHAPE, layout
 from polar import meridian
 from scipy.fft import fft
@@ -102,6 +102,31 @@ def groups(ms, symmetry=D6H):
             yield s, parity, np.where((m % 6 == s) & ((l + m + p) % 2 == parity))[0]
 
 
+def _pair_out(out, corrections, polar, weights, modes_out, phi, order):
+    """Add the outgoing coefficients of the vector reproducing kernel.
+
+    In common transverse axes the meridional basis at the antipode is
+    (-1)**(ell+pol) times the incident basis. The incoming table already
+    includes its Gauss weight. Remove it here, before the usual input pass.
+    """
+    ell, m, pol = modes_out
+    sign = (1 - 2 * ((ell + pol) % 2)) * (4 * np.pi / (order * (order + 2)))
+    az = np.exp(-1j * np.arange(-order, order + 1)[:, None] * phi)
+    count = len(phi)
+    rows = out.shape[0]
+    # Keep conjugates, phases and the two-column product in small tiles.
+    tile = max(1, (4 << 20) // (32 * count))
+    for j, patch in enumerate(corrections.reshape(-1, count, 2, 2)):
+        cols = slice(j * count * 2, (j + 1) * count * 2)
+        for start in range(0, rows, tile):
+            s = slice(start, min(start + tile, rows))
+            a = polar[j, :, s].conj().T
+            a *= (sign[s] / weights[j])[:, None]
+            field = np.einsum("lr,prc->lpc", a, patch)
+            field *= az[m[s] + order, :, None]
+            out[s, cols] += field.reshape(len(a), -1)
+
+
 def project(
     ka,
     depth,
@@ -129,6 +154,7 @@ def project(
     sym = shape.symmetry
     inc, wi = incident(nin, nphi, sym)
     rings, info = None, {}
+    paired = diffraction in PAIRED_LAWS
     if outgoing_eps is None:
         npo = 2 * nout
         mu, wo = roots_legendre(nout)
@@ -138,7 +164,7 @@ def project(
     else:
         import outgrid
 
-        if diffraction not in ("surface", "surface-strict", "volume"):
+        if diffraction not in ("surface", "surface-strict", "surface-paired", "volume"):
             raise ValueError("the outgoing bandwidth bound does not cover the Fresnel filter")
 
         to, weights, grid, rings, info = outgrid.outgoing(
@@ -181,6 +207,11 @@ def project(
         "project_out": 0.0,
         "project_in": 0.0,
     }
+    if paired:
+        # The worker returns the pole increment in the reserved final slot.
+        # Apply its angular transform analytically even on a thinned grid.
+        grid = np.concatenate((grid, grid[:1]), axis=0)
+        times["pair_projection"] = 0.0
     # Keep a bounded slab of outgoing multipoles. The much larger detector
     # data and FFT workspace are released after each field batch.
     slab = max(1, SLAB_BYTES // (32 * nrows * npin))
@@ -191,15 +222,20 @@ def project(
         size = stop - start
         out = np.empty((nrows, size * npin * 2), complex)
         chunk = inc[start * npin : stop * npin]
+        if paired:
+            corrections = np.empty((len(chunk), 2, 2), complex)
         now = time.perf_counter()
         for offset, j in _fields(
             ka, depth, chunk, grid, wavelength, batch, index=index, aspect=aspect, shape=shape,
-            diffraction=diffraction, pair_order=Lout if diffraction == "fresnel-paired" else None,
+            diffraction=diffraction, pair_order=Lout if paired else None, split_pair=paired,
         ):
             n = len(j)
             # Only count the part of tracing not overlapped by projection.
             times["trace_and_po"] += time.perf_counter() - now
             now = time.perf_counter()
+            if paired:
+                corrections[offset : offset + n] = j[:, -1]
+                j = j[:, :-1]
             if rings is None:
                 z = fft(j.reshape(n, nout, npo, 2, 2), axis=2)
                 for az, ids, op in left:
@@ -212,6 +248,10 @@ def project(
             times["project_out"] += time.perf_counter() - now
             now = time.perf_counter()
         now = time.perf_counter()
+        if paired:
+            _pair_out(out, corrections, polar[start:stop], wi[::npin][start:stop], out_ms, phi, Lout)
+            times["pair_projection"] += time.perf_counter() - now
+            now = time.perf_counter()
         waves = out.reshape(nrows, size, npin, 2).transpose(0, 1, 3, 2)
         for key, (rows, rev, az, signs, cols) in plans.items():
             if not len(rows):

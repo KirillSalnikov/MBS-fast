@@ -107,7 +107,7 @@ class InteriorTests(unittest.TestCase):
     def test_bounded_projection(self):
         args = 4, 4, 11, 24, 48, 32
         for shape in (Shape(), HOLLOW):
-            for law in ("surface", "volume"):
+            for law in ("surface", "volume", "surface-paired"):
                 with self.subTest(law=law, shape=shape):
                     _, a, _ = project(*args, shape=shape, diffraction=law)
                     _, b, t = project(*args, shape=shape, diffraction=law, outgoing_eps=1e-6)

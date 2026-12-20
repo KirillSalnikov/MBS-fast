@@ -43,6 +43,24 @@ class PairsTest(unittest.TestCase):
             sample(6, 31, self.inc, self.endpoints, diffraction="fresnel-paired")
         with self.assertRaises(ValueError):
             sample(6, 8, self.inc, self.endpoints, diffraction="surface", pair_order=4)
+        with self.assertRaises(ValueError):
+            sample(6, 8, self.inc, self.endpoints, diffraction="surface", split_pair=True)
+        for kw in [dict(shape=Shape(kappa=0.1)), dict(beam_importance=1.e-4), dict(pair_order=True)]:
+            with self.assertRaises(ValueError):
+                sample(6, 8, self.inc, self.endpoints, diffraction="surface-paired", **kw)
+
+    def test_split_reuses_only_the_reserved_slot(self):
+        for shape, law in ((Shape(), "surface"), (HOLLOW, "surface-strict")):
+            kw = dict(ka=5, depth=4, inc=self.inc, grid=self.endpoints, shape=shape)
+            base = sample(**kw, diffraction=law).copy()
+            observed = sample(**kw, diffraction="surface-paired", pair_order=4).copy()
+            padded = dict(kw, grid=np.vstack((self.endpoints, self.endpoints[:1])))
+            field = sample(**padded, diffraction="surface-paired", pair_order=4, split_pair=True)
+            np.testing.assert_allclose(field[:, :-1], base, rtol=2.e-10, atol=1.e-11)
+            i = np.arange(len(self.inc))
+            delta = (observed-base)[i, len(i)+i] * np.array([[1.], [-1.]])
+            self.assertGreater(np.linalg.norm(delta), 1.e-7)
+            np.testing.assert_allclose(field[:, -1], delta, rtol=2.e-9, atol=1.e-11)
 
     def test_equality_and_transport(self):
         # Direct evaluation of Phi(s) Phi(-i)^H is independent of the Jacobi

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from fields import DEFAULT_ASPECT, geometry
+from fields import DEFAULT_ASPECT, PAIRED_LAWS, geometry
 from optics import DEFAULT_SHAPE
 from project import project, save
 from so3 import angular_mean
@@ -131,7 +131,7 @@ def calculate(
         diffraction=stats["diffraction"],
         outgoing_eps=getattr(a, "outgoing_eps", None),
     )
-    if stats["diffraction"] == "fresnel-paired":
+    if stats["diffraction"] in PAIRED_LAWS:
         stats["pair_order"] = a.lout
     if "detectors" in t:
         stats.update(detectors=t["detectors"], outgoing_eps=t["outgoing_epsilon"])
