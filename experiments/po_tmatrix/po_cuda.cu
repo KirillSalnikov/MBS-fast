@@ -8,6 +8,9 @@
 #include "po_particle.h"
 #include "TracerPO.h"
 #include "Scattering.h"
+#include "po_field.h"
+#include <limits>
+#include <exception>
 #include <memory>
 #include <omp.h>
 #include <algorithm>
@@ -161,8 +164,8 @@ __global__ void add_apertures(GpuReal *row, const GpuReal *extra, int n) {
     if (q < n)
         row[q] += 2.f * extra[q];
 }
-struct JonesHandler : HandlerPO {
-    using HandlerPO::HandlerPO;
+struct JonesHandler : po_field::Field {
+    using po_field::Field::Field;
     using HandlerPO::ApplyPreparedFallback;
 };
 struct Worker {
@@ -171,32 +174,59 @@ struct Worker {
     JonesHandler handler;
     std::vector<Beam> rays;
     const bool matched;
-    Worker(int argc, char **argv, double wave, int depth)
+    Worker(int argc, char **argv, double wave, int depth, bool pair, bool strict)
         : particle(po_particle::create(argc, argv, 9)), tracer(particle.get(), depth, ""),
           handler(particle.get(), &tracer.m_incidentLight, 0, wave),
           matched(po_particle::matched(argc, argv, 9)) {
         handler.isCoh = true;
         po_particle::absorption(handler, argc, argv, 9);
         tracer.SetHandler(&handler);
+        if (strict && (particle->nFacets != 8 && particle->nFacets != 18))
+            throw std::invalid_argument("Strict surface requires type 1 or 10");
+        if (strict || (pair && particle->nFacets == 18))
+            tracer.m_scattering->restriction = std::numeric_limits<double>::infinity();
+        if (pair) {
+            const bool extended = argc > 10;
+            const double n = std::atof(argv[3]);
+            if (depth < 1 || depth > 30 || !(n >= 1.) || !std::isfinite(n) ||
+                (argc > 9 && std::atof(argv[9]) != 0.) ||
+                (particle->nFacets != 8 && particle->nFacets != 18) ||
+                (extended && (argc < 17 || std::atof(argv[11]) != 0. ||
+                              std::strcmp(argv[15], "--particle") ||
+                              (std::atof(argv[16]) != 1. && std::atof(argv[16]) != 10.))))
+                throw std::invalid_argument("Surface pairs require type 1 or 10, real n>=1, no cutoff, depth 1..30");
+            tracer.m_scattering->SetTrackIdsRequired(true);
+        }
     }
-    void prepare(double beta, double gamma, PreparedOrientation &o) {
+    void prepare(double beta, double gamma, PreparedOrientation &o, po_field::Row *delta, bool strict) {
         if (matched)
             return; // All slots stay empty for this material.
         particle->Rotate(beta, gamma, 0);
         rays.clear();
         tracer.m_scattering->FormShadowBeam(rays);
-        tracer.m_scattering->ScatterLight(beta, gamma, rays);
+        if (!tracer.m_scattering->ScatterLight(beta, gamma, rays) && (delta || strict))
+            throw std::runtime_error("Incomplete set of surface rays");
         handler.PrepareBeams(rays, 1., o);
+        if (delta)
+            *delta = po_field::reciprocal_increment(handler, o, rays, particle->nFacets);
     }
 };
 } // namespace
 int main(int argc, char **argv) try {
+    const bool paired = argc > 1 && !std::strcmp(argv[1], "--surface-paired");
+    const bool strict = argc > 1 && !std::strcmp(argv[1], "--surface-strict");
+    if (paired || strict) {
+        ++argv;
+        --argc;
+    }
     if (!po_particle::valid(argc, argv, 9))
         return 2;
     const double wave = atof(argv[4]);
     const int depth = atoi(argv[5]), max_batch = atoi(argv[6]), nd = atoi(argv[7]), ipc = atoi(argv[8]);
     if (max_batch < 1 || max_batch > 4096 || nd < 1 || int64_t(nd) * max_batch > INT_MAX / 8)
         return 3;
+    if (paired && !ipc)
+        throw std::invalid_argument("Surface pairs require CUDA IPC");
     const double k = 2 * M_PI / wave;
     // The CLI imports PyTorch while this process initializes CUDA.
     check(cudaFree(nullptr));
@@ -214,11 +244,15 @@ int main(int argc, char **argv) try {
     std::vector<std::unique_ptr<Worker>> workers;
     const int threads = std::min(max_batch, omp_get_max_threads());
     for (int i = 0; i < threads; ++i)
-        workers.emplace_back(new Worker(argc, argv, wave, depth));
+        workers.emplace_back(new Worker(argc, argv, wave, depth, paired, strict));
     if (argc >= 10)
         for (auto &worker : workers)
             worker->handler.m_beamCutoffImportanceRel = atof(argv[9]);
     std::vector<PreparedOrientation> o(max_batch);
+    // The following packet is traced before the current acknowledgment.
+    // Keep distinct tiny host buffers. No second aperture pass is needed.
+    std::vector<po_field::Row> patches(paired ? max_batch : 0), pending(patches.size());
+    std::vector<std::exception_ptr> failures(max_batch);
     Buffer<GpuCompactBeam<8>> db;
     Buffer<GpuCompactBeam<32>> large;
     // Keep an identical 32-vertex path for a batch containing any larger
@@ -255,10 +289,17 @@ int main(int argc, char **argv) try {
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
         for (int i = 0; i < n; ++i) {
             double beta = M_PI - dirs[2 * i], gamma = -dirs[2 * i + 1];
-            workers[omp_get_thread_num()]->prepare(beta, gamma, o[i]);
+            try {
+                workers[omp_get_thread_num()]->prepare(beta, gamma, o[i], paired ? &patches[i] : nullptr, strict);
+            } catch (...) {
+                failures[i] = std::current_exception();
+            }
             frames[i] = {(GpuReal)cos(beta), (GpuReal)sin(beta), (GpuReal)cos(gamma),
                          (GpuReal)sin(gamma)};
         }
+        for (int i = 0; i < n; ++i)
+            if (failures[i])
+                std::rethrow_exception(failures[i]);
         offsets.resize(n + 1);
         offsets[0] = 0;
         exceptional.clear();
@@ -355,6 +396,8 @@ int main(int argc, char **argv) try {
             // The input buffers have already been uploaded. Reuse host memory
             // while diffraction runs. The device output is still owned by
             // this batch until the consumer confirms its IPC copy.
+            if (paired)
+                patches.swap(pending);
             int next = 0;
             if (count < 0) {
                 if (fread(&next, sizeof(next), 1, stdin) != 1) {
@@ -367,9 +410,13 @@ int main(int argc, char **argv) try {
                 prepare(next);
             }
             check(cudaDeviceSynchronize());
-            if (ipc)
+            if (ipc) {
                 send(&n, 1);
-            else {
+                if (paired) {
+                    static_assert(sizeof(po_field::Row) == 8 * sizeof(double), "Jones correction layout");
+                    send(pending.data(), n);
+                }
+            } else {
                 host.resize(size_t(n) * nd * 8);
                 check(cudaMemcpy(host.data(), output.p, host.size() * sizeof(GpuReal),
                                  cudaMemcpyDeviceToHost));

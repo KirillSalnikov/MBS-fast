@@ -55,6 +55,18 @@ class CliTests(unittest.TestCase):
         self.assertEqual(run.returncode, 2 if fail else 0, run.stdout + run.stderr)
         return run.stdout
 
+    def test_cuda_surface_options(self):
+        opt = ["--ka", "20", "--backend", "cuda", "--dry-run", "--outgoing-eps", "1e-6"]
+        for law in ("surface", "surface-strict", "surface-paired"):
+            m = json.loads(self.invoke(*opt, "--diffraction", law))
+            self.assertEqual(m["detectors"], 3088)
+        pair = [*opt, "--diffraction", "surface-paired"]
+        self.invoke(*pair, "--ri", "1.31", ".03", fail=True)
+        self.invoke(*pair, "--particle", "2", "1.3", "1", fail=True)
+        self.invoke(*pair, "--depth", "31", fail=True)
+        self.invoke(*pair, "--hybrid", ".01", fail=True)
+        self.invoke(*opt, "--diffraction", "volume", fail=True)
+
     def test_preset(self):
         a = json.loads(self.invoke("--dry-run", "--k-eq", "40", "--backend", "cuda"))
         self.assertEqual(

@@ -58,11 +58,13 @@ def parser(default_backend):
     p.add_argument("--output", dest="folder", required=True, type=Path, help="new directory")
     p.add_argument(
         "--diffraction", choices=("surface", "surface-strict", "surface-paired", "volume", "fresnel-tir", "fresnel-edge", "fresnel-paired"), default="surface",
-        help="CPU: surface (default), surface-strict keeps small fragments, experimental volume, TIR filter or TIR with an edge power estimate (type 1 or 10, outer sidewalls only for 10). surface-paired and fresnel-paired include backward path pairs for type 1 or 10, depth 1..30",
+        help="CPU and CUDA support surface, surface-strict (keep small fragments), and "
+             "surface-paired (reciprocal paths, type 1 or 10, real n>=1, depth 1..30). "
+             "Volume and Fresnel laws require CPU. See docs/surface_paired_ru",
     )
     p.add_argument(
         "--outgoing-eps", type=float,
-        help="optional CPU azimuth/polar thinning for type 1/10, absolute phase tail in [1e-14,0.01]",
+        help="optional CPU or CUDA azimuth/polar thinning for type 1/10, absolute phase tail in [1e-14,0.01]",
     )
     p.add_argument(
         "--backend", choices=("cpu", "cuda"), default=default_backend, help="default: %(default)s"
@@ -159,8 +161,10 @@ def check(p, a):
         "shape": shape,
     }
     if a.diffraction != "surface" or a.outgoing_eps is not None:
-        if a.backend != "cpu" or a.hybrid is not None:
-            p.error("experimental diffraction and --outgoing-eps need the direct CPU T-matrix mode")
+        if a.hybrid is not None:
+            p.error("experimental diffraction and --outgoing-eps require direct T mode")
+        if a.backend == "cuda" and a.diffraction not in ("surface", "surface-strict", "surface-paired"):
+            p.error("volume and Fresnel laws require direct CPU T mode")
         if shape.kind not in (1, 10):
             p.error("experimental diffraction and --outgoing-eps cover particle types 1 and 10 only")
     if a.diffraction in ("surface-paired", "volume", "fresnel-tir", "fresnel-edge", "fresnel-paired") and (shape.kappa or a.ri[0] < 1 or a.depth < 1):
@@ -323,7 +327,7 @@ def main(default_backend, argv):
 
         return calculate(a, optics)
     worker = "po_cuda" if a.backend == "cuda" else "po_jones"
-    if a.diffraction != "surface":
+    if a.backend == "cpu" and a.diffraction != "surface":
         from fields import WORKERS
 
         worker = WORKERS[a.diffraction]

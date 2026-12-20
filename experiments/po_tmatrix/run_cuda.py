@@ -111,11 +111,22 @@ def calculate(
     d = a.folder
     d.mkdir(exist_ok=False, parents=True)
     startup = time.perf_counter()
+    law = getattr(a, "diffraction", "surface")
+    paired = law == "surface-paired"
+    strict = law == "surface-strict"
+    adaptive = None
+    if getattr(a, "outgoing_eps", None) is not None:
+        from outgrid import outgoing
+
+        adaptive = outgoing(a.ka, a.nout, a.lout, shape, aspect, False, a.outgoing_eps)
+    points = 2 * a.nout**2 if adaptive is None else len(adaptive[2])
     with CudaSource.launch(
         a.ka,
         a.depth,
-        2 * a.nout**2,
+        points,
         a.batch,
+        paired=paired,
+        strict=strict,
         index=index,
         wavelength=wavelength,
         aspect=aspect,
@@ -140,8 +151,12 @@ def calculate(
             device=torch.cuda.get_device_name(),
             polar_backend="cuda" if _polar_kernel() is not None else "numpy",
             incidences=shape.symmetry.incidences(a.nt, a.nphi),
-            detectors=2 * a.nout**2,
+            detectors=points,
         )
+        if paired:
+            meta["pair_order"] = a.lout
+        if adaptive is not None:
+            meta.update(adaptive[-1])
         ms, b, t = gpu_project(
             a.ka,
             a.depth,
@@ -153,6 +168,9 @@ def calculate(
             a.batch,
             a.pilot,
             worker=worker,
+            adaptive=adaptive,
+            paired=paired,
+            strict=strict,
             wavelength=wavelength,
             index=index,
             aspect=aspect,

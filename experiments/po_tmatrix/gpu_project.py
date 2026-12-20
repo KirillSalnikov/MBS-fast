@@ -32,6 +32,8 @@ class CudaSource:
         batch,
         *,
         ipc=True,
+        paired=False,
+        strict=False,
         beam_importance=0.0,
         index=1.3116,
         wavelength=0.532,
@@ -51,6 +53,14 @@ class CudaSource:
         cmd = [Path(__file__).with_name("po_cuda"), *map(str, args)]
         if not 0 <= beam_importance < 1:
             raise ValueError("relative beam importance must be in [0,1)")
+        if strict:
+            if paired or shape.kind not in (1, 10):
+                raise ValueError("use strict surface with type 1 or 10")
+            cmd.insert(1, "--surface-strict")
+        if paired:
+            if not ipc or beam_importance or shape.kind not in (1, 10) or shape.kappa or index < 1 or not 1 <= depth <= 30:
+                raise ValueError("CUDA surface pairs require IPC, real n>=1, type 1 or 10, depth 1..30 and no cutoff")
+            cmd.insert(1, "--surface-paired")
         shape.extend(cmd, ka, beam_importance)
         return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
@@ -61,6 +71,8 @@ class CudaSource:
 
         self.ptr = ct.c_void_p()
         self.ipc = ipc
+        self.paired = optics.get("paired", False)
+        self.increment = None
         self.n = len(grid)
         self.batch = batch
         self.p = None
@@ -141,6 +153,11 @@ class CudaSource:
             raise RuntimeError("invalid CUDA batch length")
         import torch
 
+        if self.paired:
+            # The increment is in physical Jones units, with the detector
+            # axes already brought to the incident laboratory basis.
+            extra = np.frombuffer(self.read(n * 64), np.complex128).reshape(n, 2, 2)
+            self.increment = gpu(extra.astype(np.complex64))
         j = torch.empty(shape, device="cuda", dtype=torch.complex64)
         self.check(self.rt.cudaMemcpy(j.data_ptr(), self.ptr, j.numel() * 8, 3))
         # Device-to-device cudaMemcpy can be asynchronous with respect to the host.
@@ -260,7 +277,29 @@ def sector_data(ms, nrows, sym=D6H):
         yield (s, h), idx(ids), idx(rev), len(rows), sign
 
 
-def folded_output(to, scale, lout, npo, limit, packet_width, *, rows=None, orders=None):
+def _ring_indices(rings, orders):
+    """Gather each signed azimuth m modulo the local rather than global width."""
+    widths = np.repeat([n for n, _ in rings], [r for _, r in rings])[:, None]
+    starts = widths.cumsum(axis=0) - widths
+    return (starts + np.asarray(orders)[None, :] % widths).ravel()
+
+
+def _ring_fft(j, rings):
+    """Unnormalised forward FFT per polar node, batched by equal azimuthal width."""
+    import torch
+
+    first = 0
+    spectra = []
+    for m, count in rings:
+        last = first + count * m
+        slab = j[:, first:last].reshape(len(j), count, m, 2, 2)
+        spectra.append(torch.fft.fft(slab, dim=2).flatten(1, 2))
+        first = last
+    return torch.cat(spectra, dim=1)
+
+
+def folded_output(to, scale, lout, npo, limit, packet_width, *, rows=None, orders=None,
+                  adaptive_rings=None):
     """One polar matrix for both signs of m and both polarizations.
 
     For m>=0 write the weighted conjugate row as [a,b]. Its partner
@@ -305,17 +344,27 @@ def folded_output(to, scale, lout, npo, limit, packet_width, *, rows=None, order
                 loc[neg], loc[neg + 1] = pos + 2, pos + 3
         offset += left.shape[0] * height * 4
         phase = gpu(((-1.0) ** ms)[:, None] * np.array([1.0, 1j]))
-        blocks.append((left, idx(np.r_[ms, -ms] % npo), phase))
+        az = np.r_[ms, -ms]
+        flat = az % npo if adaptive_rings is None else _ring_indices(adaptive_rings, az)
+        blocks.append((left, idx(flat), phase))
     loc = select_output(loc, rows)
 
     def transform(j):
         n = len(j)
-        z = torch.fft.fft(j.reshape(n, nout, npo, 2, 2), dim=2)
+        if adaptive_rings is None:
+            z = torch.fft.fft(j.reshape(n, nout, npo, 2, 2), dim=2)
+        else:
+            z = _ring_fft(j, adaptive_rings)
         out = z.new_empty((offset, 2 * n))
         pos = 0
         for left, az, phase in blocks:
             k, height = left.shape[:2]
-            fields = z.index_select(2, az).permute(2, 1, 3, 0, 4).reshape(2, k, nout, 2, n * 2)
+            if adaptive_rings is None:
+                selected = z.index_select(2, az)
+            else:
+                selected = z.index_select(1, az).view(n, nout, 2 * k, 2, 2)
+            fields = selected.permute(2, 1, 3, 0, 4).reshape(2, k, nout, 2, n * 2)
+            del selected
             u, v = fields[0].unbind(2)
             um, vm = fields[1].unbind(2)
             rhs = torch.stack((u, -v, -um, vm, v, u, vm, um), dim=2).view(k, 2 * nout, 8 * n)
@@ -340,7 +389,7 @@ def select_output(loc, rows):
 
 
 def output_transform(
-    lout, nout, face=None, azimuths=None, *, packet_width=1, max_m=None, rows=None
+    lout, nout, face=None, azimuths=None, *, packet_width=1, max_m=None, rows=None, adaptive=None
 ):
     """Return the detector grid and the outgoing Jones-to-multipole transform."""
     import torch
@@ -348,22 +397,31 @@ def output_transform(
     om = modes(lout)
     nr = om.shape[1]
     npo = 2 * nout if azimuths is None else azimuths
-    mu, wo = roots_legendre(nout)
-    to = np.arccos(mu)
-    grid = detectors(to[:, None], np.arange(npo) * 2 * np.pi / npo)
+    adaptive_rings = None
+    if adaptive is None:
+        mu, wo = roots_legendre(nout)
+        to = np.arccos(mu)
+        weights = wo * (2 * np.pi / npo)
+        grid = detectors(to[:, None], np.arange(npo) * 2 * np.pi / npo)
+    else:
+        if face is not None or azimuths is not None:
+            raise ValueError("use the direct transform with an adaptive outgoing grid")
+        to, weights, grid, adaptive_rings, _ = adaptive
+        nout = len(to)
     if face is None:
         from packet_basis import WIDTHS, project_rows
 
         limit = lout if max_m is None else max_m
         if not 0 <= limit <= lout or npo < 2 * limit + 1 or packet_width not in WIDTHS:
             raise ValueError("invalid output spectrum or packet width")
-        scale = np.repeat(wo * (2 * np.pi / npo), 2)
+        scale = np.repeat(weights, 2)
         # On small grids the extra column permutations cost more than the
         # padded basis. Keep the single GEMM for those calls.
         orders = None if rows is None else np.unique(abs(om[1, rows]))
         if lout >= 96:
             return grid, folded_output(
-                to, scale, lout, npo, limit, packet_width, rows=rows, orders=orders
+                to, scale, lout, npo, limit, packet_width, rows=rows, orders=orders,
+                adaptive_rings=adaptive_rings,
             )
         az = np.arange(-limit, limit + 1) if rows is None else np.unique(om[1, rows])
         size = 2 * lout
@@ -405,12 +463,18 @@ def output_transform(
                 loc[ids[:count]] = j * size + h * count + np.arange(count)
         loc = select_output(loc, None)
         left = gpu(left)
-    az = idx(az % npo)
+    az_count = len(az)
+    az = idx(az % npo if adaptive_rings is None else _ring_indices(adaptive_rings, az))
 
     def transform(j):
         n = len(j)
-        z = torch.fft.fft(j.reshape(n, nout, npo, 2, 2), dim=2)
-        rings = z.index_select(2, az).permute(2, 1, 3, 0, 4).reshape(len(az), 2 * nout, n * 2)
+        if adaptive_rings is None:
+            z = torch.fft.fft(j.reshape(n, nout, npo, 2, 2), dim=2)
+            selected = z.index_select(2, az)
+        else:
+            z = _ring_fft(j, adaptive_rings)
+            selected = z.index_select(1, az).view(n, nout, az_count, 2, 2)
+        rings = selected.permute(2, 1, 3, 0, 4).reshape(az_count, 2 * nout, n * 2)
         return torch.bmm(left, rings).reshape(-1, n * 2).index_select(0, loc)
 
     return grid, transform
@@ -493,6 +557,31 @@ def _separate_inputs(ms, nr, phase, blocks, nphi, steps):
     return slab, buf, plans
 
 
+def _pair_projector(om, polar, phase, limit):
+    """Meridional basis at the antipode, with the two polarization parities."""
+    import torch
+
+    nr = om.shape[1]
+    ell, _, pol = om
+    sign = (1 - 2 * ((ell + pol) % 2)) * (4 * np.pi / (limit * (limit + 2)))
+    # gpu_project factors out the incident quadrature weight, so no weight
+    # should be divided out here. Store just the output degrees.
+    vectors = (polar[:, :, :nr].conj() * gpu(sign)).transpose(1, 2).contiguous()
+    factors = phase[:, :nr].conj().resolve_conj().contiguous()
+
+    def add(out, delta, ti, pi):
+        # Limit extra workspace to a few MiB per temporary even if the
+        # user requests a large batch on the optical worker.
+        tile = max(1, (16 << 20) // (nr * 16))
+        for lo in range(0, len(ti), tile):
+            s = slice(lo, min(len(ti), lo + tile))
+            patch = torch.bmm(vectors.index_select(0, ti[s]), delta[s])
+            patch.mul_(factors.index_select(0, pi[s])[:, :, None])
+            out[:, 2 * s.start : 2 * s.stop].add_(patch.transpose(0, 1).reshape(nr, -1))
+
+    return add
+
+
 def gpu_project(
     ka,
     depth,
@@ -509,6 +598,9 @@ def gpu_project(
     index=1.3116,
     aspect=DEFAULT_ASPECT,
     shape=DEFAULT_SHAPE,
+    adaptive=None,
+    paired=False,
+    strict=False,
 ):
     import torch
 
@@ -521,8 +613,9 @@ def gpu_project(
     nr = om.shape[1]
     sym = shape.symmetry
     inc, wi = incident(nt, nphi, sym)
-    grid, transform = output_transform(lout, nout)
+    grid, transform = output_transform(lout, nout, adaptive=adaptive)
     polar, phase, ti, pi = polar_data(ms, inc)
+    add_pair = _pair_projector(om, polar, phase, lout) if paired else None
     sets = list(sector_data(ms, nr, sym))
     blocks = {
         key: torch.zeros((n, len(ids)), dtype=torch.complex64, device="cuda")
@@ -538,6 +631,8 @@ def gpu_project(
         grid,
         batch,
         worker=worker,
+        paired=paired,
+        strict=strict,
         wavelength=wavelength,
         index=index,
         aspect=aspect,
@@ -558,6 +653,8 @@ def gpu_project(
             j = next(fields)
             t1 = stamp()
             out = transform(j)
+            if paired:
+                add_pair(out, src.increment, ti[sl], pi[sl])
             t2 = stamp()
             if plan is None:
                 right = polar[ti[sl]] * phase[pi[sl], None, :]
