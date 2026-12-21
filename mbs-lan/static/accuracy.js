@@ -38,7 +38,7 @@ function queueAccuracy(j) {
 function phaseText(j) {
   const phase=j.live?.phase||j.phase;
   const labels={
-    calibrating:'Калибровка',selecting_depth:'Подбор глубины',depth_selection:'Подбор глубины',
+    checkpoint_restore:'Загрузка чекпоинта',calibrating:'Калибровка',selecting_depth:'Подбор глубины',depth_selection:'Подбор глубины',
     evaluating:'Расчёт матрицы',interpolation_validation:'Проверка интерполяции',
     phi_recheck:'Повторная проверка φ',correction_subround:'Уточнение поправок',
     final_checks:'Итоговая проверка',independent_validation:'Независимая проверка',
@@ -55,6 +55,7 @@ function needsEstimate(j) {
 
 function estimateHeadline(j) {
   const p=j.live||{};
+  if(p.phase==='checkpoint_restore')return 'Ожидание данных';
   if(unavailableBound(j.error))return 'Ошибка пока не определена';
   if(j.error!=null)return errorPercent(j.error);
   if((p.phase||j.phase)==='calibrating')return 'Идёт калибровка';
@@ -75,7 +76,9 @@ function progressPanel(j) {
   const p=j.live||{}, angles=p.angles, round=p.round??j.round;
   const hint=[], depth=[];
   const metric=(label,value,note)=>'<div><small>'+label+'</small><strong>'+value+'</strong><small>'+note+'</small></div>';
-  if(angles){
+  if(p.phase==='checkpoint_restore'){
+    hint.push('Процесс запущен. Ждём данных от нового контроллера.');
+  }else if(angles){
     hint.push('В матрице раунда '+fmt(p.matrix_round,0)+' у <b>'+fmt(angles.count,0)+' из '+fmt(angles.total,0)+
       ' рассчитанных углов</b> 95%-й интервал для M11 включает ноль. Поэтому для отношений Mij/M11 пока нет конечной оценки ошибки.');
     hint.push('Наибольшая относительная неопределённость M11 среди этих углов — '+errorPercent(angles.peak,2)+
@@ -119,4 +122,12 @@ function progressPanel(j) {
      metric('Глубина отражений',j.n==null?'—':'n = '+fmt(j.n,0),p.depth_passed?'Пилот пройден':p.depth_passed===false?'Пилот не пройден':'')+
      (p.blocks!=null?metric('Блоков за этап',fmt(p.blocks,0),p.elapsed!=null?'Время этапа '+duration(p.elapsed):''):'')+'</div>'+
      (hint.length?'<p>'+hint.join(' ')+'</p>':'')+(depth.length?'<p class="depthWarning">'+depth.join(' ')+'</p>':'')+'</section>';
+}
+
+function checkpointNote(j){
+  if(j.checkpoint_phase==='queued')return '<small>Ожидает продолжения с чекпоинта'+
+    (j.checkpoint_time?' · '+esc(dateTime(j.checkpoint_time)):'')+'</small>';
+  if(j.checkpoint_phase==='restored')return '<small>Продолжен с чекпоинта</small>';
+  if(j.checkpoint_phase==='requested')return '<small>Запуск с чекпоинта</small>';
+  return '';
 }

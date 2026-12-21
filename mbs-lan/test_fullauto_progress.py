@@ -56,3 +56,27 @@ def test_no_guess_on_invalid_snapshot(tmp_path):
     assert 'angles' not in fullauto_live(tmp_path,status)
     (tmp_path/'execution_progress.json').write_text('{')
     assert 'phase' not in fullauto_live(tmp_path,status)
+
+
+def test_checkpoint_phase_rejects_previous_invocation(tmp_path):
+    from fullauto_progress import checkpoint_phase
+    job=dict(state='queued',restore_attempt=True,output=str(tmp_path),command=['solver','--checkpoint'],
+             pid=41,started=10,lifecycle_ack='token')
+    req=dict(action='resume',token='token')
+    assert checkpoint_phase(job,req)=='queued'
+    job.update(state='running',restore_attempt=False)
+    put(tmp_path/'execution_progress.json',controller_pid=21)
+    assert checkpoint_phase(job,req)=='loading'
+    assert checkpoint_phase(job,dict(req,token='other')) is None
+    put(tmp_path/'execution_progress.json',controller_pid=41)
+    assert checkpoint_phase(job,req)=='requested'
+    storage=tmp_path/'fullauto_storage.json'
+    put(storage,restore_reflink_payload_bytes=8192)
+    assert checkpoint_phase(job,req)=='restored'
+    put(tmp_path/'execution_progress.json',controller_pid=21)
+    assert checkpoint_phase(job,req)=='loading'
+    put(tmp_path/'execution_progress.json',controller_pid=41)
+    job['started']=storage.stat().st_mtime+1
+    assert checkpoint_phase(job,req)=='loading'
+    job['state']='stopped'
+    assert checkpoint_phase(job,req) is None

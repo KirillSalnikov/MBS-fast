@@ -282,6 +282,8 @@ function queueFolder(j){
  return matrix+'<button type="button" class="secondary copyPath queueCopy" data-value="'+esc(j.output)+'" title="'+esc(j.output)+'">'+label+' · копировать</button>';
 }
 function queueTransfer(j){
+ const resume=checkpointNote(j);
+ if(resume)return resume;
  if(j.transfer_mode==='checkpoint')return '<small>С чекпоинта контроллера</small>';
  if(j.transfer_mode==='verified_jobs')return '<small>С проверенных блоков</small>';
  if(j.transfer_mode==='fresh')return j.refinement_mode==='fresh'?'':'<small>Новый запуск по сохранённым параметрам</small>';

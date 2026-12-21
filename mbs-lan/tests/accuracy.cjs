@@ -51,3 +51,12 @@ test('live progress distinguishes calibration, an older matrix and an unresolved
  assert(!context.needsEstimate({state:'running',method:'adda'}));
  assert(!context.needsEstimate({...j,error:1.2}));
 });
+test('checkpoint labels separate queued, loading and confirmed restore',()=>{
+ Object.assign(context,{esc:String,clock:String,dateTime:String,duration:String});
+ assert.match(context.checkpointNote({checkpoint_phase:'queued',checkpoint_time:200}),/продолжения с чекпоинта · 200/);
+ assert.equal(context.checkpointNote({}),'');
+ assert.match(context.checkpointNote({checkpoint_phase:'restored'}),/Продолжен с чекпоинта/);
+ const j={state:'running',live:{phase:'checkpoint_restore'}};
+ assert.match(context.progressPanel(j),/Загрузка чекпоинта/);
+ assert.match(context.queueAccuracy(j),/Ожидание данных/);
+});

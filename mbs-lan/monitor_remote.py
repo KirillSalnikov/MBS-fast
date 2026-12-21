@@ -187,6 +187,16 @@ for name, rec in s.get('jobs', {}).items():
     elif rec.get('finished') is not None and rec.get('started') is not None:
         row['elapsed_seconds'] = max(0, rec['finished'] - rec['started'])
     row.update(live_acceptance(name, rec))
+    resume = checkpoint_phase(rec, meta.get('lan_lifecycle') or {})
+    if resume:
+        row['checkpoint_phase'] = resume
+        if resume == 'queued':
+            saved = checkpoint(rec)
+            row['checkpoint_time'] = saved['time'] if saved else None
+        if resume == 'loading':
+            # The old process's progress files may survive a reboot.
+            row.update(phase='checkpoint_restore', live={'phase':'checkpoint_restore'},
+                       error=None, round=None, counts=None)
     jobs.append(row)
 disks = []
 for p in [Path('/'), r, Path('/mnt/mbs-data')]:

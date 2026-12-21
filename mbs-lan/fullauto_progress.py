@@ -116,3 +116,26 @@ def fullauto_live(output, status, cached=None):
         if pilot.get('reference_failed'):
             result['reference_failed'] = True
     return result
+
+
+def checkpoint_phase(record, request):
+    """Distinguish a scheduled restore from evidence written by this invocation."""
+    if record.get('state') == 'queued' and record.get('restore_attempt'):
+        return 'queued'
+    if (record.get('state') != 'running' or not record.get('output')
+            or not record.get('pid') or not record.get('started')
+            or '--checkpoint' not in (record.get('command') or [])):
+        return None
+    output = Path(record['output'])
+    requested = (request.get('action') == 'resume' and request.get('token')
+                 and request['token'] == record.get('lifecycle_ack') and not record.get('lifecycle_error'))
+    # Restoring a checkpoint can re-create old progress files with new mtimes.
+    work, stamp = _live_json(output / 'execution_progress.json')
+    if not stamp or stamp < record['started'] or work.get('controller_pid') != record['pid']:
+        return 'loading' if requested else None
+    storage, stamp = _live_json(output / 'fullauto_storage.json')
+    if stamp and stamp >= record['started']:
+        for key in ('restore_reflink_payload_bytes', 'restore_backed_bytes'):
+            if _live_number(storage.get(key)) and storage[key] > 0:
+                return 'restored'
+    return 'requested' if requested else None
