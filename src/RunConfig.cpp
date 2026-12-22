@@ -1255,6 +1255,12 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
                 Fail("GPU workers require fixed GPU selection without compatible dispatch overrides.","use compatible dispatch separately, or keep the original worker placement.");
         }
     }
+    if(args.IsCatched("fullauto_relocate")){
+        const auto mode=args.GetStringValue("fullauto_relocate");
+        if((mode!="check"&&mode!="run")||!args.IsCatched("fullauto")||!args.IsCatched("fullauto_resume_compatible")
+            ||!args.IsCatched("fullauto_dispatch_gpus")||!args.IsCatched("fullauto_dispatch_threads")||!args.IsCatched("checkpoint"))
+            Fail("Invalid certified relocation.","Use check or run with compatible fullauto, checkpoint and explicit dispatch resources.");
+    }
     if(args.IsCatched("fullauto_dispatch_threads")){
         RequirePositiveInt(args,"fullauto_dispatch_threads");
         if(!args.IsCatched("fullauto")||!config.useGpu||config.method!=RunMethod::PhysicalOptics)

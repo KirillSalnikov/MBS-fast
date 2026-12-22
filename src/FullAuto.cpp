@@ -21,6 +21,7 @@
 #include "GOMirror.h"
 #include "cuda/GpuSupport.h"
 #include "FullAutoDispatchReplay.h"
+#include "FullAutoRelocation.h"
 #include "RuntimeInfo.h"
 #include "WorkerProtocol.h"
 #include "WorkerMemoryStage.h"
@@ -888,6 +889,7 @@ struct CheckpointYield {};
 struct Engine {
     const ArgPP& args;const RunConfig& config;std::string exe,root,signature,binaryHash,weightFile;
     std::string compatibleBinary,compatibleHash;
+    FullAutoRelocation::Ticket relocation;
     bool certifiedCutoffOrigin=false;
     std::set<std::string> certifiedCutoffSources;
     std::string publicRoot,lastCompactGeneration;double compactPublishedAt=-1;
@@ -1611,15 +1613,35 @@ struct Engine {
             Require(Exists(root+"/configuration.txt")&&Exists(root+"/controller_command.json")&&Exists(root+"/fullauto_parameters.json"),
                 "compatible resume requires an existing fullauto result");
             compatibleHash=FileHash(compatibleBinary);
-            const std::string oldVersion=ExecutableVersion(compatibleBinary),newVersion=ExecutableVersion(exe);
+            const std::string newVersion=ExecutableVersion(exe);
+            if(args.IsCatched("fullauto_relocate")){
+                const char* mask=getenv("CUDA_VISIBLE_DEVICES");
+                Require(config.useGpu&&coherent&&!go&&!refinementWindow&&!autoGpus&&gpuWorkers==1
+                    &&args.IsCatched("p")&&!args.IsCatched("pf")&&!args.IsCatched("tgrid")&&!args.IsCatched("adaptive_config")
+                    &&gpus.size()==1&&dispatchGpus==gpus&&dispatchThreads>0&&mask&&gpus.front()==mask
+                    &&args.GetStringValue("fullauto_dispatch_gpus")=="0"&&args.IsCatched("fullauto_gpus")
+                    &&args.GetStringValue("fullauto_gpus")=="0"&&args.IsCatched("checkpoint")
+                    &&Exists(root+"/memory_storage_v1.txt")&&Exists(root+"/fullauto_checkpoint.bin"),
+                    "relocation needs a memory checkpoint, built-in geometry, coherent PO and one explicit CUDA device");
+                char host[256]={};Require(gethostname(host,sizeof(host)-1)==0,"cannot determine relocation host");
+                relocation=FullAutoRelocation::Verify(Read(root+"/relocation_v1.tsv"),root,host,compatibleHash,binaryHash,
+                    newVersion,Hash,[this](const std::string& name){return Read(root+"/"+name);});
+                relocation.verifyOnly=args.GetStringValue("fullauto_relocate")=="check";
+                // Keep the original sampling identity separate from physical
+                // dispatch. Workers use WorkerGpus() and dispatchThreads.
+                gpus.front()=relocation.sourceMask;
+                workerThreads=relocation.threads;
+                analyticMeanThreads=relocation.meanThreads;
+            }
+            const std::string oldVersion=relocation.Active()?relocation.sourceVersion:ExecutableVersion(compatibleBinary);
             const size_t oldLine=oldVersion.find('\n'),newLine=newVersion.find('\n');
-            Require(oldLine!=std::string::npos&&(oldVersion.substr(0,oldLine)=="MBS-fast 8ae9e85"||oldVersion.substr(0,oldLine)=="MBS-fast 89f83a3"||oldVersion.substr(0,oldLine)=="MBS-fast 336ef78"||oldVersion.substr(0,oldLine)=="MBS-fast ef50662"||oldVersion.substr(0,oldLine)=="MBS-fast a866f0d"||oldVersion.substr(0,oldLine)=="MBS-fast bbe6cea"||oldVersion.substr(0,oldLine)=="MBS-fast 3522122"||oldVersion.substr(0,oldLine)=="MBS-fast 0ee3a83"||oldVersion.substr(0,oldLine)=="MBS-fast e26308f"||VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash)),
+            Require(oldLine!=std::string::npos&&(relocation.Active()||oldVersion.substr(0,oldLine)=="MBS-fast 8ae9e85"||oldVersion.substr(0,oldLine)=="MBS-fast 89f83a3"||oldVersion.substr(0,oldLine)=="MBS-fast 336ef78"||oldVersion.substr(0,oldLine)=="MBS-fast ef50662"||oldVersion.substr(0,oldLine)=="MBS-fast a866f0d"||oldVersion.substr(0,oldLine)=="MBS-fast bbe6cea"||oldVersion.substr(0,oldLine)=="MBS-fast 3522122"||oldVersion.substr(0,oldLine)=="MBS-fast 0ee3a83"||oldVersion.substr(0,oldLine)=="MBS-fast e26308f"||VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash)),
                 "compatible resume requires a known origin or a native-compatibility.tsv receipt for these exact binaries");
             const bool certifiedPhaseBridge=config.refractiveImag==0.0
                 &&newLine!=std::string::npos&&oldLine!=std::string::npos
                 &&FullAutoDoubleSingleProfileBridge(oldVersion.substr(oldLine),newVersion.substr(newLine))
                 &&VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash,true);
-            Require(newLine!=std::string::npos&&(oldVersion.substr(oldLine)==newVersion.substr(newLine)||certifiedPhaseBridge),
+            Require(newLine!=std::string::npos&&(oldVersion.substr(oldLine)==newVersion.substr(newLine)||certifiedPhaseBridge||relocation.Active()),
                 "compatible resume requires identical CUDA architecture, precision, phase math, compiler, OpenMP and MPI profiles");
             // Legacy allowlists and cross-phase bridges are not evidence for
             // combining new native windows with the previous executable.
@@ -1657,6 +1679,11 @@ struct Engine {
             if(argv[i][0]=='-'&&option=="checkpoint"&&fingerprintMemory)continue;
             if(argv[i][0]=='-' && (option=="fullauto-dispatch-pipeline"||option=="fullauto_dispatch_pipeline"||option=="fullauto-cutoff-upgrade"||option=="fullauto_cutoff_upgrade"||option=="fullauto-resume-compatible"||option=="fullauto_resume_compatible"||option=="fullauto-dispatch-gpus"||option=="fullauto_dispatch_gpus"||option=="fullauto-dispatch-threads"||option=="fullauto_dispatch_threads"||option=="fullauto-final-checks"||option=="fullauto_final_checks")){++i;continue;}
             if(argv[i][0]=='-'&&(option=="fullauto-refine-window"||option=="fullauto_refine_window")){i+=3;continue;}
+            if(argv[i][0]=='-'&&(option=="fullauto-relocate"||option=="fullauto_relocate")){++i;continue;}
+            if(relocation.Active()&&i>1&&std::string(argv[i-1])=="--output"){
+                Require(root==argv[i],"relocated output must use its canonical absolute path");
+                fingerprint<<relocation.sourceRoot<<'\n';continue;
+            }
             fingerprint<<argv[i]<<'\n';
         }
         // Canonical reconstruction avoids shell quoting and option aliases.
@@ -1693,12 +1720,12 @@ struct Engine {
             }),opticalEnvironment.active.end());
         fingerprint<<FormatRuntimeEnvironmentReport(opticalEnvironment);
         char host[256]={};Require(gethostname(host,sizeof(host)-1)==0,"cannot determine host identity");
-        fingerprint<<"host="<<host<<"\nthreads="<<workerThreads<<"\nanalytic_mean_threads="<<analyticMeanThreads<<'\n';
+        fingerprint<<"host="<<(relocation.Active()?relocation.sourceHost:std::string(host))<<"\nthreads="<<workerThreads<<"\nanalytic_mean_threads="<<analyticMeanThreads<<'\n';
         // Only the automatic two-worker layout adds a line, so single-worker
         // identities stay as they were (compatible resume compares them).
         if(automaticGpuWorkers>1)fingerprint<<"automatic_gpu_workers="<<automaticGpuWorkers<<'\n';
         const auto maskAt=size_t(fingerprint.tellp());
-        const char* visible=getenv("CUDA_VISIBLE_DEVICES");fingerprint<<"visible="<<(visible?visible:"")<<'\n';
+        const char* visible=getenv("CUDA_VISIBLE_DEVICES");fingerprint<<"visible="<<(relocation.Active()?relocation.sourceMask:std::string(visible?visible:""))<<'\n';
         for(const auto& gpu:gpus)fingerprint<<"gpu="<<gpu<<'\n';
         if(capNonconvexDepth)fingerprint<<"\nnonconvex-finite-ceiling-12";
         if(certifiedCutoffOrigin && config.useGpu && !go && !autoGpus && dispatchThreads>0
@@ -1725,7 +1752,7 @@ struct Engine {
             legacy.erase(implicitShadowFingerprint,field.size());
             const std::string legacySignature=Hash(legacy);
             if(Read(root+"/configuration.txt")==legacySignature+"\n"){
-                Require(VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash),
+                Require(relocation.Active()||VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash),
                         "legacy projected-shadow resume requires numerical certification of the exact binaries");
                 Require(base.at(implicitShadowBase)=="--po-shadow-model"&&base.at(implicitShadowBase+1)=="projected",
                         "invalid implicit shadow worker recipe");
@@ -1751,6 +1778,8 @@ struct Engine {
             base.push_back("--no-gpu-trace-prefilter");
             signature = Hash(signature+"\njoined_rosette_cpu_facets_v1");
         }
+        Require(!relocation.Active()||relocation.signature==signature,
+            "relocation refused: reconstructed configuration differs from the original");
         std::ostringstream supplied;supplied<<"{\"priority\":\"explicit CLI > config file > automatic selection\",\"options\":[";bool first=true;
         for(const auto& spec:GetCliOptionSpecs())if(args.IsCatched(spec.key)){
             supplied<<(first?"":",")<<"{\"flag\":"<<Quoted(CliCanonicalFlag(spec.key))<<",\"policy\":"<<Quoted(FullAutoOptionPolicy(spec.key))<<",\"values\":[";
@@ -3504,6 +3533,17 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
     Require(controller->go||controller->mirrorPolicy!="on"||!controller->symmetryChecks||bodyXZMirror,
             "geometry has no verified body xz reflection; use full gamma");
     Lock lock(controller->root+"/controller.lock");
+    if(controller->relocation.verifyOnly){
+        // No publication, sampling or checkpoint write on the check path.
+        const auto& root=controller->root;
+        FullAutoMemoryStore::Store preview(root,128u<<20,root,32u<<20,FullAutoMemoryStore::ExtOutput(root));
+        preview.RelocateFrom(controller->relocation.sourceRoot);
+        Require(preview.Restore(root+"/fullauto_checkpoint.bin")==controller->signature+"\n","relocation checkpoint identity mismatch");
+        Require(preview.IsDirectory(root+"/jobs")&&preview.Stats().files>0,"empty relocation store");
+        std::cout<<"relocation verified: "<<controller->signature<<" files="<<preview.Stats().files
+                 <<" adaptive="<<preview.Exists(root+"/adaptive_checkpoint.tsv")<<'\n';
+        return 0;
+    }
     std::unique_ptr<Lock> refinementLock;
     if(controller->refinementWindow){PrepareRefinementWindow(*controller);refinementLock.reset(new Lock(controller->root+"/controller.lock"));}
     controller->ConfigureMemoryStorage();
@@ -3560,6 +3600,12 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
     // the original JSON; signature validation checks result-affecting values.
     if(!Exists(commandFile))Atomic(commandFile,replay.str());
     if(!controller->compatibleHash.empty())Atomic(controller->root+"/controller_resume_command.json",replay.str());
+    if(controller->relocation.Active())
+        controller->Record(controller->root+"/relocation_resume.json",
+            "{\"source_host\":"+Quoted(controller->relocation.sourceHost)
+            +",\"source_root\":"+Quoted(controller->relocation.sourceRoot)
+            +",\"output\":"+Quoted(controller->root)+",\"dispatch_gpu\":"+Quoted(controller->WorkerGpus().front())
+            +",\"signature\":"+Quoted(controller->signature)+",\"target_binary\":"+Quoted(controller->binaryHash)+"}");
     if(controller->peerDispatchResume)
         controller->Record(controller->root+"/gpu_dispatch_resume.json",
             "{\"policy\":\"certified-single-peer-v1\",\"source_gpu\":"+Quoted(controller->gpus.front())
