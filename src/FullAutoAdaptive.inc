@@ -5,7 +5,16 @@ std::string OutputDecisionPolicyIdentity(const Engine& e){
     return std::string(AngularSamplingPolicy())+"\n"+POOutputInterpolationPolicy(e.go,e.coherent);
 }
 using Budgets=std::vector<std::vector<int>>;
-struct AdaptiveData {std::vector<Samples> levels;std::vector<std::vector<double>> costs;std::vector<double> analytic;std::string sources;};
+using SlopeSamples=std::array<Mueller,8>;
+struct AdaptiveData {
+    std::vector<Samples> levels;std::vector<std::vector<double>> costs;std::vector<double> analytic;std::string sources;
+    std::map<double,SlopeSamples> slopeDelta;
+    // Paired curvature can act on more than one depth difference.
+    std::vector<std::map<double,SlopeSamples>> slopeLevels;
+    std::string slopeReceipt,probeReceipt;
+};
+#include "FullAutoMatchedSlopes.inc"
+#include "FullAutoUniformSlopes.inc"
 std::vector<int> AdaptiveDepths(const Engine& e){
     std::vector<int> depths;for(int d:{std::max(1,e.target-4),std::max(1,e.target-2),e.target})if(depths.empty()||depths.back()!=d)depths.push_back(d);return depths;
 }
@@ -115,8 +124,17 @@ AdaptiveData EvaluateUniformBudget(Engine& e,const std::vector<int>& depths,cons
     auto subsetFor=[&](size_t level,int count,const std::vector<size_t>& rows){
         std::vector<double> subset;for(size_t r:rows)subset.push_back(x[r]);
         if(subset.size()==1){double padding;
-            if(!CachedPrefixPadding(e,count,depths[level],level?depths[level-1]:0,subset[0],seeds,padding))
+            if(!CachedPrefixPadding(e,count,depths[level],level?depths[level-1]:0,subset[0],seeds,padding)){
                 padding=x.size()>1?(x[0]==subset[0]?x.back():x[0]):(e.theta.front()==subset[0]?e.theta.back():e.theta.front());
+                if(prefetch&&depths.size()==1){
+                    const double prior=padding;
+                    padding=StagedPrefixCompanion(e,count,depths[level],subset[0],prior,seeds);
+                    if(padding!=prior)e.Log("staged_prefix_companion","{\"target\":"+Number(subset[0])
+                        +",\"previous_padding\":"+Number(prior)+",\"theta\":"+Number(padding)
+                        +",\"orientations\":"+Number(count)+",\"depth\":"+Number(depths[level])
+                        +",\"phi\":"+Number(e.phi)+"}");
+                }
+            }
             subset.push_back(padding);std::sort(subset.begin(),subset.end());}
         return subset;
     };
@@ -135,7 +153,10 @@ AdaptiveData EvaluateUniformBudget(Engine& e,const std::vector<int>& depths,cons
                         &&(!level||CompleteCachedPrefix(e,group.first,depths[level-1],subset,seeds)))continue;
                 requests.push_back({group.first,0,depths[level],level&&e.depthSharing?depths[level-1]:0,subset});
                 if(level&&!e.depthSharing)requests.push_back({group.first,0,depths[level-1],0,subset});}}
-        if(!requests.empty())e.Prefetch(requests,seeds);
+        if(!requests.empty()){
+            e.AttachLookahead(requests,seeds);
+            e.Prefetch(requests,seeds);
+        }
     }
     for(size_t pass=0;pass<depths.size();++pass){
         const size_t level=sharedMiddle?2-pass:(pairedBase&&pass<2?1-pass:pass);
@@ -197,6 +218,13 @@ std::string ProductionOutputIdentity(const Engine& e,const AdaptiveState& state)
     for(size_t id:state.knots)support<<id<<' ';
     return OutputDecisionPolicyIdentity(e)+"\npo-support-v1 "+Hash(support.str());
 }
+std::string SlopeSourceIdentity(const AdaptiveData& data){
+    std::string key;
+    if(!data.slopeReceipt.empty())
+        key+=(data.slopeLevels.empty()?"\npaired-base-slopes-v1 ":"\npaired-curvature-v1 ")+Hash(data.slopeReceipt);
+    if(!data.probeReceipt.empty())key+="\npaired-output-checks-v1 "+Hash(data.probeReceipt);
+    return key;
+}
 void PromoteCoveredPOIntervals(Engine& e,AdaptiveState& state,const std::vector<size_t>& ids){
     // A gap of two grid indices has exactly one interior output. It is
     // already scheduled by AdaptiveGuards with its own eight scrambles.
@@ -214,9 +242,11 @@ void PromoteCoveredPOIntervals(Engine& e,AdaptiveState& state,const std::vector<
         +",\"production_counts_preserved\":true,\"accuracy_accepted\":false}");
 }
 std::string SaveRoundDiagnostics(Engine& e,const AdaptiveState& state,const AdaptiveData& stage,const Statistics& stats,const std::vector<size_t>& ids,const std::vector<double>& errors,const std::vector<double>& x){
-    const std::string folder=e.root+"/round_snapshots/round"+Number(state.round)+"_"+Hash(stage.sources+"\n"+ProductionOutputIdentity(e,state));
+    const std::string folder=e.root+"/round_snapshots/round"+Number(state.round)+"_"+Hash(stage.sources+"\n"+ProductionOutputIdentity(e,state)+SlopeSourceIdentity(stage));
     Directory(folder);ResidualBudgetFile(e,state,ids,folder);WriteMatrix(folder+"/mueller_evaluated.dat",x,stats.mean);WriteGrid(folder+"/theta_support.csv",Angles(e.theta,state.knots));
     Atomic(folder+"/stage_sources.tsv",stage.sources);
+    if(!stage.slopeReceipt.empty())Atomic(folder+"/matched_slope_sources.tsv",stage.slopeReceipt);
+    if(!stage.probeReceipt.empty())Atomic(folder+"/paired_output_checks.tsv",stage.probeReceipt);
     std::ostringstream table;table<<"theta_deg,is_support,interpolation_residual95,previous_available,half_prefix_stable";
     for(size_t l=0;l<state.counts.size();++l)table<<",N_level"<<l;
     for(int j=0;j<16;++j)table<<",estimated95_M"<<j/4+1<<j%4+1<<"_scaled_M11";
@@ -235,13 +265,13 @@ std::string SaveRoundDiagnostics(Engine& e,const AdaptiveState& state,const Adap
 const char* BudgetPolicy();
 const char* PrefixStabilityPolicy(const Engine&);
 void UpdatePassStreak(Engine& e,AdaptiveState& state,bool passed,const AdaptiveData& data,const std::string& snapshot){
-    const std::string key=Hash(e.ExecutionHash()+data.sources+Number(e.statistical)+" "+Number(e.interpolation)+" "+BudgetPolicy()+" "+ProductionOutputIdentity(e,state)+" "+PrefixStabilityPolicy(e)+" "+Number(passed));
+    const std::string key=Hash(e.ExecutionHash()+data.sources+Number(e.statistical)+" "+Number(e.interpolation)+" "+BudgetPolicy()+" "+ProductionOutputIdentity(e,state)+SlopeSourceIdentity(data)+" "+PrefixStabilityPolicy(e)+" "+Number(passed));
     const std::string path=e.root+"/production_validation_receipt.tsv";bool reused=false;int result=std::min(state.streak,e.stablePasses);
     if(Exists(path)){const auto text=Read(path);const auto end=text.find('\n');Require(end!=std::string::npos&&Hash(text.substr(end+1))==text.substr(0,end),"production validation receipt changed");
         std::istringstream in(text.substr(end+1));std::string signature,savedKey,extra;int count;bool savedPass;
         Require(bool(in>>signature>>savedKey>>count>>savedPass)&&!(in>>extra)&&signature==e.signature&&count>=0,"invalid production validation receipt");
         if(savedKey==key&&savedPass==passed){result=std::min(count,e.stablePasses);reused=true;}
-    }else if(passed&&state.streak>0&&Exists(e.root+"/intermediate_current.json")){
+    }else if(passed&&data.slopeReceipt.empty()&&data.probeReceipt.empty()&&state.streak>0&&Exists(e.root+"/intermediate_current.json")){
         // Legacy checkpoints can already contain this decision's streak. A
         // matching saved estimator must not count again after an upgrade.
         const auto old=CompactJson(Read(e.root+"/intermediate_current.json"));
@@ -346,18 +376,22 @@ struct InterpolationGrowth {
     std::vector<std::pair<size_t,int>> counts;
     std::vector<int> observedCounts;
 };
+struct BudgetResidual {Mueller matrix{},ratio{};bool measured=false,outputOnly=false;};
 struct InterpolationResult {
     Samples output;Matrix matrixErrors,ratioErrors,matrixMeans,matrixNoise,ratioMeans,ratioNoise;
     std::vector<double> errors;std::vector<size_t> bad;double maximum=0;
     std::vector<InterpolationGrowth> growth;
+    std::map<size_t,BudgetResidual> outputChecks;
 };
 #include "FullAutoInterpolationNoise.inc"
 #include "FullAutoCorrectionProbe.inc"
-InterpolationResult InterpolateBudget(const Engine& e,const std::vector<size_t>& knots,const std::vector<size_t>& evaluated,const Samples& samples,
+// The same eight paired estimates, including the influence of both M11
+// denominators, are used for production guards and sparse output checks.
+InterpolationResult PairedInterpolationErrors(const Engine& e,const std::vector<size_t>& knots,
+        const std::vector<size_t>& evaluated,const Samples& samples,const Samples& predicted,
         const AdaptiveData* stage=nullptr,const Budgets* counts=nullptr){
-    InterpolationResult result;result.output.resize(8);result.errors.resize(evaluated.size());result.matrixErrors.resize(evaluated.size());result.ratioErrors.resize(evaluated.size());Samples predicted(8);const auto x=Angles(e.theta,evaluated),sx=Angles(e.theta,knots);const auto support=Support(samples,evaluated,knots);
+    InterpolationResult result;result.errors.resize(evaluated.size());result.matrixErrors.resize(evaluated.size());result.ratioErrors.resize(evaluated.size());
     InitInterpolationNoise(result,evaluated.size());
-    for(int s=0;s<8;++s){predicted[s]=POOutputInterpolate(e.go,e.coherent,sx,support[s],x);result.output[s]=POOutputInterpolate(e.go,e.coherent,sx,support[s],e.theta);}
     const auto delta=Subtract(predicted,samples);const auto mean=Mean(delta),variance=Variance(delta),reference=Mean(samples),prediction=Mean(predicted);
     for(size_t r=0;r<evaluated.size();++r){Require(reference[r][0]>0,"nonpositive interpolation reference");for(int j=0;j<16;++j){result.matrixErrors[r][j]=(std::fabs(mean[r][j])+t95*std::sqrt(variance[r][j]/8))/reference[r][0];result.errors[r]=std::max(result.errors[r],result.matrixErrors[r][j]);
             ObserveInterpolationNoise(e,result,r,j,false,result.matrixErrors[r][j],std::fabs(mean[r][j])/reference[r][0],t95*std::sqrt(variance[r][j]/8)/reference[r][0]);}
@@ -366,12 +400,20 @@ InterpolationResult InterpolateBudget(const Engine& e,const std::vector<size_t>&
             result.ratioErrors[r][j]=std::fabs(a-b)+t95*std::sqrt(variance/8);result.errors[r]=std::max(result.errors[r],result.ratioErrors[r][j]);
             ObserveInterpolationNoise(e,result,r,j,true,result.ratioErrors[r][j],std::fabs(a-b),t95*std::sqrt(variance/8));}
         if(stage&&counts&&result.errors[r]>e.interpolation){
-            PlanInterpolationNoise(e,result.growth[r],*stage,*counts,evaluated,QueryWeights(e,knots,x[r]),evaluated[r],prediction[r],reference[r]);}
+            PlanInterpolationNoise(e,result.growth[r],*stage,*counts,evaluated,QueryWeights(e,knots,e.theta[evaluated[r]]),evaluated[r],prediction[r],reference[r]);}
         result.maximum=std::max(result.maximum,result.errors[r]);if(result.errors[r]>e.interpolation)result.bad.push_back(evaluated[r]);}
     return result;
 }
+InterpolationResult InterpolateBudget(const Engine& e,const std::vector<size_t>& knots,const std::vector<size_t>& evaluated,const Samples& samples,
+        const AdaptiveData* stage=nullptr,const Budgets* counts=nullptr){
+    Samples predicted(8),output(8);const auto x=Angles(e.theta,evaluated),sx=Angles(e.theta,knots);const auto support=Support(samples,evaluated,knots);
+    for(int s=0;s<8;++s){predicted[s]=POOutputInterpolate(e.go,e.coherent,sx,support[s],x);output[s]=POOutputInterpolate(e.go,e.coherent,sx,support[s],e.theta);}
+    auto result=PairedInterpolationErrors(e,knots,evaluated,samples,predicted,stage,counts);
+    result.output.swap(output);
+    return result;
+}
 #include "FullAutoAngleBatch.inc"
-InterpolationResult CommonPrefixInterpolationImpl(Engine& e,const AdaptiveState& state,const std::vector<int>& depths,const std::vector<size_t>& evaluated,const unsigned* seeds,bool mergeWork=false,size_t angleCap=0){
+InterpolationResult CommonPrefixInterpolationImpl(Engine& e,const AdaptiveState& state,const std::vector<int>& depths,const std::vector<size_t>& evaluated,const unsigned* seeds,bool mergeWork=false,size_t angleCap=0,UniformSlopePrefix* prefix=nullptr){
     InterpolationResult result;result.errors.assign(evaluated.size(),0);result.matrixErrors.resize(evaluated.size());result.ratioErrors.resize(evaluated.size());const size_t width=std::min(size_t(4),state.knots.size());
     InitInterpolationNoise(result,evaluated.size());
     const auto groups=FullAutoAuditPlan::Stencils(state.knots,state.counts,evaluated);
@@ -451,6 +493,10 @@ InterpolationResult CommonPrefixInterpolationImpl(Engine& e,const AdaptiveState&
                 result.errors[positions[r]]=std::max(result.errors[positions[r]],error);}
         }
         std::istringstream records(stage.sources);std::string line;while(std::getline(records,line))sources<<groupNumber<<' '<<line<<'\n';
+        if(prefix&&groups.size()==1&&ids==evaluated){
+            prefix->sources=Hash(stage.sources);
+            prefix->levels=std::move(stage.levels);
+        }
         for(size_t id:ids){budgets<<groupNumber<<','<<Number(e.theta[id]);for(const auto& level:ns)budgets<<','<<level[id];budgets<<'\n';}++groupNumber;
     }
     for(size_t r=0;r<evaluated.size();++r){result.maximum=std::max(result.maximum,result.errors[r]);if(result.errors[r]>e.interpolation)result.bad.push_back(evaluated[r]);}
@@ -458,7 +504,7 @@ InterpolationResult CommonPrefixInterpolationImpl(Engine& e,const AdaptiveState&
     Atomic(e.root+"/interpolation_"+label+"_sources.tsv",sources.str());Atomic(e.root+"/interpolation_"+label+"_budgets.csv",budgets.str());return result;
 }
 
-InterpolationResult CommonPrefixInterpolation(Engine& e,const AdaptiveState& state,const std::vector<int>& depths,const std::vector<size_t>& evaluated,const unsigned* seeds){
+InterpolationResult CommonPrefixInterpolation(Engine& e,const AdaptiveState& state,const std::vector<int>& depths,const std::vector<size_t>& evaluated,const unsigned* seeds,UniformSlopePrefix* prefix=nullptr){
     const bool ownResidual=!state.interpolationCounts.empty();
     const size_t productionRules=e.thetaPhi.size();ResidualPhiScope phiScope(e,ownResidual);
     if(ownResidual){
@@ -482,7 +528,7 @@ InterpolationResult CommonPrefixInterpolation(Engine& e,const AdaptiveState& sta
     e.Log("interpolation_batch_plan","{\"merge_native_stencils\":"+std::string(merge?"true":"false")
         +",\"angle_batch_cap\":"+Number(angleCap)+",\"evaluated_theta\":"+Number(evaluated.size())
         +",\"stencil_prefixes_unchanged\":true,\"production_counts_unchanged\":true}");
-    auto result=CommonPrefixInterpolationImpl(e,state,depths,evaluated,seeds,merge,angleCap);
+    auto result=CommonPrefixInterpolationImpl(e,state,depths,evaluated,seeds,merge,angleCap,prefix);
     e.Log("interpolation_source_validation","{\"checked_nodes\":"+Number(shared.checked-checked)
         +",\"reused_compound_graphs\":"+Number(shared.reused-reused)+",\"graph_cache_bytes\":"+Number(shared.compounds.Bytes())
         +",\"graph_cache_limit_bytes\":"+Number(shared.compounds.Limit())+",\"verification_seconds\":"+Number(Seconds()-start)
@@ -495,6 +541,7 @@ InterpolationResult CommonPrefixInterpolation(Engine& e,const AdaptiveState& sta
 }
 
 #include "FullAutoBudget.inc"
+#include "FullAutoOutputChecks.inc"
 #include "FullAutoStatisticsPriority.inc"
 #include "FullAutoAngularSampling.inc"
 #include "FullAutoWorkingPhi.inc"
@@ -762,15 +809,18 @@ bool PhysicsAudit(Engine& e,const AdaptiveState& state,const std::vector<size_t>
 #include "FullAutoResumeRound.inc"
 #include "FullAutoPositiveSampling.inc"
 bool PublishedInterpolationCompatible(const Engine& e){
-    if(!UseLinearPOInterpolation(e.go,e.coherent))return true;
     const auto path=e.root+"/intermediate_current.json";
+    if(Exists(path)&&!SameSlopeSampling(e,CompactJson(Read(path))))return false;
+    if(!UseLinearPOInterpolation(e.go,e.coherent))return true;
     return Exists(path)&&CompactJson(Read(path)).find("\"interpolation_policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent)))!=std::string::npos;
 }
 bool PrepareOutputInterpolationPolicy(Engine& e,AdaptiveState& state,bool resumed){
     const auto path=e.root+"/interpolation_output_policy.json";
     const bool exists=Exists(path);
-    const bool changed=resumed&&(UseLinearPOInterpolation(e.go,e.coherent)||exists)
-        &&(!exists||CompactJson(Read(path)).find("\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent)))==std::string::npos);
+    const std::string prior=exists?CompactJson(Read(path)):"";
+    const bool changed=resumed&&(!SameSlopeSampling(e,prior)||
+        ((UseLinearPOInterpolation(e.go,e.coherent)||exists)
+        &&(!exists||prior.find("\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent)))==std::string::npos)));
     if(changed){
         // Commit the reset before publishing the new policy. On another
         // interruption an old snapshot still cannot restore its old pass:
@@ -779,7 +829,7 @@ bool PrepareOutputInterpolationPolicy(Engine& e,AdaptiveState& state,bool resume
         e.Log("interpolation_policy_changed","{\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent))
             +",\"pass_streak_reset\":true,\"native_blocks_retained\":true,\"output_gates_require_recheck\":true}");
     }
-    e.Record(path,"{\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent))
+    e.Record(path,"{\"policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent))+SlopeSamplingField(e)
         +",\"fixed_linear_operator\":true,\"same_weights_all_replicas_and_elements\":true,\"mean_commutes\":true"
         +",\"nonnegative_endpoint_weights\":"+(UseLinearPOInterpolation(e.go,e.coherent)?"true":"false")
         +",\"new_within_interval_extrema\":"+(UseLinearPOInterpolation(e.go,e.coherent)?"false":"null")
@@ -879,9 +929,11 @@ int RunAdaptive(Engine& e){
         bool common=!allDirect&&(!state.interpolationCounts.empty()||(e.local&&VaryingBudgets(state.counts,ids)));
         const std::string mode="{\"all_theta_direct\":"+std::string(allDirect?"true":"false")+",\"common_prefix\":"+std::string(common?"true":"false");
         e.Record(e.root+"/interpolation_production_mode.json",mode+"}");
+        UniformSlopePrefix curvature;
         if(common){AdaptiveState residualState=state;
+            const bool pair=curvature.Prepare(e,ids,state.counts,state.interpolationCounts,state.interpolationPhi);
             if(!state.interpolationCounts.empty())residualState.counts=state.interpolationCounts;
-            auto checked=CommonPrefixInterpolation(e,residualState,depths,ids,e.seeds.data());CopyInterpolationCheck(interp,checked);}
+            auto checked=CommonPrefixInterpolation(e,residualState,depths,ids,e.seeds.data(),pair?&curvature:nullptr);CopyInterpolationCheck(interp,checked);}
         e.SetExecutionPhase("cached_prefix_validation",state.round);
         const auto geometryCounts=state.counts;const auto geometrySources=stage.sources;
         if(CheckCachedLevelPrefixes(e,depths,state,stage,ids,true)){
@@ -906,11 +958,23 @@ int RunAdaptive(Engine& e){
             e.Record(e.root+"/interpolation_production_mode.json",mode+",\"output_cache_policy\":\"complete-compatible-prefixes-v1\",\"geometry_counts_frozen_before_output_promotion\":true,\"geometry_sources_saved\":true,\"output_statistics_recomputed\":true}");
             common=!allDirect;
         }
+        // Interpolation bias is measured on matched sample counts. A zero
+        // expectation slope control can only affect the production estimate
+        // and its own eight-replica intervals, never the paired residual.
+        if(common&&!allDirect)
+            MatchProductionSlopes(e,state.knots,ids,state.counts.front(),depths.front(),stage,interp.output);
+        if(common&&!allDirect&&!curvature.levels.empty())
+            curvature.Apply(e,state.knots,ids,state.counts,depths,stage,interp.output);
         bool positive=true;for(const auto& m:Mean(interp.output))positive=positive&&m[0]>0;
 
         Statistics output;if(positive)output=Estimate(interp.output);double outputCI=positive?StatisticalError(e,output):1e100;
         double change=0;bool previous=true;for(size_t r=0;r<ids.size();++r){const size_t id=ids[r];previous=previous&&state.valid[id];if(state.valid[id])for(int j=0;j<16;++j)change=std::max(change,std::fabs(stats.mean[r][j]-state.previous[id][j])/stats.mean[r][0]);}
         if(!previous)change=1e100;
+        if(positive&&common&&!allDirect&&ProbeOutputAngles(e,state,depths,ids,stats,output,interp,stage)){
+            // A measured failure becomes a direct knot. Never publish or
+            // certify the rejected support, even after a checkpoint resume.
+            SaveAdaptive(e,state);--state.round;continue;
+        }
         PointwiseDecision budget;if(positive)budget=CheckPointwiseBudget(e,stats,output,interp,ids,"production");
         const auto angularSampling=CheckAngularSampling(e,state,stage,ids,data,stats);
         e.angularSamplingStatus=",\"angular_sampling_checked\":true"+AngularSamplingFields(angularSampling)+",\"angular_sampling_round\":"+Number(state.round);
@@ -946,6 +1010,8 @@ int RunAdaptive(Engine& e){
         UpdatePassStreak(e,state,pass,stage,roundSnapshot);lastCI=std::max(stats.maxInterval,positive?output.maxInterval:1e100);lastInterpolation=interp.maximum;e.lastRatio=std::max(stats.maxRatioInterval,positive?output.maxRatioInterval:1e100);
         e.Record(e.root+"/intermediate_current.json","{\"converged\":false"+e.RefinementFields()+",\"interpolation_policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent))+",\"round\":"+Number(state.round)+",\"snapshot_folder\":"+Quoted(roundSnapshot)
             +",\"matrix\":"+Quoted(roundSnapshot+"/mueller_evaluated.dat")+",\"accuracy_and_parameters\":"+Quoted(roundSnapshot+"/parameters_accuracy.csv")
+            +SlopeSamplingField(e)+",\"matched_slope_rows\":"+Number(stage.slopeDelta.size())+",\"matched_slope_sources\":"+(stage.slopeReceipt.empty()?"null":Quoted(roundSnapshot+"/matched_slope_sources.tsv"))
+            +",\"paired_output_rows\":"+Number(interp.outputChecks.size())+",\"paired_output_checks\":"+(stage.probeReceipt.empty()?"null":Quoted(roundSnapshot+"/paired_output_checks.tsv"))
             +",\"integrals\":"+(positive?Quoted(roundSnapshot+"/mueller_fullauto_integrals.tsv"):"null")+AngularSamplingFields(angularSampling)
             +",\"prefix_stability_policy\":"+Quoted(PrefixStabilityPolicy(e))+",\"all_level_prefix_pass\":"+(prefixCheck.passed?"true":"false")
             +",\"level_prefix_diagnostics\":"+Quoted(roundSnapshot+"/level_prefix_stability.csv")+",\"joint_prefix_diagnostics\":"+Quoted(roundSnapshot+"/joint_prefix_stability.csv")
@@ -953,6 +1019,10 @@ int RunAdaptive(Engine& e){
             +",\"error_budget_policy\":"+Quoted(BudgetPolicy())+",\"combined_direct95\":"+Number(positive?budget.direct:1e100)+",\"combined_output95\":"+Number(positive?budget.output:1e100)+",\"numerical_round_passed\":"+(pass?"true":"false")+",\"pass_streak\":"+Number(state.streak)+",\"required_stable_passes\":"+Number(e.stablePasses)+"}");
         e.State("active",state.round,PeakBudgets(state.counts),ids.size(),lastCI,lastInterpolation,state.streak);
         BudgetFile(e,state,ids);Atomic(e.root+"/final_stage_sources.tsv",stage.sources);
+        if(!stage.slopeReceipt.empty()||Exists(e.root+"/matched_slope_sources.tsv"))
+            Atomic(e.root+"/matched_slope_sources.tsv",stage.slopeReceipt);
+        if(!stage.probeReceipt.empty()||Exists(e.root+"/paired_output_checks.tsv"))
+            Atomic(e.root+"/paired_output_checks.tsv",stage.probeReceipt);
         std::ostringstream record;record<<state.round<<' '<<PeakBudgets(state.counts)[0]<<' '<<ids.size()<<' '<<state.knots.size()<<' '<<Number(stats.maxInterval)<<' '<<Number(outputCI)<<' '<<Number(interp.maximum)<<' '<<Number(change)<<' '<<state.streak;HistoryRecord(e,state.round,record.str());
         if(state.streak>=e.stablePasses){if(e.finalAudit)e.State("validating",state.round,PeakBudgets(state.counts),ids.size(),lastCI,lastInterpolation,state.streak);
             if(IndependentAudit(e,state,depths,stage,ids,&interp)){
@@ -1051,12 +1121,19 @@ int RunAdaptive(Engine& e){
             +",\"joint_row_cost_proxy\":"+Number(jointWork)+",\"staged_row_cost_proxy\":"+Number(stagedWork)
             +",\"proxy_scope\":\"before shared tracing and local cost gate; not wall time\",\"minimum_efficiency_ratio\":8,\"accuracy_gates_unchanged\":true}");
         std::ostringstream refinement;refinement<<RefinementHeader();
-        std::vector<RoundOutputPriority> outputPriorities;double worstOutputTotal=-1;
+        std::vector<RoundOutputPriority> outputPriorities,failedBaseSupports,failedCorrectionSupports;
+        const bool packCorrection=e.ShareCutoffSlices()&&e.pricedSubround&&e.extendCutoffChild&&e.nonconvexGeometry;
+        double worstOutputTotal=-1;
         if(positive&&!budget.outputPass)for(size_t q=0;q<e.theta.size();++q){const auto residual=ResidualAt(e,interp,ids,q);const auto metric=BudgetMetric(e,output,q,residual);if(MetricWithinBudget(e,metric,residual))continue;
             const auto support=QueryWeights(e,state.knots,e.theta[q]);
             std::vector<size_t> nodes;
-            RefineError(e,work,depths,state.counts,proposed,ids,stage,support,metric,output.mean[q],e.theta[q],"interpolated_output",refinement,{},{},&nodes);
+            size_t level=depths.size();
+            RefineError(e,work,depths,state.counts,proposed,ids,stage,support,metric,output.mean[q],e.theta[q],"interpolated_output",refinement,{},{},&nodes,&level);
             const double total=MetricTotal(e,metric,residual);
+            if(level==0&&e.productivePadding&&e.automaticJoinedRosette&&std::isfinite(total))
+                failedBaseSupports.push_back({total,nodes});
+            if(level==1&&packCorrection&&std::isfinite(total))
+                failedCorrectionSupports.push_back({total,nodes});
             if(total>worstOutputTotal){worstOutputTotal=total;outputPriorities={{metric.error,nodes}};}}
         MergeGrowingBudgets(proposed,angularSampling.proposed);
         outputPriorities.insert(outputPriorities.end(),angularSampling.priorities.begin(),angularSampling.priorities.end());
@@ -1066,10 +1143,10 @@ int RunAdaptive(Engine& e){
             RefineError(e,work,depths,state.counts,proposed,ids,stage,{{ids[worst],1}},WorstMetric(stats,worst,e.ratios),stats.mean[worst],e.theta[ids[worst]],"stability",refinement);}
         RefinementLog(e,state.round,"error_growth_priority",refinement);
         const auto phiPlan=ReadWorkingPhi(e);
-        if(!(phiPlan.oldPhi&&phiPlan.phase==0)&&TryCorrectionProbe(e,state,depths,stage,ids,stats,proposed,lastInterpolation)){--state.round;continue;}
+        if(!(phiPlan.oldPhi&&phiPlan.phase==0)&&TryCorrectionProbe(e,state,depths,stage,ids,stats,proposed,lastInterpolation,failedCorrectionSupports)){--state.round;continue;}
         if(TryWorkingPhi(e,state,depths,stage,ids,stats,lastInterpolation,&interp)){--state.round;continue;}
         GateLocalCost(e,work,proposed,depths,ids);
-        BoundRoundWork(e,work,state.counts,proposed,depths,ids,stats,state.knots,{},state.interpolationCounts.empty()?nullptr:&state.interpolationCounts,outputPriorities,&prefixCheck.required);
+        BoundRoundWork(e,work,state.counts,proposed,depths,ids,stats,state.knots,{},state.interpolationCounts.empty()?nullptr:&state.interpolationCounts,outputPriorities,&prefixCheck.required,failedBaseSupports,failedCorrectionSupports);
         if(proposed==state.counts)break;
         state.counts=proposed;SaveAdaptive(e,state);
     }

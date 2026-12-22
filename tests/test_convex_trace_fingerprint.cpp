@@ -1,4 +1,5 @@
 #include "scattering/ScatteringConvex.h"
+#include "scattering/ReturnedBeams.h"
 #include "particle/Hexagonal.h"
 #include "particle/Bullet.h"
 #include "particle/Droxtal.h"
@@ -71,6 +72,7 @@ int main(int argc,char** argv){
  std::mt19937_64 rng(49081);std::uniform_real_distribution<double> u(0,1);size_t beams=0;
  for(int shape=0;shape<3;++shape)for(double scale:{.001,1.,1000.})for(double absorption:{0.,.001}){
   ReusedTrace steady(shape,scale,absorption);
+  ReturnedBeams packed;std::vector<Beam> external;
   for(int pose=0;pose<24;++pose){
   const double beta=pose==0?0:pose==1?std::acos(-1.)/2:u(rng)*std::acos(-1.);
   const double gamma=pose<2?0:u(rng)*2*std::acos(-1.),alpha=pose<2?0:u(rng)*2*std::acos(-1.);
@@ -78,15 +80,29 @@ int main(int argc,char** argv){
   const auto a=Trace(false,scale,beta,gamma,alpha,absorption,shape);
   setenv("MBS_CONVEX_FACET_BOUNDS","1",1);
   const auto& b=steady.Run(beta,gamma,alpha);
-  assert(a.size()==b.size());beams+=a.size();
+  external.clear();
+  assert(steady.scatter->ScatterLightPacked(external,packed,true));
+  assert(a.size()==b.size() && packed.size()==a.size());beams+=a.size();
+  auto ray=packed.begin();
   for(size_t k=0;k<a.size();++k){const auto& x=a[k];const auto& y=b[k];
+   assert(ray!=packed.end());const Beam& z=*ray;
+   assert(z.nVertices==x.nVertices&&z.nActs==x.nActs&&z.lastFacetId==x.lastFacetId);
+   assert(z.id==x.id&&z.locations==x.locations&&z.location==x.location);
+   assert(z.opticalPath==x.opticalPath&&z.front==x.front);
+   for(int j=0;j<3;++j){
+    assert(z.direction.coordinates[j]==x.direction.coordinates[j]);
+    assert(z.polarizationBasis.coordinates[j]==x.polarizationBasis.coordinates[j]);
+   }
+   for(int v=0;v<x.nVertices;++v)for(int j=0;j<3;++j)assert(z.arr[v].coordinates[j]==x.arr[v].coordinates[j]);
+   const complex zz[]={z.J.m11,z.J.m12,z.J.m21,z.J.m22};
+   ++ray;
    assert(x.nVertices==y.nVertices&&x.nActs==y.nActs&&x.lastFacetId==y.lastFacetId&&x.id==y.id&&x.opticalPath==y.opticalPath);
    Hash(x.opticalPath);Hash(x.nActs);Hash(x.lastFacetId);SamePoint(x.direction,y.direction);SamePoint(x.polarizationBasis,y.polarizationBasis);
    for(int v=0;v<x.nVertices;++v)SamePoint(x.arr[v],y.arr[v]);
    const complex xx[]={x.J.m11,x.J.m12,x.J.m21,x.J.m22},yy[]={y.J.m11,y.J.m12,y.J.m21,y.J.m22};
-   for(int j=0;j<4;++j){assert(real(xx[j])==real(yy[j])&&imag(xx[j])==imag(yy[j]));Hash(real(xx[j]));Hash(imag(xx[j]));}
+   for(int j=0;j<4;++j){assert(real(xx[j])==real(zz[j])&&imag(xx[j])==imag(zz[j]));assert(real(xx[j])==real(yy[j])&&imag(xx[j])==imag(yy[j]));Hash(real(xx[j]));Hash(imag(xx[j]));}
   }
  }
  }
- std::cout<<"PASS 432 fresh-versus-reused traces (column, bullet, droxtal): "<<beams<<" beams, exact vertices/Jones/path/order across scales, absorption and boundary orientations; checksum="<<checksum<<"\n";
+ std::cout<<"PASS 432 fresh, reused and packed traces (column, bullet, droxtal): "<<beams<<" beams, exact vertices/Jones/path/order across scales, absorption and boundary orientations; checksum="<<checksum<<"\n";
 }

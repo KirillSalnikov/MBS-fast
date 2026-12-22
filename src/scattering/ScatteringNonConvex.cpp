@@ -1,5 +1,8 @@
 #include "ReturnedBeams.h"
 #include "ScatteringNonConvex.h"
+#ifdef PO_INTERIOR
+#include "PoVolumeTrace.h"
+#endif
 
 #include "macro.h"
 #include <tgmath.h>
@@ -20,6 +23,9 @@
 #include <vector>
 #include <iomanip>
 #include <map>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -260,6 +266,12 @@ bool GpuTraceRuntimeEnabled()
 #endif
 
 namespace {
+// BulletRosette::Concate appends six Bullet meshes. Face 7 is the distal
+// hexagon. The pyramidal faces have their tip in vertex 2.
+constexpr int rosetteArms = 6;
+constexpr int facesPerArm = 13;
+constexpr int baseFace = 7;
+
 bool PgLikePartShadow()
 {
     const char *v = std::getenv("MBS_AGGREGATE_PART_SHADOW");
@@ -536,6 +548,13 @@ bool ScatteringNonConvex::ScatterLight(double /*beta*/, double /*gamma*/,
     if (!m_visibilityCacheBuilt)
         BuildFacetVisibilityCache();
     BuildFacetNormalCache();
+    // Intersect uses these edges for this orientation only. Root helpers
+    // copy them with the same rotated facets. Never retain a previous mesh
+    // when an orientation falls back to general nonconvex tracing.
+    if (m_separatedArms && m_traceCpuProjectedPrefilter)
+        PrepareClippingEdges();
+    else
+        m_clippingEdges.clear();
     if (m_traceCpuProjectedPrefilter)
         BuildFacetProjectionCache();
 #ifdef USE_CUDA
@@ -635,29 +654,28 @@ bool ScatteringNonConvex::TraceRootGroups()
         return true;
     };
     std::vector<double> helperCpu(lanes,0);
-    std::vector<std::future<bool>> workers;
-    for(unsigned lane=1;lane<lanes;++lane){
-        workers.emplace_back(std::async(std::launch::async,[&,lane](){
-            const double start=output.profileRoots?CpuTraceSchedule::ThreadCpuSeconds():-1;
-            std::unique_ptr<Particle> copy(new Particle(*m_particle));
-            std::unique_ptr<ScatteringNonConvex> worker(new ScatteringNonConvex(copy.get(),m_incidentLight,true,m_nActs));
-            worker->CopyRuntimeOptionsFrom(*this);
-            worker->BufferTraceStatistics();
-            worker->m_visibilityCacheOwner=m_visibilityCacheOwner?m_visibilityCacheOwner:this;
-            worker->m_visibilityCacheBuilt=true;
-            worker->BuildFacetNormalCache();
-            if(m_traceCpuProjectedPrefilter)worker->BuildFacetProjectionCache();
-            worker->m_clippingEdges=m_clippingEdges;
-            worker->m_traceRefJNorm=m_traceRefJNorm;
-            worker->m_traceRefArea=m_traceRefArea;
-            worker->m_traceRefImportance=m_traceRefImportance;
-            const bool ok=trace(*worker,lane);
-            if(start>=0) helperCpu[lane]=std::max(0.,CpuTraceSchedule::ThreadCpuSeconds()-start);
-            return ok;
-        }));
-    }
-    bool ok=trace(*this,0);
-    for(auto &worker:workers){const bool success=worker.get();ok=ok && success;}
+    std::vector<unsigned char> status(lanes,1);
+    const auto work=[&](unsigned lane){
+        if(!lane){status[0]=trace(*this,0);return;}
+        if(next.load(std::memory_order_relaxed)>=groups)return;
+        const double start=output.profileRoots?CpuTraceSchedule::ThreadCpuSeconds():-1;
+        std::unique_ptr<Particle> copy(new Particle(*m_particle));
+        std::unique_ptr<ScatteringNonConvex> worker(new ScatteringNonConvex(copy.get(),m_incidentLight,true,m_nActs));
+        worker->CopyRuntimeOptionsFrom(*this);
+        worker->BufferTraceStatistics();
+        worker->m_visibilityCacheOwner=m_visibilityCacheOwner?m_visibilityCacheOwner:this;
+        worker->m_visibilityCacheBuilt=true;
+        worker->BuildFacetNormalCache();
+        if(m_traceCpuProjectedPrefilter)worker->BuildFacetProjectionCache();
+        worker->m_clippingEdges=m_clippingEdges;
+        worker->m_traceRefJNorm=m_traceRefJNorm;
+        worker->m_traceRefArea=m_traceRefArea;
+        worker->m_traceRefImportance=m_traceRefImportance;
+        status[lane]=trace(*worker,lane);
+        if(start>=0)helperCpu[lane]=std::max(0.,CpuTraceSchedule::ThreadCpuSeconds()-start);
+    };
+    CpuTraceSchedule::RunLanes(lanes,output.shareTeam,work);
+    const bool ok=std::find(status.begin(),status.end(),0)==status.end();
     output.FinishLanes();
     for(double seconds:helperCpu) output.helperCpuSeconds+=seconds;
     return ok;
@@ -815,6 +833,45 @@ void ScatteringNonConvex::SelectVisibleFacets(const Beam &beam, IntArray &facetI
     SortVisibleFacets(beam, facetIDs);
 }
 
+#if defined(__AVX2__) && defined(__FMA__)
+namespace {
+// Transpose the aperture once, not once for every candidate plane. Repeat
+// the first vertex to fill a final partial vector. No padding is read.
+struct ApertureFour {
+    __m256d x, y, z;
+
+    void load(const Point3f *p, int n) {
+        const auto a = _mm256_loadu_pd(p[0].coordinates);
+        const auto b = _mm256_loadu_pd(p[n>1 ? 1 : 0].coordinates);
+        const auto c = _mm256_loadu_pd(p[n>2 ? 2 : 0].coordinates);
+        const auto d = _mm256_loadu_pd(p[n>3 ? 3 : 0].coordinates);
+        const auto ab = _mm256_unpacklo_pd(a,b), cd = _mm256_unpacklo_pd(c,d);
+        x = _mm256_permute2f128_pd(ab,cd,0x20);
+        y = _mm256_permute2f128_pd(_mm256_unpackhi_pd(a,b),_mm256_unpackhi_pd(c,d),0x20);
+        z = _mm256_permute2f128_pd(ab,cd,0x31);
+    }
+
+    // Bit k means that all four projected vertices are strictly beyond
+    // side k. The second group must miss on the SAME side as the first.
+    unsigned outside(const Point3f& d, const Point3f& normal, double inverse,
+                     int drop, const double *bounds, double margin) const {
+        const auto vec = [](double t) { return _mm256_set1_pd(t); };
+        auto dot = _mm256_mul_pd(vec(normal.cx),x);
+        dot = _mm256_fmadd_pd(vec(normal.cy),y,dot);
+        dot = _mm256_fmadd_pd(vec(normal.cz),z,dot);
+        const auto t = _mm256_mul_pd(_mm256_add_pd(dot,vec(normal.d_param)),vec(inverse));
+        const auto u = _mm256_fnmadd_pd(vec(drop==0 ? d.cy : d.cx),t,drop==0 ? y : x);
+        const auto v = _mm256_fnmadd_pd(vec(drop==2 ? d.cy : d.cz),t,drop==2 ? y : z);
+        const auto allLess = [](__m256d a, __m256d b) -> unsigned {
+            return _mm256_movemask_pd(_mm256_cmp_pd(a,b,_CMP_LT_OQ)) == 15;
+        };
+        return allLess(u,vec(bounds[0]-margin)) | 2*allLess(vec(bounds[1]+margin),u)
+             | 4*allLess(v,vec(bounds[2]-margin)) | 8*allLess(vec(bounds[3]+margin),v);
+    }
+};
+}
+#endif
+
 // Test on the unmodified incident aperture. Two hits require the usual
 // precedence graph. With zero or one, their relative order is already known.
 bool ScatteringNonConvex::FindSoleIntersection(const Beam &beam,
@@ -823,9 +880,71 @@ bool ScatteringNonConvex::FindSoleIntersection(const Beam &beam,
                                                Polygon &intersection) const
 {
     soleFacet = -1;
+    // CheckRosetteSeparators proved that the bisector of the two base
+    // centres separates every pair of arms, with their tips at the origin.
+    // On the outgoing branch require both a strictly positive aperture
+    // distance and motion away from the target. A grazing ray, a fragment
+    // touching the separator or an unverified mesh takes the usual path.
+    const bool separated = m_separatedArms && beam.location == Location::Out &&
+        beam.lastFacetId >= 0 && beam.lastFacetId < rosetteArms*facesPerArm &&
+        std::fabs(DotProduct(beam.direction, m_facets[beam.lastFacetId].ex_normal)) > 1.e-4;
+    const Point3f *origin = separated
+        ? &m_facets[(beam.lastFacetId/facesPerArm)*facesPerArm + baseFace].center
+        : nullptr;
+    const double distanceGuard = 1.e-6*m_geometryScale;
+    int lastArm = -1;
+    bool diverging = false;
+#if defined(__AVX2__) && defined(__FMA__)
+    ApertureFour groups[2];
+    const bool screen = m_separatedArms && beam.nVertices >= 3 && beam.nVertices <= 8;
+    double margin = 0.;
+    if (screen)
+    {
+        groups[0].load(beam.arr,beam.nVertices);
+        if (beam.nVertices > 4)
+            groups[1].load(beam.arr+4,beam.nVertices-4);
+        // Only reject well separated boxes. Keep the configured padding
+        // and leave all borderline decisions to the original scalar code.
+        const double setting = m_traceCpuProjectedPrefilterMargin >= 0.
+            ? m_traceCpuProjectedPrefilterMargin : CpuTraceProjectedPrefilterMargin();
+        margin = distanceGuard + (setting >= 0. ? setting : geometry_length_tolerance(m_geometryScale));
+    }
+#endif
     for (size_t i = 0; i < candidates.size; ++i)
     {
         const int facet = candidates.arr[i];
+        if (origin)
+        {
+            const int arm = facet/facesPerArm;
+            if (arm != lastArm)
+            {
+                lastArm = arm;
+                const Point3f plane = *origin - m_facets[arm*facesPerArm + baseFace].center;
+                diverging = DotProduct(beam.direction, plane) > distanceGuard;
+                for (int v = 0; diverging && v < beam.nVertices; ++v)
+                    diverging = DotProduct(beam.arr[v], plane) > distanceGuard*m_geometryScale;
+            }
+            if (diverging)
+                continue;
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (screen)
+        {
+            const int loc = beam.location == Location::In ? 0 : 1;
+            const Point3f& normal = loc ? m_facets[facet].ex_normal : m_facets[facet].in_normal;
+            const double dp = DotProduct(beam.direction,normal);
+            if (std::fabs(dp) > 1.e-4)
+            {
+                const int drop = m_facetProjectionDrop[loc][facet];
+                const double *bounds = m_facetProjectionBounds[drop][facet];
+                unsigned mask = groups[0].outside(beam.direction,normal,1./dp,drop,bounds,margin);
+                if (beam.nVertices > 4)
+                    mask &= groups[1].outside(beam.direction,normal,1./dp,drop,bounds,margin);
+                if (mask)
+                    continue;
+            }
+        }
+#endif
         if (!MayBeamIntersectFacetProjected(beam, facet))
             continue;
         Polygon hit;
@@ -1256,6 +1375,19 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
         }
     }
 
+    const double separationMargin = 1.e-6*m_geometryScale;
+    const bool separated = m_separatedArms && facetsPerPart == facesPerArm
+        && count <= rosetteArms*facesPerArm;
+    double orderKeys[rosetteArms*facesPerArm];
+    if (separated)
+    {
+        double armDepth[rosetteArms];
+        for (int i = 0; i < rosetteArms; ++i)
+            armDepth[i] = DotProduct(m_facets[i*facesPerArm + baseFace].center, direction);
+        for (size_t i = 0; i < count; ++i)
+            orderKeys[i] = armDepth[ordered[i].facetId/facesPerArm];
+    }
+
     Point3f reference;
     const double ax = std::fabs(direction.cx);
     const double ay = std::fabs(direction.cy);
@@ -1308,53 +1440,77 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
     std::memset(indegree, 0, count*sizeof(indegree[0]));
     const double areaTolerance = geometry_area_tolerance(
         m_geometryScale);
-    bool needsReordering = false;
-    for (size_t first = 0; first < count; ++first)
-    {
-        for (size_t second = first + 1; second < count; ++second)
+    // Before constructing the complete graph, test only pairs capable
+    // of adding a backward edge. For two separated arms i and j, every
+    // non-tip vertex x of i satisfies (c_i - c_j).x > 0, and every such
+    // vertex y of j satisfies (c_i - c_j).y < 0. Here c_i is arm i's
+    // distal face center. The inequalities hold on the convex faces too,
+    // except at the common tip. If y - x = t * direction,
+    // a strictly smaller projected c_i implies t > 0. Thus the original
+    // order is already valid for that pair. Grazing and near-tied pairs
+    // retain the polygon test. On any inversion rebuild the original graph
+    // including forward edges. The order of disjoint cutouts also matters.
+    const auto scan = [&](bool probe) {
+        bool needsReordering = false;
+        for (size_t first = 0; first < count; ++first)
         {
-            if (ordered[second].depth
-                > ordered[first].maximumDepth + depthTolerance)
-                break;
-            if (facetsPerPart > 0 && facingPart[first] != 0 && facingPart[first] == facingPart[second])
-                continue;
-            Point2f overlapPoint;
-            if (!ProjectedOverlapPoint(projection(first), projection(second),
-                                       areaTolerance, overlapPoint))
-                continue;
-
-            const Point3f rayOrigin = axisU*overlapPoint.x
-                                    + axisV*overlapPoint.y;
-            const Polygon &firstFacet = m_facets[ordered[first].facetId];
-            const Polygon &secondFacet = m_facets[ordered[second].facetId];
-            const Point3f &firstNormal =
-                m_facets[ordered[first].facetId].ex_normal;
-            const Point3f &secondNormal =
-                m_facets[ordered[second].facetId].ex_normal;
-            const double firstDenominator = DotProduct(direction, firstNormal);
-            const double secondDenominator = DotProduct(direction, secondNormal);
-            if (std::fabs(firstDenominator) <= EPS_PROJECTION
-                || std::fabs(secondDenominator) <= EPS_PROJECTION)
-                continue;
-            const double firstDepth = DotProduct(
-                firstFacet.arr[0] - rayOrigin, firstNormal)/firstDenominator;
-            const double secondDepth = DotProduct(
-                secondFacet.arr[0] - rayOrigin, secondNormal)/secondDenominator;
-            if (std::fabs(firstDepth - secondDepth) <= depthTolerance)
-                continue;
-
-            const size_t before = firstDepth < secondDepth ? first : second;
-            const size_t after = firstDepth < secondDepth ? second : first;
-            needsReordering |= before > after;
-            const size_t word = after >> 6;
-            const uint64_t mask = uint64_t(1) << (after & 63);
-            if (!(precedes[before][word] & mask))
+            for (size_t second = first + 1; second < count; ++second)
             {
-                precedes[before][word] |= mask;
-                ++indegree[after];
+                if (ordered[second].depth
+                    > ordered[first].maximumDepth + depthTolerance)
+                    break;
+                if (facetsPerPart > 0 && facingPart[first] != 0 && facingPart[first] == facingPart[second])
+                    continue;
+                if (probe && facingPart[first] != 0 && facingPart[second] != 0
+                    && orderKeys[first] + separationMargin < orderKeys[second])
+                    continue;
+                Point2f overlapPoint;
+                if (!ProjectedOverlapPoint(projection(first), projection(second),
+                                           areaTolerance, overlapPoint))
+                    continue;
+
+                const Point3f rayOrigin = axisU*overlapPoint.x
+                                        + axisV*overlapPoint.y;
+                const Polygon &firstFacet = m_facets[ordered[first].facetId];
+                const Polygon &secondFacet = m_facets[ordered[second].facetId];
+                const Point3f &firstNormal =
+                    m_facets[ordered[first].facetId].ex_normal;
+                const Point3f &secondNormal =
+                    m_facets[ordered[second].facetId].ex_normal;
+                const double firstDenominator = DotProduct(direction, firstNormal);
+                const double secondDenominator = DotProduct(direction, secondNormal);
+                if (std::fabs(firstDenominator) <= EPS_PROJECTION
+                    || std::fabs(secondDenominator) <= EPS_PROJECTION)
+                    continue;
+                const double firstDepth = DotProduct(
+                    firstFacet.arr[0] - rayOrigin, firstNormal)/firstDenominator;
+                const double secondDepth = DotProduct(
+                    secondFacet.arr[0] - rayOrigin, secondNormal)/secondDenominator;
+                if (std::fabs(firstDepth - secondDepth) <= depthTolerance)
+                    continue;
+
+                const size_t before = firstDepth < secondDepth ? first : second;
+                const size_t after = firstDepth < secondDepth ? second : first;
+                if (probe)
+                {
+                    if (before > after)
+                        return true;
+                    continue;
+                }
+                needsReordering |= before > after;
+                const size_t word = after >> 6;
+                const uint64_t mask = uint64_t(1) << (after & 63);
+                if (!(precedes[before][word] & mask))
+                {
+                    precedes[before][word] |= mask;
+                    ++indegree[after];
+                }
             }
         }
-    }
+
+        return needsReordering;
+    };
+    const bool needsReordering = (!separated || scan(true)) && scan(false);
 
     // With only forward edges, the stable topological pass emits the input
     // order: once indices below i are emitted, i has no remaining predecessor.
@@ -2825,6 +2981,26 @@ bool ScatteringNonConvex::SetOpticalBeamParams(const Facet &facet, const Beam &i
             }
             else // complete internal reflection incidence
             {
+#ifdef PO_FRESNEL
+                // The caller passes m_facets[facetId]. On a type-10 column
+                // only the six exterior sidewalls have a free half-space.
+                // Facets in the pits require a separate visibility treatment.
+                if (auto* capture = po_volume::active())
+                {
+                    const int id = static_cast<int>(&facet - m_facets);
+                    if (id >= 6 && id < 12)
+                    {
+                        // incBeam above is optical data only. Its TIR aperture
+                        // must retain the parent track for reverse path pairing.
+                        if (capture->pair_paths)
+                        {
+                            incBeam.CopyTrack(incidentBeam);
+                            incBeam.nActs = incidentBeam.nActs;
+                        }
+                        capture->reflect(incBeam, inBeam, normal, id, &facet);
+                    }
+                }
+#endif
                 splitting.ComputeCRBeamParams(normal, incBeam, inBeam);
             }
         }
@@ -2988,8 +3164,55 @@ void ScatteringNonConvex::BuildFacetVisibilityCache()
     m_visibilityCacheBuilt = true;
 }
 
+bool ScatteringNonConvex::CheckRosetteSeparators() const
+{
+    if (!m_particle->IsJoinedBulletRosette() || !m_particle->HasConvexComponents()
+        || m_particle->nFacetsInPart != facesPerArm
+        || m_particle->nFacets != rosetteArms*facesPerArm
+        || !(m_geometryScale > 0.0) || !std::isfinite(m_geometryScale))
+        return false;
+    const char *enabled = std::getenv("MBS_ROSETTE_PART_ORDER");
+    if (enabled && !std::strcmp(enabled, "0"))
+        return false;
+
+    // Check the actual rotated mesh once per orientation. Short, broad or
+    // displaced arms can fail the test and use the general overlap graph.
+    // These margins only decide whether to optimize. They never enter a
+    // geometric intersection, a depth sort key or a beam cutoff.
+    const double guard = 1.e-5*m_geometryScale*m_geometryScale;
+    for (int i = 0; i < rosetteArms; ++i)
+    {
+        Point3f planes[rosetteArms];
+        for (int j = 0; j < rosetteArms; ++j)
+            planes[j] = m_facets[i*facesPerArm + baseFace].center
+                      - m_facets[j*facesPerArm + baseFace].center;
+        for (int f = 0; f < facesPerArm; ++f)
+        {
+            const auto &face = m_facets[i*facesPerArm + f];
+            const bool pyramid = f == 0 || f > baseFace;
+            if (face.nVertices != (pyramid ? 3 : f == baseFace ? 6 : 4))
+                return false;
+            for (int v = 0; v < face.nVertices; ++v)
+            {
+                const Point3f &x = face.arr[v];
+                if (pyramid && v == 2)
+                {
+                    if (x.cx != 0. || x.cy != 0. || x.cz != 0.)
+                        return false;
+                    continue;
+                }
+                for (int j = 0; j < rosetteArms; ++j)
+                    if (j != i && !(DotProduct(planes[j], x) > guard))
+                        return false;
+            }
+        }
+    }
+    return true;
+}
+
 void ScatteringNonConvex::BuildFacetNormalCache()
 {
+    m_separatedArms = CheckRosetteSeparators();
     for (int locInt = 0; locInt < 2; ++locInt)
     {
         for (int facetId = 0; facetId < m_particle->nFacets; ++facetId)
@@ -3352,6 +3575,28 @@ bool ScatteringNonConvex::SplitBeamByFacet(const Polygon &intersection,
         ok = PushBeamToTree(inBeam, beam, newId, facetId, Location::In);
         if (!ok)
             return false;
+#if defined(PO_INTERIOR) && !defined(PO_FRESNEL)
+        // Pair the end caps of each *reached* material segment. A cap
+        // projected from a complete parent before the occlusion cuts would
+        // leave a fictitious source on clipped slivers for n approaching 1.
+        if (beam.location == Location::In && po_volume::active())
+        {
+            const Facet &start = m_facets[beam.lastFacetId];
+            const double cosIn = DotProduct(beam.direction, start.ex_normal);
+            if (std::abs(cosIn) > 1e-14)
+            {
+                Polygon entrance = reachedIntersection;
+                for (int j = 0; j < entrance.nVertices; ++j)
+                {
+                    Point3f &a = entrance.arr[j];
+                    const double h = DotProduct(a - start.arr[0], start.ex_normal);
+                    a = a - beam.direction * (h / cosIn);
+                }
+                po_volume::active()->add(beam, entrance, start.ex_normal, beam.lastFacetId);
+                po_volume::active()->add(beam, reachedIntersection, facet.ex_normal, facetId);
+            }
+        }
+#endif
 
         if (hasOutBeam)
         {

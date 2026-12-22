@@ -24,7 +24,7 @@ public:
 
 protected:
 	// Creates a BigUnsigned with a capacity; for internal use.
-	BigUnsigned(int, Index c) : NumberlikeArray<Blk>(0, c) {}
+	BigUnsigned(int, Index c) : NumberlikeArray<Blk>(c) {}
 
 	// Decreases len to eliminate any leading zero blocks.
 	void zapLeadingZeros() { 
@@ -358,9 +358,7 @@ void BigUnsigned::initFromPrimitive(X x) {
 	if (x == 0)
 		; // NumberlikeArray already initialized us to zero.
 	else {
-		// Create a single block.  blk is NULL; no need to delete it.
-		cap = 1;
-		blk = new Blk[1];
+		allocate(1);
 		len = 1;
 		blk[0] = Blk(x);
 	}

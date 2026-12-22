@@ -30,8 +30,6 @@ std::ostream& operator << (std::ostream &os, const Beam &beam)
 
 Beam::Beam()
 {
-	locations = 0;
-	opticalPath = 0;
 	polarizationBasis = Vector3f(0, 1, 0);
 }
 

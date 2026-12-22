@@ -38,8 +38,9 @@ class ReturnedBeams
     size_t gathered=0;
 public:
     unsigned traceLanes=1;
+    bool shareTeam=false;
     bool profileRoots=false;
-    double helperCpuSeconds=0;
+    double helperCpuSeconds=0,prepareHelperCpuSeconds=0;
     size_t TraceGroupCount() const { return spans.size(); }
     void OpenLanes(unsigned count, size_t groups)
     {
@@ -60,7 +61,7 @@ public:
     {
         for(auto &block:rays) block.clear();
         for(auto &block:vertices) block.clear();
-        buffers.clear();spans.clear();gathered=0;helperCpuSeconds=0;
+        buffers.clear();spans.clear();gathered=0;helperCpuSeconds=prepareHelperCpuSeconds=0;
         rayCount=0;
         vertexBlock=0;
     }
@@ -118,9 +119,12 @@ public:
         Beam beam;
         void SetSpan()
         {
-            while(index==endIndex && nextSpan<storage.spans.size()){
+            // A slice may start inside a span of another root worker.
+            while(index>=endIndex && nextSpan<storage.spans.size()){
                 const Span &span=storage.spans[nextSpan++];
-                part=storage.buffers[span.lane].get();local=span.first;endIndex+=span.count;
+                part=storage.buffers[span.lane].get();
+                local=span.first+(index-endIndex);
+                endIndex+=span.count;
             }
         }
     public:

@@ -54,6 +54,58 @@ make -C gpu fp32 GPU_ARCH=86 -j2
 See [build profiles](gpu/README.md) for precise, consumer and reduced phase
 variants. More compiler flags are not needed to start fullauto.
 
+### Accelerated FullAuto and a separate T-matrix mode
+
+For coherent PO on an RTX 3090 Ti, build the double-single contour profile.
+This uses the native FullAuto controller with its existing flags. Substitute
+your compute capability for 86.
+
+```bash
+make -C gpu fp32_ds_contour GPU_ARCH=86 -j8
+gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
+    --k-eq 40 --ri 1.3116 0 --wavelength-um 0.532 --fullauto 0.04 --output results/FA40
+```
+
+For a **reusable T-matrix** of a homogeneous faceted particle, put
+`--tmatrix` first. The default SciIce column has height/vertex diameter
+1/0.7, relative index 1.3116 and wavelength 0.532 µm. Choose one build.
+
+```bash
+make tmatrix-cpu -j8
+cpu/bin/mbs_po_mpi --tmatrix --ka 20 --output results/T20
+
+make tmatrix-gpu GPU_ARCH=86 -j8
+gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 40 --output results/T40
+gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 20 --particle 2 1.3 1 \
+  --ri 1.3116 0.025 --abs-points all --output results/bullet20
+```
+
+This mode uses Python 3.10+, NumPy and SciPy 1.15+. The GPU path also
+needs CUDA 12 and CUDA-enabled PyTorch. It writes `T.npz`, `run.json` and
+`mueller.csv` at 181 angles. Add `--build-only` to skip averaging,
+`--mean-only` to skip saving the matrix, or `--dry-run` to inspect the grid
+and block bytes. Choose a built-in shape or a closed MBS geometry with
+`--particle-file FILE`. `--ri N KAPPA` accepts passive complex indices.
+Automatic symmetry uses both hemispheres for bullets and the full sphere
+for general particles. CUDA/SSD streaming supports the same shapes and optical
+parameters. Add `--stream` to estimate storage and `--run` to build or resume.
+If disk and GPU memory permit, add `--merge-remaining` to combine the remaining
+field passes. The mean selects the polar block size from free memory. Use `--cache-mib` to limit
+decoded packets in host RAM during repeated scans. For large streamed matrices,
+`--compact-mean` reduces basis storage so more polar nodes fit in one scan.
+Grid presets through ka=80 need a separate convergence check.
+See [T-matrix flags and SSD streaming](docs/MANUAL.md#t-matrix-mode) ·
+[Руководство](docs/MANUAL_RU.md#режим-т-матрицы) ·
+[Алгоритм и проверки](experiments/po_tmatrix/README.md) ·
+[Парные пути и дифракция на CPU и CUDA](docs/surface_paired_ru/).
+
+For a **hybrid orientation mean**, build the CPU helpers and use
+`--tmatrix --hybrid 0.01`. A pilot selects the control orders. Paired
+scrambled Sobol samples then estimate the difference between direct PO and
+the reconstructed field after conversion to Mueller matrices. The tolerance
+applies to orientation sampling at fixed optical settings.
+See [hybrid controls and depth checks](docs/MANUAL.md#hybrid-orientation-mean).
+
 ## First calculation: one command
 
 A hexagonal column with axial length 5 µm and basal diameter 2 µm, wavelength
@@ -237,6 +289,20 @@ MBS_GPU_STREAM_BEAMS=1 gpu/bin/mbs_po_gpu_float_ds \
   --theta-grid-file theta181.txt --fullauto 0.04 --checkpoint \
   --fullauto-checkpoint-seconds 300 --close --output results/column200
 ```
+
+Use `--checkpoint` for jobs you plan to resume. In memory mode it requests
+a snapshot every 300 seconds unless you set another interval. With the
+Zstandard runtime installed, fullauto writes a lossless V3 checkpoint and
+appends only changes at each save. It keeps separate seed estimates, sample
+ranges and paired corrections. V1 and V2 remain readable. Reading V3 requires
+`libzstd`. Keep the entire output directory and a backup before upgrading.
+See [checkpoint verification and offline compression](docs/FULLAUTO_RU.md#проверка-и-упаковка-остановленного-расчёта).
+
+The default keeps the checkpoint after convergence. To reclaim space on
+success, add `--fullauto-delete-checkpoint` to a checkpointed run. Fullauto
+verifies the published matrix, integrals, parameters and status on disk first.
+Interrupted, failed, depth-fallback and unconverged runs keep recovery data.
+Deleting the checkpoint precludes continuing that sampling history.
 
 With memory storage and periodic checkpoints enabled, a scheduler can create
 `results/column200/yield_after_checkpoint`. The controller publishes a durable

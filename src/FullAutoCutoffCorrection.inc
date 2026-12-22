@@ -73,8 +73,22 @@ void WriteCutoffMatrix(Job& job,const std::vector<Job>& parts,const std::vector<
 // diagnostics. A completion marker never blesses an unchecked prefix.
 void AppendNativePrefixIntegrity(const Job& j,std::ostringstream& manifest)const{
     std::istringstream command(Read(j.folder+"/command.args"));std::string argument;std::vector<int> prefixes;
-    while(std::getline(command,argument))if(argument=="--orientation-prefix-output"){
-        Require(bool(std::getline(command,argument)),"missing native prefix count");prefixes=OrientationPrefixCounts(argument,j.count);}
+    while(std::getline(command,argument)){
+        if(argument=="--orientation-prefix-output"){
+            Require(bool(std::getline(command,argument)),"missing native prefix count");
+            prefixes=OrientationPrefixCounts(argument,j.count);
+        }else if(argument=="--phi-subrules"){
+            Require(bool(std::getline(command,argument)),"missing native phi subrules");
+            for(int phi:PhiSubrules(argument,j.phi)){
+                const auto stem=j.folder+"/result/phi_"+Number(phi)+"/result";
+                for(const char* suffix:{".dat","_integrals.tsv","_analytic_facets.tsv"}){
+                    if(!j.hasControls&&std::string(suffix)=="_analytic_facets.tsv")continue;
+                    const auto path=stem+suffix;
+                    manifest<<path<<' '<<FileHash(path)<<'\n';
+                }
+            }
+        }
+    }
     for(int prefix:prefixes)
     for(int depth:{0,j.pairedDepth}){
         const auto stem=j.folder+"/result/result_prefix"+Number(prefix)+(depth?"_depth"+Number(depth):"");
@@ -106,7 +120,7 @@ Job CutoffPrefixView(const Job& source,int count){
         std::vector<std::string> original;while(std::getline(sourceCommand,argument))original.push_back(argument);
         const auto replay=CutoffChildCommand(original,count,job.depth,job.pairedDepth,false,job.folder+"/result");
         std::ostringstream recipe;recipe<<exe<<'\n';for(const auto& part:replay)recipe<<part<<'\n';Atomic(job.folder+"/command.args",recipe.str());
-        Atomic(job.folder+"/stdout.log","First orientations saved during balanced native pass; no repeated trace or diffraction.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
+        Atomic(job.folder+"/stdout.log","First orientations saved during native pass; no repeated trace or diffraction.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
         const auto sources=source.folder+"\t"+FileHash(source.folder+"/complete.txt")+"\n";
         Atomic(job.folder+"/angular_sources.tsv",sources);Atomic(job.folder+"/integral_outputs.fnv",integrity.str());
         PublishDerivedComplete(job,job.identity+" "+Number(job.seconds)+" "+FileHash(job.data)+" "+(job.hasControls?FileHash(job.summary):"none")+" "+Hash(sources)+" "+Hash(integrity.str())+"\n",outputFiles);
@@ -293,7 +307,8 @@ bool UseBalancedCutoffPrefix(const Job& parent,const std::vector<std::string>& c
         Require(profile!=cmd.end()&&std::next(profile)!=cmd.end(),"missing staged balanced profile");
         *std::next(profile)="balanced";
         if(CutoffWindowSource(leg,m,cmd)||CutoffWindowSource(leg,k,cmd)
-            ||(m/2!=k&&CutoffWindowSource(leg,m/2,cmd)))return false;
+            ||(m/2!=k&&CutoffWindowSource(leg,m/2,cmd))
+            ||(m/4!=k&&CanGrowCutoffQuarter(leg,cmd)&&CutoffWindowSource(leg,m/4,cmd)))return false;
     }
     leg.executionHash=parent.executionHash;
     return VerifyCutoffPrefix(leg,command,validationKey,demand,true);
@@ -370,9 +385,16 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
             const auto cmd=CutoffChildCommand(commands[i],requested,j.depth,fast.pairedDepth,true,j.folder+"/result");
             return CutoffWindowSource(fast,saved,cmd);
         };
-        if(prefixEligible&&canReuse&&!Exists(prefixRecipe)&&j.count>=128&&prunedWindow(j.count,j.count/2)){
-            prefixEligible=false;
-            Log("cutoff_reuse_prior_half","{\"count\":"+Number(j.count)+",\"paired_depth\":"+Number(pairedBalanced?j.pairedDepth:0)+"}");
+        if(prefixEligible&&canReuse&&!Exists(prefixRecipe)&&j.count>=128){
+            // An embedded F_m would force a full F_N. Tracing a separate
+            // F_m costs at most N/8 while a verified quarter saves N/4.
+            if(prunedWindow(j.count,j.count/2)){
+                prefixEligible=false;
+                Log("cutoff_reuse_prior_half","{\"count\":"+Number(j.count)+",\"paired_depth\":"+Number(pairedBalanced?j.pairedDepth:0)+"}");
+            }else if(CanGrowCutoffQuarter(j,commands[i])&&prunedWindow(j.count,j.count/4)){
+                prefixEligible=false;
+                Log("cutoff_reuse_prior_quarter","{\"count\":"+Number(j.count)+",\"correction\":"+Number(m)+"}");
+            }
         }
         if(Exists(prefixRecipe))recipe.embeddedPrefix=RestoreCutoffPrefixRecipe(j,m);
         else if(prefixEligible&&(!j.pairedDepth||pairedBalanced)){
@@ -425,6 +447,20 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         if(needBalanced)Log("cutoff_staged_recipe","{\"estimator\":\"F_N+B_m-F_m+O_k-B_k\",\"N\":"+Number(j.count)+",\"m\":"+Number(m)+",\"k\":"+Number(std::max(64,j.count/64))+",\"fixed_before_samples\":true}");
         Log("cutoff_correction_start","{\"folder\":"+Quoted(j.folder)+",\"profile\":"+Quoted(CutoffBaseProfile())+",\"physical_target\":\"off\",\"count\":"+Number(j.count)+",\"correction_count\":"+Number(m)+",\"seed\":"+Number(j.seed)+",\"offset\":"+Number(j.offset)+",\"depth\":"+Number(j.depth)+",\"paired_depth\":"+Number(j.pairedDepth)+",\"native_trace_jobs\":"+Number(recipe.children.size()-size_t(recipe.embeddedPrefix)-size_t(recipe.balancedPrefix))+",\"native_prefix_output_capability\":"+(NativeWorkerCapabilities::OrientationPrefixOutput()?"true":"false")+",\"embedded_balanced_prefix\":"+(recipe.embeddedPrefix?"true":"false")+",\"paired_balanced_depths\":"+(pairedBalanced?"true":"false")+",\"fraction_selected_before_samples\":true}");
     }
+    std::map<size_t,size_t> balanced;
+    if(extendCutoffChild&&ShareCutoffSlices()){
+        const std::set<size_t> pending(launch.begin(),launch.end());
+        for(const auto& r:recipes){
+            if(!r.staged||r.equalBalancedTerms||r.balancedPrefix||r.children.size()!=5)continue;
+            if(result[r.parent].count!=1024&&result[r.parent].count!=2048)continue;
+            const auto b=r.children[1],k=r.children[4];
+            if(pending.count(b)&&pending.count(k)&&
+               CanFeedBalancedWindow(native[b],nativeCommands[b],native[k],nativeCommands[k]))
+                balanced.emplace(b,k);
+        }
+    }
+    std::map<size_t,CutoffGrowth> growth;
+    PlanCutoffGrowth(native,nativeCommands,launch,growth,balanced);
     // Each parent is committed immediately after its last native source. The
     // executor has already fed the next GPU request before calling this code.
     auto assemble=[&](const Recipe& recipe){Job& j=result[recipe.parent];const auto& k=recipe.children;
@@ -449,7 +485,16 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
                 sources<<lower[i].folder<<'\t'<<FileHash(lower[i].folder+"/complete.txt")<<'\n';}
             std::ostringstream pair;pair<<stem+".dat"<<' '<<FileHash(stem+".dat")<<'\n';if(j.hasControls)pair<<stem+"_analytic_facets.tsv"<<' '<<FileHash(stem+"_analytic_facets.tsv")<<'\n';
             Atomic(j.folder+"/paired_depth.tsv",pair.str());integrity<<j.folder+"/paired_depth.tsv"<<' '<<Hash(pair.str())<<'\n';}
-        j.seconds=0;std::set<size_t> charged;for(size_t index:k){const auto& part=native[index];if((!recipe.embeddedPrefix||index!=k[2])&&(!recipe.balancedPrefix||index!=k[4])&&charged.insert(index).second)j.seconds+=part.seconds;sources<<part.folder<<'\t'<<FileHash(part.folder+"/complete.txt")<<'\n';}
+        const auto step=growth.find(k[1]);
+        const bool sharedB=recipe.balancedPrefix||(recipe.staged&&k.size()==5&&step!=growth.end()&&
+            step->second.prefix.parts.size()==1&&step->second.prefix.parts[0]->folder==native[k[4]].folder);
+        j.seconds=0;std::set<size_t> charged;
+        for(size_t index:k){
+            const auto& part=native[index];
+            if((!recipe.embeddedPrefix||index!=k[2])&&(!sharedB||index!=k[4])&&charged.insert(index).second)
+                j.seconds+=part.seconds;
+            sources<<part.folder<<'\t'<<FileHash(part.folder+"/complete.txt")<<'\n';
+        }
         Atomic(j.folder+"/cutoff_sources.tsv",signedSources.str());integrity<<j.folder+"/cutoff_sources.tsv"<<' '<<Hash(signedSources.str())<<'\n';
         Atomic(j.folder+"/integral_outputs.fnv",integrity.str());Atomic(j.folder+"/angular_sources.tsv",sources.str());
         std::ostringstream replay;replay<<exe<<'\n';for(const auto& c:commands[recipe.parent])replay<<c<<'\n';Atomic(j.folder+"/command.args",replay.str());
@@ -459,10 +504,12 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         std::set<std::string> verified;ValidateStoredJob(j.folder,verified);j=Load(j);CacheJob(j);
         Log("cutoff_correction_complete","{\"folder\":"+Quoted(j.folder)+",\"seconds\":"+Number(j.seconds)+",\"assembly_seconds\":"+Number(Seconds()-assemblyBegin)+",\"streaming_assembly\":true,\"combined_replica_enters_accuracy_estimate\":true,\"old_off_blocks_compatible\":true}");
     };
-    std::map<size_t,CutoffGrowth> growth;
-    PlanCutoffGrowth(native,nativeCommands,launch,growth);
+    const auto slices=PackCutoffSlices(native,nativeCommands,launch);
+    // Only the workers actually dispatched need a directory.
+    for(size_t i:launch)PrepareCutoffSlice(native[i],i);
     std::vector<bool> ready(native.size(),true),assembled(recipes.size(),false);
     for(size_t i:launch)ready[i]=false;
+    for(const auto& group:slices)for(size_t child:group.second)ready[child]=false;
     for(const auto& recipe:recipes){
         if(recipe.embeddedPrefix)ready[recipe.children[2]]=false;
         if(recipe.balancedPrefix)ready[recipe.children[4]]=false;
@@ -484,13 +531,62 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         for(size_t child:recipe.children)if(!ready[child])return;
         assemble(recipes[parent]);assembled[parent]=true;
     };
-    for(const auto& step:growth)if(ready[step.first])native[step.first]=CommitCutoffGrowth(step.second,&native[step.first]);
+    // A native slot can be the last half of a 4x growth. Both windows
+    // may arrive in either order, including as durable results on restart.
+    auto nativeReady=ready;
+    std::vector<size_t> owner(native.size());
+    std::iota(owner.begin(),owner.end(),size_t(0));
+    std::map<size_t,std::vector<size_t>> followers;
+    for(const auto& step:growth){
+        ready[step.first]=false;
+        if(step.second.secondQuarter)owner[step.second.secondQuarter]=step.first;
+        if(!step.second.prefix){
+            const auto source=balanced.at(step.first);
+            Require(!growth.count(source),"cyclic balanced cutoff dependency");
+            followers[source].push_back(step.first);
+            const auto& j=step.second.target;
+            Log("cutoff_balanced_window_growth","{\"depth\":"+Number(j.depth)+",\"seed\":"+Number(j.seed)+
+                ",\"count\":"+Number(j.count)+",\"rows\":"+Number(j.inputAngles.size())+
+                ",\"saved_native_orientations\":64}");
+        }
+    }
+    auto commit=[&](size_t child){
+        if(ready[child]||!nativeReady[child])return false;
+        const auto step=growth.find(child);
+        if(step!=growth.end()){
+            const auto quarter=step->second.secondQuarter;
+            if(quarter&&!nativeReady[quarter])return false;
+            if(!step->second.prefix){
+                const auto source=balanced.at(child);
+                if(!ready[source])return false;
+                // Native slots are now stable, including after common-slice packing.
+                step->second.prefix.parts.push_back(&native[source]);
+            }
+            native[child]=CommitCutoffGrowth(step->second,&native[child],quarter?&native[quarter]:nullptr);
+        }
+        ready[child]=true;return true;
+    };
+    for(const auto& step:growth)commit(step.first);
     for(size_t i=0;i<recipes.size();++i)finish(i); // interrupted assembly: children already durable
     const bool wasCollecting=collecting;collecting=false;correctionExecuting=true;
     try{ExecutePrepared(native,nativeCommands,launch,[&](size_t index){
-        const auto step=growth.find(index);
-        if(step!=growth.end())native[index]=CommitCutoffGrowth(step->second,&native[index]);
-        ready[index]=true;for(size_t parent:dependents[index])finish(parent);
+        auto complete=[&](size_t part){
+            nativeReady[part]=true;
+            const auto child=owner[part];
+            if(!commit(child))return;
+            for(size_t parent:dependents[child])finish(parent);
+            const auto waiting=followers.find(child);
+            if(waiting!=followers.end())for(size_t next:waiting->second)
+                if(commit(next))for(size_t parent:dependents[next])finish(parent);
+        };
+        const auto group=slices.find(index);
+        if(group==slices.end())complete(index);
+        else{
+            // Committing a half overwrites its slot with the parent. Copy
+            // the immutable wide source before either parent can publish.
+            for(size_t slot:group->second)if(slot!=index)native[slot]=native[index];
+            for(size_t slot:group->second)complete(slot);
+        }
         // This is a progress pump, not a parent-completion notification. It may
         // prepare the next bounded batch while current native work runs.
         if(onComplete)onComplete(index);

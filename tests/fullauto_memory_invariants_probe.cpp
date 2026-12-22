@@ -107,10 +107,40 @@ int main(int argc,char** argv){try{
         const std::string published((std::istreambuf_iterator<char>(observer)),{});
         Require(published.find("\"native_phase_totals\":")!=std::string::npos
             &&published.find("\"native_requests_committed\":1")!=std::string::npos,"live memory progress was not physically published");
+        Require(published.find("\"native_width_seconds\":[{\"min_rows\":1,\"max_rows\":2,\"blocks\":1")!=std::string::npos&&
+                e.widthTimings[0].orientations==16&&e.widthTimings[0].wait==.2&&e.widthTimings[0].waitWall==4.,
+                "missing width-specific beam wait");
+        Job dummy=job;dummy.inputAngles.resize(3);dummy.preparedWaitSeconds=-1;
+        e.ObserveWidth(dummy);dummy.inputAngles.resize(64);e.ObserveWidth(dummy);
+        dummy.inputAngles.resize(65);e.ObserveWidth(dummy);
+        Require(e.widthTimings[1].jobs==1&&e.widthTimings[1].timedWait==0&&e.widthTimings[1].waitWall==0&&
+                e.widthTimings[5].jobs==1&&e.widthTimings[6].jobs==1,
+                "missing timing treated as zero wait or width bucket overlap");
         struct stat st{};Require(stat((e.root+"/fullauto_checkpoint.bin").c_str(),&st)!=0,"observer created a recovery snapshot");
 
         auto raw=[](const std::string& path){std::ifstream file(path,std::ios::binary);Require(bool(file),"missing physical publication "+path);
             return std::string((std::istreambuf_iterator<char>(file)),{});};
+        for(const auto& name:{"fullauto_checkpoint.bin","intermediate_current.json","fullauto_status.json",
+                              "final_parameters.json","mueller_fullauto.dat","requested_theta.csv"})
+            Reject([&]{e.ExportMemoryObservation(e.root+"/"+name,"{}");},"non-observation treated as a heartbeat");
+        e.WriteExecutionProgress(true);
+        Require(e.progressPublications>=2&&e.progressPublicationWall>=e.progressPublicationPeak
+                &&raw(e.root+"/execution_progress.json").find("\"prior_progress_publish_wall_seconds\":")!=std::string::npos,
+                "missing publication latency counters");
+        const auto first=e.root+"/cached_prefix_consistency.csv",second=e.root+"/cached_prefix_consistency_sources.tsv";
+        const auto heartbeat=e.root+"/orientation_progress.json";
+        Atomic(first,"a");Atomic(second,"b");Atomic(heartbeat,"{\"done\":1}");
+        e.memoryPublicAt=-1;e.ExportMemoryPublic();
+        Require(raw(first)=="a"&&raw(second)=="b"&&raw(heartbeat)=="{\"done\":1}","missing live public reports");
+        Atomic(first,"a2");Atomic(second,"b2");
+        Require(mkdir((second+".tmp").c_str(),0700)==0,"cannot simulate a blocked public table");
+        Reject([&]{e.ExportMemoryPublic(true);},"public batch permission failure ignored");
+        Require(!activeAtomicFileBatch&&e.memoryExportedGenerations.at(first)!=e.memoryStore->Generation(first),
+                "partial publication was marked complete");
+        Require(rmdir((second+".tmp").c_str())==0,"cannot remove simulated failure");
+        e.ExportMemoryPublic(true);
+        Require(raw(first)=="a2"&&raw(second)=="b2","publication retry lost a table");
+        Require(stat((e.root+"/fullauto_checkpoint.bin").c_str(),&st)!=0,"live reporting created a checkpoint");
         auto stage=[&](const std::string& tag){const auto source=e.root+"/round_snapshots/"+tag;
             Directory(source);Atomic(source+"/matrix.dat",tag+" matrix");Atomic(source+"/parameters.csv",tag+" parameters");
             Atomic(e.root+"/intermediate_current.json","{\"snapshot_folder\":"+Quoted(source)+",\"matrix\":"+Quoted(source+"/matrix.dat")
@@ -144,6 +174,39 @@ int main(int argc,char** argv){try{
             &&raw(checkpointPath)=="committed checkpoint"&&raw(c+"/matrix.dat")=="c matrix"
             &&e.memoryAbandonedTemps==2,"abandoned publication cleanup removed live/committed data or leaked a dead temporary");
         WorkerMemoryStage::RemoveTree(live);
+    }
+    // A previous host may have recorded the snapshot directory using a
+    // different length root. Matrix members are listed in the new namespace.
+    for(const std::string alias:{"old","long-hostname","same"}){
+        const auto base=disk+"/move-"+alias;
+        const auto original=base+"/"+alias,root=base+"/dest";
+        Directory(root);
+        ArgPP args;RunConfig config;Engine e(args,config);e.root=root;e.memoryMode=true;
+        e.memoryStore.reset(new FullAutoMemoryStore::Store(root,1024*1024,disk));
+        e.memoryStore->RelocateFrom(original);
+        e.memoryScope.reset(new FullAutoMemoryStore::Scope(*e.memoryStore));
+        const auto folder="/round_snapshots/round_133";
+        Directory(root+folder+"/detail");
+        Atomic(root+folder+"/matrix.dat","matrix");
+        Atomic(root+folder+"/detail/parameters.csv","parameters");
+        const auto pointer=root+"/intermediate_current.json";
+        const auto inputs=e.MemoryWorkerInputs({original+folder+"/matrix.dat",root+folder+"/matrix.dat"});
+        Require(inputs.size()==1&&inputs[0].path=="round_snapshots/round_133/matrix.dat"
+                &&inputs[0].bytes=="matrix","worker input used a historical host path");
+        const std::string saved="{\"snapshot_folder\":"+Quoted(original+folder)
+            +",\"matrix\":"+Quoted(original+folder+"/matrix.dat")+"}";
+        Atomic(pointer,saved);e.ExportMemoryPublic(true);
+        Require(Read(pointer)==saved,"publishing a relocated snapshot rewrote checkpoint bytes");
+        auto raw=[](const std::string& path){std::ifstream f(path,std::ios::binary);
+            Require(bool(f),"missing relocated file "+path);return std::string((std::istreambuf_iterator<char>(f)),{});};
+        const auto current=raw(pointer),dest=e.MemorySnapshotFolder(current);
+        Require(dest.find(root+"/public_snapshots/")==0&&current.find(original)==std::string::npos
+                &&current.find(dest+"/matrix.dat")!=std::string::npos,"relocated public pointer outside destination");
+        Require(raw(dest+"/matrix.dat")=="matrix"&&raw(dest+"/detail/parameters.csv")=="parameters",
+                "lost relocated snapshot members");
+        e.memoryPublishedGenerations.clear();
+        Require(e.PublishMemoryMatrixGeneration(root+folder)==dest,"same snapshot published under two names");
+        struct stat st{};Require(lstat(original.c_str(),&st)!=0,"publication touched the source host path");
     }
     {
         // An explicitly requested geometry export is a narrow exception to

@@ -129,9 +129,15 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
             early.insert(early.end(),cached.begin(),cached.end());
             // Only buy a missing half when the production matrix already passes
             // its other checks. A failed measured comparison still requests 2N.
-            if(otherChecksPassed)
+            if(otherChecksPassed){
+                const auto start=missing.size();
                 std::set_difference(group.second.begin(),group.second.end(),cached.begin(),cached.end(),
                                     std::back_inserter(missing));
+                if(group.first.second==128&&missing.size()>start){
+                    const auto x=Angles(e.theta,std::vector<size_t>(missing.begin()+start,missing.end()));
+                    for(int depth:checkDepths)e.UseLevelHalves(group.first.second,depth,x);
+                }
+            }
         }
         std::sort(early.begin(),early.end());
         std::vector<bool> measured(ids.size(),false);

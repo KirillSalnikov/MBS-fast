@@ -20,6 +20,26 @@ reflection depth, phi and theta work. Repeat the same command to resume.
 See [automatic operation and GPU assignment](../docs/FULLAUTO.md),
 [подробная методичка](../docs/FULLAUTO_RU.md).
 
+### Double-single contour profile
+
+```bash
+make -C gpu fp32_ds_contour GPU_ARCH=86 -j8
+gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
+    --k-eq 40 --ri 1.3116 0 --wavelength-um 0.532 --fullauto 0.04 --output results/FA40
+```
+
+The opt-in `GPU_DS_APERTURE=contour` build requires FP32, double-single
+fused phases, polygon edges and `GPU_FAST_MATH=0`. Compact coherent
+apertures use analytic sinc products for centred parallelograms and a
+contour sum with precomputed small-phase moments for other polygons.
+The reference DS target and its objects keep their original names.
+Compare against `fp32_ds` on representative inputs using separate result
+directories. Check all Mueller entries relative to the reference M11.
+
+The [T-matrix build](../docs/MANUAL.md#t-matrix-mode) produces this binary
+and the additional Jones and polar workers. The Python dependencies are
+specific to `--tmatrix`.
+
 For a directly specified orientation/angular grid:
 
 ```bash

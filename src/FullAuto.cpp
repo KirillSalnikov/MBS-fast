@@ -1,4 +1,5 @@
 #include "OrientationPrefixCounts.h"
+#include "PhiSubrules.h"
 #include "FullAutoBinaryProfile.h"
 #include "FullAutoRoundPath.h"
 #include "DevTimeline.h"
@@ -9,6 +10,7 @@
 #include "AnalyticFacetAverage.h"
 #include "TraceCachePolicy.h"
 #include "FullAutoPhiTileMemory.h"
+#include "FullAutoWorkerLog.h"
 #include "FullAutoInterpolationPolicy.h"
 #include "FullAutoKnotWork.h"
 #include "FullAutoAngularPilotCost.h"
@@ -19,6 +21,8 @@
 #include "RunConfig.h"
 #include "GOMirror.h"
 #include "cuda/GpuSupport.h"
+#include "FullAutoDispatchReplay.h"
+#include "FullAutoRelocation.h"
 #include "RuntimeInfo.h"
 #include "WorkerProtocol.h"
 #include "WorkerMemoryStage.h"
@@ -233,13 +237,13 @@ struct AtomicFileBatch {
         do{rc=fsync(fd);}while(rc<0&&errno==EINTR);close(fd);
         Require(rc==0,"checkpoint flush failed "+path);
     }
-    void Commit(){
+    void Commit(bool newDirectory=true){
         Require(activeAtomicFileBatch==this,"inactive derived-file transaction");
         for(const auto& path:files)if(!durableLinks.count(path))FlushPath(path,false);
         directories.insert(folder);
         for(const auto& path:directories)FlushPath(path,true);
         // Persist the new job directory itself as well as its contents.
-        FlushPath(folder.substr(0,folder.find_last_of('/')),true);
+        if(newDirectory)FlushPath(folder.substr(0,folder.find_last_of('/')),true);
         activeAtomicFileBatch=nullptr;
     }
 };
@@ -290,12 +294,28 @@ std::string ProcessStart(pid_t pid){
 }
 bool WorkerAlive(const std::string& path){
     std::istringstream file(Read(path));int pid=0;std::string start,boot;file>>pid>>start>>boot;
-    if(pid<=0||kill(pid,0)!=0)return false;
-    const std::string state=Read("/proc/"+std::to_string(pid)+"/stat");const auto stateEnd=state.rfind(')');
-    if(stateEnd!=std::string::npos&&stateEnd+2<state.size()&&state[stateEnd+2]=='Z')return false;
-    if(start.empty()||boot.empty())return true; // Legacy record: refuse ambiguous ownership.
-    std::string currentBoot=Read("/proc/sys/kernel/random/boot_id");currentBoot.erase(currentBoot.find_last_not_of("\n\r ")+1);
-    return boot==currentBoot&&start==ProcessStart(pid);
+    if(pid<=0)return false;
+    const auto statPath="/proc/"+std::to_string(pid)+"/stat";
+    // On immediate restart a worker killed with the old process group can
+    // briefly still have a live PID. Never submit twice for a live owner.
+    for(int attempt=0;;++attempt){
+        if(kill(pid,0)!=0)return errno!=ESRCH;
+        std::string state;
+        if(!std::getline(std::ifstream(statPath),state))return kill(pid,0)==0||errno!=ESRCH;
+        const auto end=state.rfind(')');
+        if(end!=std::string::npos&&end+2<state.size()&&(state[end+2]=='Z'||state[end+2]=='X'))return false;
+        if(start.empty()||boot.empty()||end==std::string::npos)return true;
+        std::istringstream fields(state.substr(end+2));std::string actual;
+        for(int i=0;i<=19;++i)if(!(fields>>actual))return true;
+        if(start!=actual)return false;
+        if(!attempt){
+            std::string currentBoot=Read("/proc/sys/kernel/random/boot_id");
+            currentBoot.erase(currentBoot.find_last_not_of("\n\r ")+1);
+            if(boot!=currentBoot)return false;
+        }
+        if(!FullAutoMemoryStore::Active()||attempt>=20)return true;
+        usleep(25000);
+    }
 }
 std::string Quoted(const std::string& x) {
     std::ostringstream o;o<<'"';for(unsigned char c:x){if(c=='"'||c=='\\')o<<'\\'<<c;
@@ -425,13 +445,17 @@ double RotationEquivalenceBound(const Samples& candidate,const Samples& referenc
     if(!std::isfinite(relative)||!std::isfinite(largestRatio)||relative>=1)return 1e100;
     return ratios?std::max(relative,relative*(1+largestRatio)/(1-relative)):relative;
 }
+double LocalDerivativeWeight(const std::vector<double>& x,size_t first,size_t width,size_t i,size_t j){
+    double coefficient=0;
+    if(j==i){for(size_t k=first;k<first+width;++k)if(k!=i)coefficient+=1/(x[i]-x[k]);}
+    else{coefficient=1/(x[j]-x[i]);for(size_t k=first;k<first+width;++k)if(k!=i&&k!=j)coefficient*=(x[i]-x[k])/(x[j]-x[k]);}
+    return coefficient;
+}
 Matrix LocalCubicInterpolate(const std::vector<double>& x,const Matrix& y,const std::vector<double>& query){
     const size_t n=x.size();Require(n>=2&&y.size()==n,"invalid local spline dimensions");for(size_t i=1;i<n;++i)Require(x[i]>x[i-1],"nonincreasing local spline coordinates");
     Matrix derivative(n);const size_t width=std::min(size_t(4),n);
     for(size_t i=0;i<n;++i){const size_t first=std::min(i?i-1:0,n-width);
-        for(size_t j=first;j<first+width;++j){double coefficient;
-            if(j==i){coefficient=0;for(size_t k=first;k<first+width;++k)if(k!=i)coefficient+=1/(x[i]-x[k]);}
-            else{coefficient=1/(x[j]-x[i]);for(size_t k=first;k<first+width;++k)if(k!=i&&k!=j)coefficient*=(x[i]-x[k])/(x[j]-x[k]);}
+        for(size_t j=first;j<first+width;++j){const double coefficient=LocalDerivativeWeight(x,first,width,i,j);
             for(int c=0;c<16;++c)derivative[i][c]+=coefficient*y[j][c];}}
     Matrix output(query.size());for(size_t r=0;r<query.size();++r){const double q=query[r];Require(q>=x.front()-1e-12&&q<=x.back()+1e-12,"local spline extrapolation forbidden");
         size_t i=std::upper_bound(x.begin(),x.end(),q)-x.begin();i=i?i-1:0;i=std::min(i,n-2);const double h=x[i+1]-x[i],u=(q-x[i])/h;
@@ -445,9 +469,7 @@ std::vector<std::pair<size_t,double>> LocalCubicWeights(const std::vector<double
     std::map<size_t,double> weights;weights[i]=2*u*u*u-3*u*u+1;weights[i+1]=-2*u*u*u+3*u*u;
     const size_t width=std::min(size_t(4),n);
     for(size_t at:{i,i+1}){const size_t first=std::min(at?at-1:0,n-width);const double factor=h*(at==i?u*u*u-2*u*u+u:u*u*u-u*u);
-        for(size_t j=first;j<first+width;++j){double coefficient=0;
-            if(j==at){for(size_t k=first;k<first+width;++k)if(k!=at)coefficient+=1/(x[at]-x[k]);}
-            else{coefficient=1/(x[j]-x[at]);for(size_t k=first;k<first+width;++k)if(k!=at&&k!=j)coefficient*=(x[at]-x[k])/(x[j]-x[k]);}
+        for(size_t j=first;j<first+width;++j){const double coefficient=LocalDerivativeWeight(x,first,width,at,j);
             weights[j]+=factor*coefficient;}}
     std::vector<std::pair<size_t,double>> result;for(const auto& w:weights)if(w.second!=0)result.push_back(w);return result;
 }
@@ -884,12 +906,14 @@ struct CheckpointYield {};
 struct Engine {
     const ArgPP& args;const RunConfig& config;std::string exe,root,signature,binaryHash,weightFile;
     std::string compatibleBinary,compatibleHash;
+    FullAutoRelocation::Ticket relocation;
     bool certifiedCutoffOrigin=false;
     std::set<std::string> certifiedCutoffSources;
     std::string publicRoot,lastCompactGeneration;double compactPublishedAt=-1;
     bool refinementWindow=false;double refinementLo=0,refinementHi=0,refinementEps=0;
     std::string refinementParent,refinementPolicy,meanReferenceOverride;
     bool legacyProjectedShadowIdentity=false;
+    bool peerDispatchResume=false;
     bool joinedRosetteCpuFacets=false;
     bool restoreImplicitGpuPrefilter=false;
     std::set<std::string> refinementLocalJobs;bool refinementLocalJobsIndexed=false;
@@ -1187,7 +1211,7 @@ struct Engine {
     std::string controlPolicy="auto";int thetaAuditCount=0;
     bool extendCutoffChild=false,reuseCutoffDepth=false,shareMiddleDepth=false;
     bool phiScoreFloor=false,unknownRoundFeedback=false,pricedSubround=false;
-    bool costedInterpolationKnots=false;
+    bool costedInterpolationKnots=false,packColumnSuffix=false;
 
     static bool PlanningOption(const char* name,bool fallback){
         const char* mode=std::getenv(name);
@@ -1197,6 +1221,8 @@ struct Engine {
         return value=="1";
     }
     void ConfigurePlanning(bool defaults){
+        packColumnSuffix=PlanningOption("MBS_FULLAUTO_PACK_COLUMN_SUFFIX",defaults)&&
+            config.useGpu&&coherent&&!go&&!nonconvexGeometry&&args.IsCatched("p")&&args.GetIntValue("p")==1;
         productivePadding=PlanningOption("MBS_FULLAUTO_PRODUCTIVE_PADDING",false)&&config.useGpu
             &&nonconvexGeometry&&coherent&&!go&&angularCache;
         extendCutoffChild=PlanningOption("MBS_FULLAUTO_EMBEDDED_PREFIX_GROWTH",defaults)&&coherent&&!go&&incremental&&angularCache;
@@ -1620,15 +1646,35 @@ struct Engine {
             Require(Exists(root+"/configuration.txt")&&Exists(root+"/controller_command.json")&&Exists(root+"/fullauto_parameters.json"),
                 "compatible resume requires an existing fullauto result");
             compatibleHash=FileHash(compatibleBinary);
-            const std::string oldVersion=ExecutableVersion(compatibleBinary),newVersion=ExecutableVersion(exe);
+            const std::string newVersion=ExecutableVersion(exe);
+            if(args.IsCatched("fullauto_relocate")){
+                const char* mask=getenv("CUDA_VISIBLE_DEVICES");
+                Require(config.useGpu&&coherent&&!go&&!refinementWindow&&!autoGpus&&gpuWorkers==1
+                    &&args.IsCatched("p")&&!args.IsCatched("pf")&&!args.IsCatched("tgrid")&&!args.IsCatched("adaptive_config")
+                    &&gpus.size()==1&&dispatchGpus==gpus&&dispatchThreads>0&&mask&&gpus.front()==mask
+                    &&args.GetStringValue("fullauto_dispatch_gpus")=="0"&&args.IsCatched("fullauto_gpus")
+                    &&args.GetStringValue("fullauto_gpus")=="0"&&args.IsCatched("checkpoint")
+                    &&Exists(root+"/memory_storage_v1.txt")&&Exists(root+"/fullauto_checkpoint.bin"),
+                    "relocation needs a memory checkpoint, built-in geometry, coherent PO and one explicit CUDA device");
+                char host[256]={};Require(gethostname(host,sizeof(host)-1)==0,"cannot determine relocation host");
+                relocation=FullAutoRelocation::Verify(Read(root+"/relocation_v1.tsv"),root,host,compatibleHash,binaryHash,
+                    newVersion,Hash,[this](const std::string& name){return Read(root+"/"+name);});
+                relocation.verifyOnly=args.GetStringValue("fullauto_relocate")=="check";
+                // Keep the original sampling identity separate from physical
+                // dispatch. Workers use WorkerGpus() and dispatchThreads.
+                gpus.front()=relocation.sourceMask;
+                workerThreads=relocation.threads;
+                analyticMeanThreads=relocation.meanThreads;
+            }
+            const std::string oldVersion=relocation.Active()?relocation.sourceVersion:ExecutableVersion(compatibleBinary);
             const size_t oldLine=oldVersion.find('\n'),newLine=newVersion.find('\n');
-            Require(oldLine!=std::string::npos&&(oldVersion.substr(0,oldLine)=="MBS-fast 8ae9e85"||oldVersion.substr(0,oldLine)=="MBS-fast 89f83a3"||oldVersion.substr(0,oldLine)=="MBS-fast 336ef78"||oldVersion.substr(0,oldLine)=="MBS-fast ef50662"||oldVersion.substr(0,oldLine)=="MBS-fast a866f0d"||oldVersion.substr(0,oldLine)=="MBS-fast bbe6cea"||oldVersion.substr(0,oldLine)=="MBS-fast 3522122"||oldVersion.substr(0,oldLine)=="MBS-fast 0ee3a83"||oldVersion.substr(0,oldLine)=="MBS-fast e26308f"||VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash)),
+            Require(oldLine!=std::string::npos&&(relocation.Active()||oldVersion.substr(0,oldLine)=="MBS-fast 8ae9e85"||oldVersion.substr(0,oldLine)=="MBS-fast 89f83a3"||oldVersion.substr(0,oldLine)=="MBS-fast 336ef78"||oldVersion.substr(0,oldLine)=="MBS-fast ef50662"||oldVersion.substr(0,oldLine)=="MBS-fast a866f0d"||oldVersion.substr(0,oldLine)=="MBS-fast bbe6cea"||oldVersion.substr(0,oldLine)=="MBS-fast 3522122"||oldVersion.substr(0,oldLine)=="MBS-fast 0ee3a83"||oldVersion.substr(0,oldLine)=="MBS-fast e26308f"||VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash)),
                 "compatible resume requires a known origin or a native-compatibility.tsv receipt for these exact binaries");
             const bool certifiedPhaseBridge=config.refractiveImag==0.0
                 &&newLine!=std::string::npos&&oldLine!=std::string::npos
                 &&FullAutoDoubleSingleProfileBridge(oldVersion.substr(oldLine),newVersion.substr(newLine))
                 &&VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash,true);
-            Require(newLine!=std::string::npos&&(oldVersion.substr(oldLine)==newVersion.substr(newLine)||certifiedPhaseBridge),
+            Require(newLine!=std::string::npos&&(oldVersion.substr(oldLine)==newVersion.substr(newLine)||certifiedPhaseBridge||relocation.Active()),
                 "compatible resume requires identical CUDA architecture, precision, phase math, compiler, OpenMP and MPI profiles");
             // Legacy allowlists and cross-phase bridges are not evidence for
             // combining new native windows with the previous executable.
@@ -1663,9 +1709,17 @@ struct Engine {
             // in the fingerprint and the saved estimator is not rewritten.
             if(argv[i][0]=='-'&&(option=="fullauto-symmetry-checks"||option=="fullauto_symmetry_checks")){++i;continue;}
             if(argv[i][0]=='-'&&(option=="fullauto-storage"||option=="fullauto_storage"||option=="fullauto-checkpoint-seconds"||option=="fullauto_checkpoint_seconds"||option=="fullauto-memory-mib"||option=="fullauto_memory_mib")){++i;continue;}
-            if(argv[i][0]=='-'&&option=="checkpoint"&&fingerprintMemory)continue;
+            // Output retention is not part of the estimator. A resumed calculation
+            // can keep or discard its own snapshot independently of the first launch.
+            if(argv[i][0]=='-'&&fingerprintMemory&&(option=="checkpoint"||
+                    option=="fullauto-delete-checkpoint"||option=="fullauto_delete_checkpoint"))continue;
             if(argv[i][0]=='-' && (option=="fullauto-dispatch-pipeline"||option=="fullauto_dispatch_pipeline"||option=="fullauto-cutoff-upgrade"||option=="fullauto_cutoff_upgrade"||option=="fullauto-resume-compatible"||option=="fullauto_resume_compatible"||option=="fullauto-dispatch-gpus"||option=="fullauto_dispatch_gpus"||option=="fullauto-dispatch-threads"||option=="fullauto_dispatch_threads"||option=="fullauto-final-checks"||option=="fullauto_final_checks")){++i;continue;}
             if(argv[i][0]=='-'&&(option=="fullauto-refine-window"||option=="fullauto_refine_window")){i+=3;continue;}
+            if(argv[i][0]=='-'&&(option=="fullauto-relocate"||option=="fullauto_relocate")){++i;continue;}
+            if(relocation.Active()&&i>1&&std::string(argv[i-1])=="--output"){
+                Require(root==argv[i],"relocated output must use its canonical absolute path");
+                fingerprint<<relocation.sourceRoot<<'\n';continue;
+            }
             fingerprint<<argv[i]<<'\n';
         }
         // Canonical reconstruction avoids shell quoting and option aliases.
@@ -1697,18 +1751,31 @@ struct Engine {
         auto opticalEnvironment=environment;
         opticalEnvironment.active.erase(std::remove_if(opticalEnvironment.active.begin(),opticalEnvironment.active.end(),
             [](const std::pair<std::string,std::string>& entry){
-                return entry.first=="MBS_FULLAUTO_BACKING_VOLUME" || entry.first=="MBS_FULLAUTO_PACK_JOBS"
+                return entry.first=="MBS_FULLAUTO_BACKING_VOLUME" || entry.first=="MBS_FULLAUTO_CATALOG_DIR"
+                    || entry.first=="MBS_FULLAUTO_PACK_JOBS"
                     || entry.first=="MBS_FULLAUTO_INTERPOLATION_KNOT_COST";
             }),opticalEnvironment.active.end());
         fingerprint<<FormatRuntimeEnvironmentReport(opticalEnvironment);
         char host[256]={};Require(gethostname(host,sizeof(host)-1)==0,"cannot determine host identity");
-        fingerprint<<"host="<<host<<"\nthreads="<<workerThreads<<"\nanalytic_mean_threads="<<analyticMeanThreads<<'\n';
+        fingerprint<<"host="<<(relocation.Active()?relocation.sourceHost:std::string(host))<<"\nthreads="<<workerThreads<<"\nanalytic_mean_threads="<<analyticMeanThreads<<'\n';
         // Only the automatic two-worker layout adds a line, so single-worker
         // identities stay as they were (compatible resume compares them).
         if(automaticGpuWorkers>1)fingerprint<<"automatic_gpu_workers="<<automaticGpuWorkers<<'\n';
-        const char* visible=getenv("CUDA_VISIBLE_DEVICES");fingerprint<<"visible="<<(visible?visible:"")<<'\n';
+        const auto maskAt=size_t(fingerprint.tellp());
+        const char* visible=getenv("CUDA_VISIBLE_DEVICES");fingerprint<<"visible="<<(relocation.Active()?relocation.sourceMask:std::string(visible?visible:""))<<'\n';
         for(const auto& gpu:gpus)fingerprint<<"gpu="<<gpu<<'\n';
         if(capNonconvexDepth)fingerprint<<"\nnonconvex-finite-ceiling-12";
+        if(certifiedCutoffOrigin && config.useGpu && !go && !autoGpus && dispatchThreads>0
+           && gpus.size()==1 && dispatchGpus.size()==1 && gpus.front()!=dispatchGpus.front()
+           && args.IsCatched("fullauto_dispatch_gpus") && args.GetStringValue("fullauto_dispatch_gpus")=="1"
+           && args.IsCatched("fullauto_gpus") && args.GetStringValue("fullauto_gpus")=="0"
+           && Exists(root+"/fullauto_checkpoint.bin")){
+            auto trial=fingerprint.str();
+            peerDispatchResume=FullAutoDispatchReplay::OriginalMask(trial,maskAt,gpus.front(),
+                dispatchGpus.front(),Read(root+"/configuration.txt"),implicitShadowFingerprint,
+                [](const std::string& s){return Hash(s);},MatchingVisibleGpuPair);
+            if(peerDispatchResume)fingerprint.str(trial);
+        }
         signature=Hash(fingerprint.str());
         // Old projected-shadow checkpoints predate the explicit model field.
         // Retain their exact identity and worker recipe only after numerical
@@ -1722,7 +1789,7 @@ struct Engine {
             legacy.erase(implicitShadowFingerprint,field.size());
             const std::string legacySignature=Hash(legacy);
             if(Read(root+"/configuration.txt")==legacySignature+"\n"){
-                Require(VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash),
+                Require(relocation.Active()||VerifiedCompatibleExecutable(exe,compatibleHash,binaryHash),
                         "legacy projected-shadow resume requires numerical certification of the exact binaries");
                 Require(base.at(implicitShadowBase)=="--po-shadow-model"&&base.at(implicitShadowBase+1)=="projected",
                         "invalid implicit shadow worker recipe");
@@ -1748,6 +1815,8 @@ struct Engine {
             base.push_back("--no-gpu-trace-prefilter");
             signature = Hash(signature+"\njoined_rosette_cpu_facets_v1");
         }
+        Require(!relocation.Active()||relocation.signature==signature,
+            "relocation refused: reconstructed configuration differs from the original");
         std::ostringstream supplied;supplied<<"{\"priority\":\"explicit CLI > config file > automatic selection\",\"options\":[";bool first=true;
         for(const auto& spec:GetCliOptionSpecs())if(args.IsCatched(spec.key)){
             supplied<<(first?"":",")<<"{\"flag\":"<<Quoted(CliCanonicalFlag(spec.key))<<",\"policy\":"<<Quoted(FullAutoOptionPolicy(spec.key))<<",\"values\":[";
@@ -1950,12 +2019,16 @@ struct Engine {
         Log("cache_restored","{\"restore_threads\":"+Number(restoreThreads)+",\"indexed_jobs\":"+Number(cache.size())+",\"payload_validation\":\"before use, including dependencies\",\"seconds\":"+Number(Seconds()-started)+"}");
         std::cout<<"fullauto restored cached index: "<<cache.size()<<" (matrices and sources verified before use)"<<std::endl;
     }
-    std::string WriteWeights(const std::vector<double>& x) {
+    std::string EncodedWeights(const std::vector<double>& x)const{
         if(!controls||weights.empty())return "";
         std::ostringstream f;f<<"theta_deg reflection_weight shadow_weight\n"<<std::setprecision(17);
         for(double q:x){size_t k=std::upper_bound(weightTheta.begin(),weightTheta.end(),q)-weightTheta.begin();k=k?k-1:0;k=std::min(k,weightTheta.size()-2);
             double t=(q-weightTheta[k])/(weightTheta[k+1]-weightTheta[k]);f<<q;for(int j=0;j<2;++j)f<<' '<<((1-t)*weights[k][j]+t*weights[k+1][j]);f<<'\n';}
-        std::string path=root+"/weights_"+Hash(f.str())+".tsv";Atomic(path,f.str());return path;
+        return f.str();
+    }
+    std::string WriteWeights(const std::vector<double>& x) {
+        const auto text=EncodedWeights(x);if(text.empty())return "";
+        std::string path=root+"/weights_"+Hash(text)+".tsv";Atomic(path,text);return path;
     }
     std::string MeanCache(const std::string& gridHash)const{return requestedMeanCache.empty()?(sharedMeans?root+"/means_shared.cache":root+"/mean_"+gridHash+".cache"):requestedMeanCache;}
     void SetSampling(Job& j,int n,unsigned seed,int depth,const std::vector<double>& x,bool paired){
@@ -2025,7 +2098,63 @@ struct Engine {
         }
         return selected;
     }
-    std::vector<Job> DirectStage(int n,unsigned const* seedSet,size_t ns,int depth,const std::vector<double>& x,bool weighted=true,bool pairedMirror=false,int offset=0,int pairedDepth=0) {
+    // Prefetch may combine a fresh row with a row available on only some
+    // scrambles. Assemble the latter from its signed sources, not a second
+    // run of those scrambles. Group equal grids so weights are written once.
+    struct SeedGrids {
+        std::map<unsigned,std::vector<double>> subsets;
+        std::map<std::vector<double>,std::vector<unsigned>> deferred;
+        void Select(const std::vector<std::set<double>>& covered,const unsigned* seedSet,
+                    const std::vector<double>& angles){
+            for(size_t i=0;i<covered.size();++i){
+                if(covered[i].empty())continue;
+                std::vector<double> needed;
+                for(double angle:angles)if(!covered[i].count(angle))needed.push_back(angle);
+                // A fixed anchor is needed on every scramble. Some scrambles
+                // may need nothing else after a restart. The worker needs two
+                // angles: retain one deterministic mate from this very grid
+                // instead of replaying every already covered row. Prefer the
+                // mate needed on the most other scrambles, without consulting
+                // its values. Leave unrelated singleton packets untouched.
+                if(needed.size()==1&&angles.size()>2&&covered.size()==8&&
+                   std::none_of(covered.begin(),covered.end(),[&](const std::set<double>& rows){
+                       return rows.count(needed.front())!=0;
+                   })){
+                    size_t least=covered.size();
+                    double mate=needed.front();
+                    for(double angle:angles)if(angle!=needed.front()){
+                        size_t done=0;
+                        for(const auto& rows:covered)done+=rows.count(angle);
+                        if(done<least){least=done;mate=angle;}
+                    }
+                    if(least<covered.size()){
+                        needed.push_back(mate);
+                        if(needed.back()<needed.front())std::swap(needed.front(),needed.back());
+                    }
+                }
+                if(needed.size()>=2&&needed.size()<angles.size())
+                    subsets.emplace(seedSet[i],std::move(needed));
+            }
+        }
+        bool Defer(unsigned seed,const std::string& folder){
+            const auto part=subsets.find(seed);
+            // A cutoff child may be durable while its parent is unfinished.
+            // Keep the exact command and its original recipe in that case.
+            if(part==subsets.end()||Exists(folder))return false;
+            deferred[part->second].push_back(seed);
+            return true;
+        }
+    };
+    bool CanUseSeedGrids(int count,int offset,int depth,int pairedDepth,const unsigned* seedSet)const{
+        return productivePadding&&automaticJoinedRosette&&coherent&&!go&&nonconvexGeometry&&
+            ((config.useGpu&&kernel.pipeline)||(!config.useGpu&&workQueuePolicy=="on"))&&
+            local&&incremental&&angularCache&&
+            balancedCorrection&&cutoffPolicy=="staged-trace"&&!depthSharing&&thetaPhi.empty()&&
+            (!controls||(sharedMeans&&AnalyticFacetAverage::IndependentRefinementRows()))&&
+            !offset&&!pairedDepth&&depth>=6&&depth==target-4&&count>=1024&&count<=orientationBlock&&
+            !phiCutoffPilot&&seeds.size()==8&&std::equal(seeds.begin(),seeds.end(),seedSet);
+    }
+    std::vector<Job> DirectStage(int n,unsigned const* seedSet,size_t ns,int depth,const std::vector<double>& x,bool weighted=true,bool pairedMirror=false,int offset=0,int pairedDepth=0,SeedGrids* grids=nullptr) {
         Require(!capNonconvexDepth||(depth<=12&&pairedDepth<=12),"nonconvex trace exceeds 12 reflections");
         Require(x.size()<=size_t(maxTheta)+(go?2:0),"explicit theta evaluation limit exceeded");Require(FileHash(exe)==binaryHash,"binary changed during run");std::ostringstream angles;for(double q:x)angles<<Number(q)<<'\n';std::string gridHash=Hash(angles.str());
         std::string grid=root+"/theta_"+gridHash+".csv";Atomic(grid,angles.str());std::string wf=weighted?WriteWeights(x):"";
@@ -2045,7 +2174,9 @@ struct Engine {
             if(!wf.empty()){command.push_back("--analytic-control-weights");command.push_back(wf);}
             std::ostringstream identity;identity<<signature<<ExecutionHash()<<'\n'<<kernel.block<<'\n'<<kernel.warp<<'\n';for(const auto& v:command)identity<<v<<'\n';if(!wf.empty())identity<<Read(wf);
             if(!kernelTrialNonce.empty())identity<<"\nfresh kernel timing request "<<kernelTrialNonce<<'\n';
-            Job j;SetSampling(j,n,seedSet[s],depth,x,pairedMirror);j.offset=offset;j.pairedDepth=pairedDepth;j.weightHash=Hash(wf.empty()?"":Read(wf));j.identity=Hash(identity.str());j.folder=root+(kernelTrialNonce.empty()?"/jobs/j":"/kernel_trials/t")+j.identity;j.data=j.folder+"/result/result.dat";j.summary=j.folder+"/result/result_analytic_facets.tsv";Directory(j.folder);
+            Job j;SetSampling(j,n,seedSet[s],depth,x,pairedMirror);j.offset=offset;j.pairedDepth=pairedDepth;j.weightHash=Hash(wf.empty()?"":Read(wf));j.identity=Hash(identity.str());j.folder=root+(kernelTrialNonce.empty()?"/jobs/j":"/kernel_trials/t")+j.identity;j.data=j.folder+"/result/result.dat";j.summary=j.folder+"/result/result_analytic_facets.tsv";
+            if(collecting&&grids&&!cache.count(j.identity)&&grids->Defer(j.seed,j.folder))continue;
+            Directory(j.folder);
             auto correctAngles=[&](const Job& job){Require(job.angles.size()==x.size(),"wrong theta count");for(size_t r=0;r<x.size();++r)Require(std::fabs(job.angles[r]-x[r])<1e-10,"worker theta grid differs");};
             if(cache.count(j.identity)){result[s]=Materialize(cache.at(j.identity));correctAngles(result[s]);continue;}
             const std::string meta=j.folder+"/complete.txt";
@@ -2055,7 +2186,21 @@ struct Engine {
             if(Exists(j.folder+"/worker.pid"))Require(!WorkerAlive(j.folder+"/worker.pid"),"an incomplete cached worker is still running; avoid duplicate launch");
             if(Exists(j.folder+"/result")){std::string saved=j.folder+"/result_incomplete_"+std::to_string(getpid())+"_"+std::to_string(s);
                 Require(RenamePath(j.folder+"/result",saved)==0,"cannot preserve incomplete worker output");}
-            if(preparationThreads){j.preparationThreads=preparationThreads;command.push_back("--po-prepare-threads");command.push_back(Number(preparationThreads));}
+            if(preparationThreads){
+                j.preparationThreads=preparationThreads;
+                // A compatible restart can retain the original preparation
+                // flag in base. ApplyDispatchThreads replaces its value after
+                // the job and cutoff child identities have been assembled.
+                if(std::find(command.begin(),command.end(),"--po-prepare-threads")==command.end()){
+                    command.push_back("--po-prepare-threads");command.push_back(Number(preparationThreads));
+                }
+            }
+            // This side product does not change the requested estimator. Keep
+            // its existing cache key, including on recovery of an older run.
+            if(weighted&&SaveLevelHalf(j,command)){
+                command.push_back("--orientation-prefix-output");
+                command.push_back(Number(j.count/2));
+            }
             command.push_back("--output");command.push_back(j.folder+"/result");commands[s]=command;result[s]=j;todo.push_back(s);
         }
         if(collecting){for(size_t index:todo){pendingJobs.push_back(result[index]);pendingCommands.push_back(commands[index]);}return result;}
@@ -2234,7 +2379,11 @@ struct Engine {
         job.preparationThreads=dispatchThreads;
     }
     #include "FullAutoCutoffCorrection.inc"
+    #include "FullAutoLevelHalf.inc"
+    #include "FullAutoWideLevel.inc"
     void ExecutePrepared(std::vector<Job>& result,std::vector<std::vector<std::string>>& commands,const std::vector<size_t>& todo,const std::function<void(size_t)>& onComplete={}){
+        if(balancedCorrection&&!correctionExecuting&&memoryMode&&checkpointInterval>0&&
+           ExecuteWideLevels(result,commands,todo,onComplete))return;
         if(balancedCorrection&&!correctionExecuting&&ExecuteCorrected(result,commands,todo,onComplete))return;
         if(forbidNativeWork&&!todo.empty()){
             const auto& job=result[todo.front()];
@@ -2307,6 +2456,33 @@ struct Engine {
     }
     bool QueueEnabled()const{return (go||angularCache)&&workQueuePolicy!="off"&&(workQueuePolicy=="on"||config.useGpu||gpus.size()>1);}
     struct WorkRequest {int count,offset,depth,pairedDepth;std::vector<double> angles;};
+    // A one-round lookahead is a cache opportunity only. Never serialize it
+    // as a completed prefix, or let it alter a holdout or a validation pass.
+    struct TraceLookahead {
+        int round=-1,phi=0,depth=0,count=0;
+        std::vector<double> anchors,extra;
+        bool Attach(std::vector<WorkRequest>& requests)const{
+            for(auto& q:requests){
+                if(q.count!=count||q.depth!=depth||q.offset||q.pairedDepth||
+                   !std::is_sorted(q.angles.begin(),q.angles.end())||
+                   !std::includes(q.angles.begin(),q.angles.end(),anchors.begin(),anchors.end()))continue;
+                for(double x:extra)if(std::binary_search(q.angles.begin(),q.angles.end(),x))return false;
+                q.angles.insert(q.angles.end(),extra.begin(),extra.end());
+                std::inplace_merge(q.angles.begin(),q.angles.end()-extra.size(),q.angles.end());
+                return true;
+            }
+            return false;
+        }
+    } traceLookahead;
+    void AttachLookahead(std::vector<WorkRequest>& requests,const unsigned* population){
+        if(traceLookahead.round<0||population!=seeds.data()||executionPhase!="evaluating")return;
+        TraceLookahead plan;std::swap(plan,traceLookahead);
+        const bool ok=plan.round==executionRound && phi==plan.phi && plan.Attach(requests);
+        Log("trace_lookahead","{\"round\":"+Number(executionRound)+",\"depth\":"+Number(plan.depth)
+            +",\"count\":"+Number(plan.count)+",\"base_rows\":"+Number(plan.anchors.size())
+            +",\"additional_rows\":"+Number(plan.extra.size())+",\"production_prefixes_unchanged\":true"
+            +",\"attached\":"+(ok?"true":"false")+"}");
+    }
     // Rebuilt from required prefix work after each publication.
     struct PaddingDemand {
         std::map<double,int> counts;
@@ -2361,9 +2537,22 @@ struct Engine {
             const auto& angles=angleBatches[nextAngleBatch++];
             const auto needed=MissingSeeds(covered,seedSet,angles);
             if(needed.empty())return;
+            SeedGrids grids;
+            if(angles.size()>2&&angles.size()<=128&&
+               CanUseSeedGrids(boundedRequest.count,boundedRequest.offset,boundedRequest.depth,
+                               boundedRequest.pairedDepth,seedSet))
+                grids.Select(covered,seedSet,angles);
             const bool wasCollecting=collecting;collecting=true;
             try{DirectStage(boundedRequest.count,needed.data(),needed.size(),boundedRequest.depth,angles,
-                    true,false,boundedRequest.offset,boundedRequest.pairedDepth);}
+                    true,false,boundedRequest.offset,boundedRequest.pairedDepth,&grids);
+                for(const auto& part:grids.deferred){
+                    DirectStage(boundedRequest.count,part.second.data(),part.second.size(),boundedRequest.depth,
+                                part.first,true,false,boundedRequest.offset,boundedRequest.pairedDepth);
+                    Log("angular_seed_subset","{\"count\":"+Number(boundedRequest.count)
+                        +",\"depth\":"+Number(boundedRequest.depth)+",\"seeds\":"+Number(part.second.size())
+                        +",\"packet_rows\":"+Number(angles.size())+",\"missing_rows\":"+Number(part.first.size())
+                        +",\"saved_row_seeds\":"+Number(part.second.size()*(angles.size()-part.first.size()))+"}");
+                }}
             catch(...){collecting=wasCollecting;throw;}collecting=wasCollecting;
         };
         // Stream at most one lookahead batch (128 descriptors). Its filesystem
@@ -2915,9 +3104,13 @@ struct Engine {
     }
     std::array<double,2> ScalarWeights(double angle)const{std::array<double,2> b{{1,1}};if(weights.empty())return b;
         size_t k=std::upper_bound(weightTheta.begin(),weightTheta.end(),angle)-weightTheta.begin();k=k?k-1:0;k=std::min(k,weightTheta.size()-2);double t=(angle-weightTheta[k])/(weightTheta[k+1]-weightTheta[k]);for(int c=0;c<2;++c)b[c]=(1-t)*weights[k][c]+t*weights[k+1][c];return b;}
+    void CorrectPolarRow(const Job& job,size_t r,Mueller& row)const{
+        const auto b=Polar(job.angles[r]);const auto& c=job.controls[r];
+        for(int j=1;j<16;++j)row[j]+=b[0][j]*(c[1]-c[3])+b[1][j]*(c[2]-c[4]);
+    }
     Samples Data(const std::vector<Job>& jobs,bool correctPolar=true){Samples s;for(const auto& job:jobs){Matrix m=job.matrix;
-        if(correctPolar&&controls&&!polarWeights.empty())for(size_t r=0;r<m.size();++r){const auto b=Polar(job.angles[r]);const auto& c=job.controls[r];
-            for(int j=1;j<16;++j)m[r][j]+=b[0][j]*(c[1]-c[3])+b[1][j]*(c[2]-c[4]);}s.push_back(m);}return s;}
+        if(correctPolar&&controls&&!polarWeights.empty())for(size_t r=0;r<m.size();++r)CorrectPolarRow(job,r,m[r]);
+        s.push_back(std::move(m));}return s;}
     double Cost(const std::vector<Job>& j,int n){double s=0;for(const auto& v:j)s+=v.seconds;return s/j.size()/n;}
     void SetMirror(bool value){if(mirror!=value)mirrorError=0;mirror=value;statistical=eps-interpolation-depthBudget-(mirror?eps/256:0)-(controls?eps/64:0)-((rotationBeta>1||rotationGamma>1)?eps/256:0)-(selectedCutoff!="requested"&&selectedCutoff!="off"?eps/8:0)-((resourcePolicy=="auto"||config.useGpu)?eps/1024:0);}
     void PrepareGOCutoffs(){
@@ -3152,6 +3345,7 @@ struct Engine {
     }
 #include "FullAutoPhiScoreFloor.inc"
 #include "FullAutoTiledPhi.inc"
+#include "FullAutoPhiPrefix.inc"
 #include "FullAutoRawPhi.inc"
     void Calibrate(const std::vector<double>& x,bool working=false,bool kernelOnly=false,bool screenMean=false) {
         const int previousPhi=phi;weightTheta=x;weights.clear();polarWeights.clear();phi=fixedPhi?fixedPhi:std::max(minPhi,std::min(maxPhi,4));
@@ -3190,8 +3384,11 @@ struct Engine {
         const bool haveRaw=!controls&&std::any_of(phiCandidates.begin(),phiCandidates.end(),
             [&](int rule){return FindRawPhi(rule,pilot,depth,x)!=nullptr;});
         const bool useTiles=!haveRaw&&CanTilePhi(phiCandidates) && BuildTiledPhi(phiCandidates,depth,x,tiled);
+        auto packedPhi=PlanPackedPhi(phiCandidates,depth,x.size(),!working&&!useTiles&&!haveRaw);
         for(int candidate:phiCandidates){Require(candidate>=minPhi&&candidate<=maxPhi,"phi outside configured limits");phi=candidate;
+            StartPackedPhi(packedPhi,depth,x);
             int calibrationCount=pilot;
+            PhiPilotParts fitParts,validationParts;
             const int pilotLimit=FullAutoScheduling::PilotLimit(pilot,maxCount,fixedPhi||args.IsCatched("fullauto_pilot")||config.adaptive.loadedFromFile);
             for(;;){
             // Training fits control coefficients only. With controls disabled
@@ -3201,7 +3398,7 @@ struct Engine {
             const bool screen=scoreFloor&&bestResolved;
             const bool trained=prepared && !tiled.fit.empty();
             std::vector<Job> train;
-            if(controls&&!screen)train=trained?tiled.fit.at(candidate):Stage(calibrationCount,training,8,depth,x,false);
+            if(controls&&!screen)train=trained?tiled.fit.at(candidate):PhiPilotStage(fitParts,calibrationCount,training,depth,x,&packedPhi);
             double plainSeconds=0;
             Samples adjusted;
             if(!controls){
@@ -3211,14 +3408,15 @@ struct Engine {
             const bool reusedRaw=!adjusted.empty();
             std::vector<Job> valid;
             if(!reusedRaw){
-                valid=prepared?tiled.validation.at(candidate):Stage(calibrationCount,validation,8,depth,x,false);
-                if(controls&&!prepared)RememberRawPhi(valid,calibrationCount);
+                valid=prepared?tiled.validation.at(candidate):PhiPilotStage(validationParts,calibrationCount,validation,depth,x,&packedPhi);
+                if(controls&&!prepared)RememberRawPhi(validationParts,calibrationCount,depth,x);
                 adjusted=Data(valid,false);
             }
             if(screen){
                 double seconds=0,setup=0,errorFloor=0;
                 for(const Job& j:valid){seconds+=std::max(1e-6,j.seconds-j.controlSetup);setup=std::max(setup,j.controlSetup);}
                 if(prepared)seconds=tiled.standaloneSeconds.at(candidate);
+                if(packedPhi.active)seconds=PlainPhiSeconds(valid);
                 const bool finite=PhiValidationErrorFloor(valid,errorFloor);
                 const double floor=seconds*std::max(double(initial)/calibrationCount,std::pow(errorFloor/statistical,2))+setup;
                 if(finite&&floor>best*(1+1e-8)){
@@ -3228,7 +3426,7 @@ struct Engine {
                     Log("phi_score_floor",info);candidatesJson<<(first?"":",")<<info;first=false;
                     break;
                 }
-                train=Stage(calibrationCount,training,8,depth,x,false);
+                train=PhiPilotStage(fitParts,calibrationCount,training,depth,x,&packedPhi);
             }
             std::vector<std::array<double,2>> fitted(x.size(),{{0.,0.}});
             std::vector<std::array<Mueller,2>> fittedPolar(x.size());std::array<int,16> accepted{};
@@ -3266,6 +3464,7 @@ struct Engine {
             Statistics stats=Estimate(adjusted);double seconds=reusedRaw?plainSeconds:0,setup=0;
             for(const auto& job:valid){seconds+=std::max(1e-6,job.seconds-job.controlSetup);setup=std::max(setup,job.controlSetup);}
             if(prepared)seconds=tiled.standaloneSeconds.at(candidate);
+            if(packedPhi.active)seconds=PlainPhiSeconds(valid);
             const double uncertainty=ratios?std::max(stats.maxInterval,stats.maxRatioInterval):stats.maxInterval;
             // Predict finite work to reach the requested budget. Once the
             // minimum production sample count suffices, lower variance
@@ -3308,13 +3507,19 @@ struct Engine {
             Log("phi_candidate","{\"phi\":"+Number(phi)+",\"validation_seconds\":"+Number(seconds)+",\"projected_seconds\":"+Number(score)
                 +",\"analytic_setup_once_seconds\":"+Number(setup)+",\"statistical95_scaled_M11\":"+Number(stats.maxInterval)+",\"ratio95\":"+Number(stats.maxRatioInterval)+",\"pilot_count\":"+Number(calibrationCount)+",\"interval_resolved\":"+(resolved?"true":"false")
                 +",\"depth\":"+Number(depth)+",\"theta_rows\":"+Number(x.size())+",\"fixed_phi\":"+Number(fixedPhi)+",\"working_recheck\":"+(working?"true":"false")
+                +",\"shared_parent_phi\":"+Number(packedPhi.active?packedPhi.parent:0)
+                +",\"standalone_timing_seeds\":"+Number(packedPhi.active||reusedRaw||prepared?2:8)
                 +",\"angular_cost_enabled\":"+(angularCostEnabled?"true":"false")
                 +",\"angular_pilot_resolved\":"+(angularCost.resolved?"true":"false")
                 +",\"angular_noise_allowance_ratio\":"+Number(angularCostEnabled?angularCost.maximumRatio:0.)
                 +",\"pointwise_multiplier\":"+Number(pointwiseMultiplier)+",\"angular_multiplier\":"+Number(angularMultiplier)
                 +",\"candidate_resolved\":"+(candidateResolved?"true":"false")
                 +angularDetails+",\"angular_extra_optical_jobs\":0,\"accuracy_accepted\":false}");
-            candidatesJson<<(first?"":",")<<"{\"phi\":"<<phi<<",\"native_seconds\":"<<Number(seconds)<<",\"seconds_estimated_from_two_plain_seeds\":"<<(reusedRaw?"true":"false")<<",\"analytic_setup_once_seconds\":"<<Number(setup)<<",\"score\":"<<Number(score)<<",\"validation95\":"<<Number(stats.maxInterval)<<",\"ratio95\":"<<Number(stats.maxRatioInterval)<<",\"count_per_seed\":"<<calibrationCount<<",\"interval_resolved\":"<<(resolved?"true":"false")<<",\"accepted_control_rows\":[";
+            candidatesJson<<(first?"":",")<<"{\"phi\":"<<phi<<",\"native_seconds\":"<<Number(seconds)
+                <<",\"seconds_estimated_from_two_plain_seeds\":"<<(reusedRaw?"true":"false")
+                <<",\"shared_parent_phi\":"<<(packedPhi.active?packedPhi.parent:0)
+                <<",\"standalone_timing_seeds\":"<<(packedPhi.active||reusedRaw||prepared?2:8)
+                <<",\"analytic_setup_once_seconds\":"<<Number(setup)<<",\"score\":"<<Number(score)<<",\"validation95\":"<<Number(stats.maxInterval)<<",\"ratio95\":"<<Number(stats.maxRatioInterval)<<",\"count_per_seed\":"<<calibrationCount<<",\"interval_resolved\":"<<(resolved?"true":"false")<<",\"accepted_control_rows\":[";
             for(int j=0;j<16;++j)candidatesJson<<(j?",":"")<<accepted[j];
             candidatesJson<<"],\"angular_cost_enabled\":"<<(angularCostEnabled?"true":"false")
                 <<",\"angular_pilot_resolved\":"<<(angularCost.resolved?"true":"false")
@@ -3365,6 +3570,17 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
     Require(controller->go||controller->mirrorPolicy!="on"||!controller->symmetryChecks||bodyXZMirror,
             "geometry has no verified body xz reflection; use full gamma");
     Lock lock(controller->root+"/controller.lock");
+    if(controller->relocation.verifyOnly){
+        // No publication, sampling or checkpoint write on the check path.
+        const auto& root=controller->root;
+        FullAutoMemoryStore::Store preview(root,128u<<20,root,32u<<20,FullAutoMemoryStore::ExtOutput(root));
+        preview.RelocateFrom(controller->relocation.sourceRoot);
+        Require(preview.Restore(root+"/fullauto_checkpoint.bin")==controller->signature+"\n","relocation checkpoint identity mismatch");
+        Require(preview.IsDirectory(root+"/jobs")&&preview.Stats().files>0,"empty relocation store");
+        std::cout<<"relocation verified: "<<controller->signature<<" files="<<preview.Stats().files
+                 <<" adaptive="<<preview.Exists(root+"/adaptive_checkpoint.tsv")<<'\n';
+        return 0;
+    }
     std::unique_ptr<Lock> refinementLock;
     if(controller->refinementWindow){PrepareRefinementWindow(*controller);refinementLock.reset(new Lock(controller->root+"/controller.lock"));}
     controller->ConfigureMemoryStorage();
@@ -3421,6 +3637,18 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
     // the original JSON; signature validation checks result-affecting values.
     if(!Exists(commandFile))Atomic(commandFile,replay.str());
     if(!controller->compatibleHash.empty())Atomic(controller->root+"/controller_resume_command.json",replay.str());
+    if(controller->relocation.Active())
+        controller->Record(controller->root+"/relocation_resume.json",
+            "{\"source_host\":"+Quoted(controller->relocation.sourceHost)
+            +",\"source_root\":"+Quoted(controller->relocation.sourceRoot)
+            +",\"output\":"+Quoted(controller->root)+",\"dispatch_gpu\":"+Quoted(controller->WorkerGpus().front())
+            +",\"signature\":"+Quoted(controller->signature)+",\"target_binary\":"+Quoted(controller->binaryHash)+"}");
+    if(controller->peerDispatchResume)
+        controller->Record(controller->root+"/gpu_dispatch_resume.json",
+            "{\"policy\":\"certified-single-peer-v1\",\"source_gpu\":"+Quoted(controller->gpus.front())
+            +",\"dispatch_gpu\":"+Quoted(controller->WorkerGpus().front())
+            +",\"signature\":"+Quoted(controller->signature)
+            +",\"profiles_match\":true,\"configuration_preserved\":true,\"native_blocks_deleted\":0}");
     if(controller->legacyProjectedShadowIdentity)
         controller->Record(controller->root+"/legacy_shadow_resume.json",
             "{\"policy\":\"certified-implicit-projected-v1\",\"model\":\"projected\","
@@ -3434,7 +3662,7 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
         try {
             PrepareDepthStartup(e);if(!SelectAutomaticDepth(e)){e.FinishMemoryRun();return 4;}e.Record(e.root+"/fullauto_parameters.json",e.Parameters("{}"));
             const int result=e.go?RunGO(e):RunAdaptive(e);
-            if(!PromoteAutomaticDepth(e,result)){e.FinishMemoryRun();return result;}
+            if(!PromoteAutomaticDepth(e,result)){e.FinishMemoryRun(result==0);return result;}
         }catch(const CheckpointYield&) {
             // The on-disk generation is already durable. Leave public accuracy
             // and status unchanged, so a resumption can continue normally.

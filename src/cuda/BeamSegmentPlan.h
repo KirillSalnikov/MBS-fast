@@ -6,6 +6,14 @@
 // Host-side planning for a coherent Jones field. The caller checks the
 // supported CUDA kernel, scalar type and launch geometry before using it.
 namespace BeamSegmentPlan {
+// A Volta thread owns a whole output direction in the split 4/8/generic
+// layout. Use the actual number of directions on one grid rather than the
+// number of orientations the current memory allowance happens to admit.
+inline bool WideVoltaGrid(int major, int minor, int block, int directions)
+{
+    return major == 7 && minor == 0 && block == 64 && directions >= 1024;
+}
+
 inline int Standard(std::size_t cells, std::size_t beamsPerOrientation)
 {
     if (!cells || cells > 8192) return 0;

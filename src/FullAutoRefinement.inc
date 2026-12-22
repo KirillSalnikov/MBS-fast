@@ -23,6 +23,7 @@ int Doubled(const Engine& e,int n){return n>e.maxCount/2?e.maxCount:2*n;}
 struct SupportPlan {
     std::vector<size_t> growing;
     double omittedNorm=0,retainedGain=1,seconds=0;
+    double PriceFraction()const{return omittedNorm<=.05?.70:.50;}
 };
 SupportPlan ShorterBaseSupport(const Engine& e,const std::vector<int>& counts,
         const std::vector<size_t>& ids,const AdaptiveData& data,
@@ -56,7 +57,7 @@ SupportPlan ShorterBaseSupport(const Engine& e,const std::vector<int>& counts,
         }
         plan.omittedNorm+=std::sqrt(norm2/squared);
     }
-    if(plan.growing.size()<2||!(plan.omittedNorm<=.05))return {};
+    if(plan.growing.size()<2||!(plan.omittedNorm<=.10))return {};
     // Same paired-seed shrinkage model as for the original level choice.
     // total includes both the unchanged expensive rows and all corrections.
     const double alpha=1-std::sqrt(.5);
@@ -64,6 +65,19 @@ SupportPlan ShorterBaseSupport(const Engine& e,const std::vector<int>& counts,
     for(int s=0;s<8;++s)gain+=alpha*kept[s]*(2*total[s]-alpha*kept[s])/7;
     plan.retainedGain=gain/fullGain;
     if(!(plan.retainedGain>=.95)||!std::isfinite(plan.retainedGain))return {};
+    if(plan.omittedNorm>.05){
+        // A far knot can have a small, *negative* covariance with its
+        // neighbours. Doubling it as well can then lose predictive gain.
+        // Compare both schedules in the space of the same eight scrambles.
+        // The triangle inequality bounds the change in predicted RMS from
+        // freezing the expensive rows by alpha * omittedNorm (relative to
+        // the current RMS). This is a work estimate, never a stopping test.
+        if(e.go||!e.coherent||!e.automaticJoinedRosette||hi<65536||
+           plan.retainedGain<1)return {};
+        for(size_t id:plan.growing)if(counts[id]>hi/4)return {};
+        const double predicted=std::sqrt(std::max(0.,1-7*gain/squared));
+        if(!(predicted+alpha*plan.omittedNorm<=.80))return {};
+    }
     return plan;
 }
 bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
@@ -71,8 +85,22 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
         const AdaptiveData& data,const std::vector<std::pair<size_t,double>>& weights,
         const ErrorMetric& metric,const Mueller& reference,double query,const std::string& reason,
         std::ostringstream& log,const std::vector<double>& discrepancy={},const Budgets& observedCounts={},
-        std::vector<size_t>* scheduledSupport=nullptr){
+        std::vector<size_t>* scheduledSupport=nullptr,size_t* scheduledLevel=nullptr){
     auto values=WeightedLevels(data,evaluated,weights);
+    const auto slope=data.slopeDelta.find(query);
+    const bool pairedSlope=slope!=data.slopeDelta.end()&&reason=="interpolated_output"&&observedCounts.empty();
+    if(pairedSlope){
+        if(data.slopeLevels.empty()){
+            for(size_t s=0;s<8;++s)for(int j=0;j<16;++j)values[0][s][0][j]+=slope->second[s][j];
+        }else{
+            Require(data.slopeLevels.size()==values.size(),"curve correction depth mismatch");
+            for(size_t l=0;l<values.size();++l){
+                const auto at=data.slopeLevels[l].find(query);
+                if(at==data.slopeLevels[l].end())continue;
+                for(size_t s=0;s<8;++s)for(int j=0;j<16;++j)values[l][s][0][j]+=at->second[s][j];
+            }
+        }
+    }
     if(!observedCounts.empty()){
         Require(observedCounts.size()==depths.size(),"audit refinement budget level mismatch");
         for(auto& level:values)for(auto& seed:level)seed[0].fill(0);
@@ -129,16 +157,17 @@ bool RefineError(Engine& e,AdditionalWork& work,const std::vector<int>& depths,
     SupportPlan plan;
     if(best==0&&best<choices.size()&&choices[0].profiled&&choices[0].seconds>0
        &&e.productivePadding&&e.incremental&&e.local&&e.QueueEnabled()&&(!e.controls||e.sharedMeans)
-       &&reason=="interpolated_output"&&discrepancy.empty()&&observedCounts.empty()){
+       &&reason=="interpolated_output"&&!pairedSlope&&discrepancy.empty()&&observedCounts.empty()){
         auto candidate=ShorterBaseSupport(e,current[0],evaluated,data,weights,metric.element,ratio,
                                          centered[0],total,choices[0].reduction);
         if(!candidate.growing.empty()&&price(0,candidate.growing,candidate.seconds)
-           &&candidate.seconds<=.70*choices[0].seconds){
+           &&candidate.seconds<=candidate.PriceFraction()*choices[0].seconds){
             plan=std::move(candidate);
             nodes=plan.growing;
         }
     }
     if(scheduledSupport)*scheduledSupport=nodes;
+    if(scheduledLevel)*scheduledLevel=best;
     for(size_t l=0;l<choices.size();++l){const auto& c=choices[l];log<<reason<<','<<Number(query)<<",M"<<metric.element/4+1<<metric.element%4+1<<(metric.ratio?"/M11":"/scale(M11)")<<','<<l
         <<','<<Number(metric.error)<<','<<Number(c.variance)<<','<<Number(c.reduction)<<','<<Number(c.seconds)<<','<<c.profiled<<','<<(l==best)<<','<<weights.size();
         if(l==best&&!plan.growing.empty()){

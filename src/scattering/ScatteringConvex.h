@@ -5,6 +5,8 @@
 #include "cuda/GpuConvexQueue.h"
 #endif
 
+class ReturnedBeams;
+
 class ScatteringConvex : public Scattering
 {
 public:
@@ -17,6 +19,7 @@ public:
         return copy;
     }
 
+    bool ScatterLightPacked(std::vector<Beam> &external, ReturnedBeams &packed, bool useBounds = false);
     bool ScatterLight(double beta, double gamma, std::vector<Beam> &outBeams) override;
     bool ScatterLight(double, double, const std::vector<std::vector<int>> &,
                       std::vector<Beam> &) override; ///> for predefined trajectories
@@ -31,8 +34,9 @@ public:
 
 protected:
     bool PrepareExternalBeams(std::vector<Beam>& outBeams);
-    bool TraceInternalBeams(std::vector<Beam> &outBeams);
+    bool TraceInternalBeams(std::vector<Beam> &outBeams, ReturnedBeams *packed = nullptr, bool useBounds = false);
 
     bool SplitSecondaryBeams(Beam &incidentBeam, int facetID,
-                             Beam &inBeam, std::vector<Beam> &outBeams);
+                             Beam &inBeam, std::vector<Beam> &outBeams,
+                             ReturnedBeams *packed, bool needTrackIds);
 };

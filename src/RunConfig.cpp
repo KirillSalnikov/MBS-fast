@@ -886,6 +886,16 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
         }
         if(args.IsCatched("fullauto_checkpoint_seconds"))
             RequireNonnegativeInt(args,"fullauto_checkpoint_seconds");
+        if(args.IsCatched("fullauto_delete_checkpoint")){
+            if((args.IsCatched("fullauto_storage")&&args.GetStringValue("fullauto_storage")=="legacy")
+                    ||args.IsCatched("fullauto_refine_window"))
+                Fail("--fullauto-delete-checkpoint is only for fullauto memory storage.",
+                     "remove it for legacy files or a refinement window.");
+            if(args.IsCatched("fullauto_checkpoint_seconds")
+                    ? IntValue(args,"fullauto_checkpoint_seconds")<=0 : !args.IsCatched("checkpoint"))
+                Fail("--fullauto-delete-checkpoint requires checkpointing.",
+                     "supply --checkpoint or a positive --fullauto-checkpoint-seconds.");
+        }
         if(args.IsCatched("fullauto_memory_mib"))
             RequirePositiveInt(args,"fullauto_memory_mib");
         if(args.IsCatched("fullauto_initial_model")){
@@ -1267,6 +1277,12 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
                (args.IsCatched("fullauto_gpus")&&args.GetStringValue("fullauto_gpus")=="auto"))
                 Fail("GPU workers require fixed GPU selection without compatible dispatch overrides.","use compatible dispatch separately, or keep the original worker placement.");
         }
+    }
+    if(args.IsCatched("fullauto_relocate")){
+        const auto mode=args.GetStringValue("fullauto_relocate");
+        if((mode!="check"&&mode!="run")||!args.IsCatched("fullauto")||!args.IsCatched("fullauto_resume_compatible")
+            ||!args.IsCatched("fullauto_dispatch_gpus")||!args.IsCatched("fullauto_dispatch_threads")||!args.IsCatched("checkpoint"))
+            Fail("Invalid certified relocation.","Use check or run with compatible fullauto, checkpoint and explicit dispatch resources.");
     }
     if(args.IsCatched("fullauto_dispatch_threads")){
         RequirePositiveInt(args,"fullauto_dispatch_threads");

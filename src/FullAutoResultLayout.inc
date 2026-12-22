@@ -47,6 +47,8 @@ void ExportCompactResults(bool force=false){
         for(const auto& entry:std::vector<std::pair<std::string,std::string>>{
             {"mueller_fullauto_annotated.csv","angles.csv"},{"parameters_accuracy.csv","accuracy_by_angle.csv"},
             {"orientation_budget.csv","orientation_budget.csv"},{"pole_status.json","pole_status.json"},
+            {"matched_slope_sources.tsv","matched_slope_sources.tsv"},
+            {"paired_output_checks.tsv","paired_output_checks.tsv"},
             {"matrix_output_schema.json","matrix_schema.json"}})
             if(Exists(source+"/"+entry.first))members[entry.second]=Read(source+"/"+entry.first);
         std::ostringstream poles;poles<<"# integrated delta cross sections; not densities per steradian\n# theta_deg M11 M12 M13 M14 M21 M22 M23 M24 M31 M32 M33 M34 M41 M42 M43 M44\n";
@@ -111,6 +113,9 @@ void ExportCompactResults(bool force=false){
     const auto utc=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     PhysicalStorageScope disk;
     Atomic(publicRoot+"/config.json","{\"schema\":1,\"method\":"+Quoted(go?"go":"po")+",\"parameters\":"+parameters+",\"selected_state\":"+state+"}\n");
-    Atomic(publicRoot+"/status.json","{\"schema\":1,\"updated_unix\":"+Number(utc)+",\"controller\":"+state+",\"execution\":"+observation
-        +",\"recovery\":"+MemoryStorageReport()+",\"latest\":"+(lastCompactGeneration.empty()?"null":Quoted("results/"+lastCompactGeneration))+"}\n");
+    const auto status="{\"schema\":1,\"updated_unix\":"+Number(utc)+",\"controller\":"+state+",\"execution\":"+observation
+        +",\"recovery\":"+MemoryStorageReport()+",\"latest\":"+(lastCompactGeneration.empty()?"null":Quoted("results/"+lastCompactGeneration))+"}\n";
+    if(memoryMode&&!force&&!completed)ExportMemoryObservation(publicRoot+"/status.json",status);
+    else Atomic(publicRoot+"/status.json",status);
+    compactPublishedAt=Seconds();
 }

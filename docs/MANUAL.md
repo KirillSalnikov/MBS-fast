@@ -11,6 +11,7 @@ MBS-fast computes light scattering by non-spherical particles with geometrical r
 |---|---|
 | [Build](#build) | CPU, GPU, precision variants, EPYC Zen targets, AVX2/AVX-512 |
 | [Quick runs](#quick-runs) | Minimal CPU/GPU examples |
+| [T-matrix mode](#t-matrix-mode) | Build, parameters, orientation mean, SSD storage |
 | [Physical model](#physical-model) | Ray tracing, Jones dyads, diffraction integral, Mueller conversion |
 | [Particles and sizes](#particles-and-sizes) | `-p`, `--pf`, `--rs`, `--k_eq`, refractive index |
 | [Orientation grids](#orientation-grids) | `--oldauto`, `--random`, Sobol, Euler, pole shortcut |
@@ -266,6 +267,147 @@ GPU numbers are relative to `CUDA_VISIBLE_DEVICES`. Each output directory must
 have one controller. Do not start two controllers on the same checkpoint.
 A cone calculation does not supply full-sphere scattering integrals.
 
+
+## T-matrix mode
+
+Choose `--tmatrix` for a reusable coherent physical-optics scattering operator and its uniform orientation mean. Choose `--fullauto EPS` for automatic sampling with a numerical tolerance. The modes have separate command lines.
+
+For dense T-matrices of particle types 1 and 10, both backends support `--diffraction surface` (default), `surface-strict` and `surface-paired`, with optional `--outgoing-eps`. The paired model requires a real refractive index of at least one and depth 1–30. Tracing and path pairing run on the host. CUDA accelerates diffraction and projection. The volume and Fresnel models require the CPU backend. See the [Russian guide to reciprocal paths](surface_paired_ru/) for examples, accuracy checks and timing data.
+
+### Build and run
+
+Use Linux, Python 3.10+, NumPy and SciPy 1.15+. The CUDA backend needs CUDA 12 with `libcudart.so.12` and CUDA-enabled PyTorch. Compressed streaming also needs `libzstd.so.1`. Build either target from the repository root. Set `GPU_ARCH` for your card, here 86 for RTX 3090 Ti.
+
+```bash
+make tmatrix-cpu -j8
+cpu/bin/mbs_po_mpi --tmatrix --ka 20 --threads 8 --output results/T20
+
+make tmatrix-gpu GPU_ARCH=86 -j8
+gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 40 --output results/T40
+```
+
+Put `--tmatrix` first. Use a single process and keep the executable in its build tree. It starts the Python driver and native worker in `experiments/po_tmatrix`. Run `--tmatrix --help` for flags. Add `--dry-run` to see the grids and the raw block size `T_bytes` without allocating or writing the matrix. Allow additional space for workspace, metadata and averaging.
+
+### Physical inputs and grids
+
+Dense mode projects the coherent physical-optics field of a homogeneous faceted particle. One trace handles both polarizations. The SciIce column is the default. Use `--symmetry auto` for the reductions below or `--symmetry none` for a full-sphere check on the same grid.
+
+| Geometry | Applied symmetry | Fraction of incidences | T.npz blocks |
+|---|---|---:|---:|
+| Prism `--particle 1 H D`, droxtal `4 R`, hollow prism `10 H D angle` | $D_{6h}$ | 1/24 | 8 |
+| Bullet `--particle 2 H D` | $C_{6v}$, both hemispheres | 1/12 | 4 |
+| Rosette `3 H D [cap height]`, aggregates `12 H D 2` and `999 scale` | Full sphere | 1 | 1 |
+| Closed MBS geometry `--particle-file FILE` or `--symmetry none` | Full sphere | 1 | 1 |
+
+Type 3 accepts `--rosette-joined`. The type 10 angle in degrees must be below $\arctan(H/D)$. A positive volume is required. Check `--dry-run` before allocating. At the same orders the bullet blocks need about twice the prism storage and a full block about 18 times as much. CUDA delegates apertures of 32 or more vertices to the CPU and adds the complex fields before averaging.
+
+```bash
+gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 20 --particle 2 1.3 1 \
+  --ri 1.3116 0.025 --abs-points all --output results/bullet20
+```
+
+Use one passive relative index $m=n+i\kappa$ throughout the particle, with $n>0$ and $\kappa\ge 0$. An exact match (`--ri 1 0`) gives zero scattering. Gain, layers and anisotropic media are unsupported. For strong absorption check sensitivity to the number of absorption points. Even a converged expansion retains the physical-optics approximation.
+
+| Options | Meaning |
+|---|---|
+| `--ka X` or `--k-eq X` | Required size $X=2\pi r_{eq}/\lambda$, with equal-volume radius $r_{eq}$. |
+| `--particle 1 H D` | Ratio of height to vertex diameter, rescaled to the requested size. Default `1 1 0.7`. |
+| `--ri N KAPPA`, `--wavelength-um W` | Relative index and wavelength in the medium in micrometres. Defaults `1.3116 0` and `0.532`. |
+| `--abs-points N` or `--abs-points all` | Absorption samples per aperture. Default 1 at the centroid. Use `all` for all available points. |
+| `--depth N` or `--max-reflections N` | Reflection depth, default 8. |
+| `--backend cpu` or `--backend cuda`, `--threads N` | Defaults to the binary backend. Build the matching worker for an override. Tracing uses `OMP_NUM_THREADS` or 8 by default. |
+| `--lin`, `--lout` | Incident and outgoing vector spherical harmonic orders. |
+| `--nt`, `--nphi`, `--nout` | Incident polar and azimuth counts, then outgoing polar count. The outgoing azimuth count is `2*nout`. |
+
+The initial grids come from independent reference runs. For intermediate sizes the next larger row supplies the defaults. Above 80 specify all five values in dense mode. The incident orders reflect the individual tests and can vary nonmonotonically.
+
+| Upper ka | lin | lout | nt | nphi | nout |
+|---:|---:|---:|---:|---:|---:|
+| 10 | 160 | 20 | 256 | 516 | 26 |
+| 20 | 120 | 38 | 216 | 432 | 43 |
+| 20, bullet only for 10 < ka ≤ 20 | 180 | 50 | 280 | 564 | 58 |
+| 40 | 232 | 72 | 300 | 600 | 76 |
+| 80 | 296 | 132 | 360 | 720 | 140 |
+
+Use `3 <= lout <= lin < nt`, even `nt`, `nphi > 2*lin` (divisible by 12 for reduced sectors), and `nout > lout`. Check harmonic orders, quadrature and reflection depth separately. The presets come from column runs. Repeat these checks when changing geometry or index. This mode does not certify a tolerance.
+
+### Output and memory
+
+A new `--output DIR` receives the blocks `T.npz`, settings and times `run.json`, and `mueller.csv`. The CSV lists the angle from 0 to 180 degrees in one-degree steps and M11, M12, M21, M22, M33, M34, M43 and M44 in µm²/sr. Full-sphere runs report all 16 entries in row-major order. Reciprocity relations are not imposed on these entries. The CPU stores `complex128` and CUDA stores `complex64`.
+
+- `--build-only` saves the matrix and skips averaging. `--mean-only` computes the mean and skips the matrix file. Both allocate the full matrix.
+- CUDA uses `--batch 64` incidences and `--chunk 1536` directions per averaging batch. Reduce them to save workspace. `--pilot N` processes the first N incidences for timing, allocating full blocks and writing neither matrix nor mean.
+- The uniform SO(3) mean integrates the scattering-plane rotation analytically by matching Fourier orders. The other angles use quadrature exact for the finite expansion. Truncation and physical-optics errors remain.
+
+### Hybrid orientation mean
+
+Build `make tmatrix-cpu -j8` even when using CUDA for the control matrix.
+Use a new output directory for each run.
+
+```bash
+cpu/bin/mbs_po_mpi --tmatrix --ka 20 --depth 8 --hybrid .01 \
+  --pilot-per-seed 64 --max-per-seed 2048 --replicas 8 --rolls 4 \
+  --hybrid-seed 84415 --threads 13 --output results/H20
+```
+
+This separate coherent PO mode uses a finite-band T-matrix with a known
+orientation mean as a control variate. For each of 181 angles it adds the
+sample mean of **direct minus synthesized Mueller matrices** evaluated on
+identical orientations. It uses scrambled Sobol sampling and pointwise
+Student and Fieller intervals as in FullAuto. It keeps the chosen reflection
+depth fixed and evaluates all requested angles directly. The `--fullauto`
+controller and the SSD matrix builder have separate entry points.
+
+- `--hybrid EPS` sets a statistical target, as a fraction of M11 for entries
+  and an absolute tolerance for ratios to M11. No simultaneous coverage,
+  convergence in tracing depth or agreement with Maxwell theory is implied.
+- `--control-depth` defaults to the smaller of 8 and the target depth.
+  The first pilot tries 70% of the requested orders with a reduced grid,
+  then the requested settings if the forecast exceeds the budget. The
+  selected matrix is saved under `control/` unless `--mean-only` is set.
+  Alternatively use `--control-from DIR` with `run.json` and `T.npz` instead
+  of grid flags. The matrix must fit in host memory. CUDA builds the
+  control and averages it. CPU workers evaluate the paired samples.
+- `--replicas` (8) and `--hybrid-seed` (71031) set the number of independent
+  scrambles per stage and the first seed. `--rolls` (1 to 64, default 1)
+  shares each trace across uniformly spaced planes with a random shift.
+  `--pilot-per-seed` (32) and `--max-per-seed` (512) are powers of two.
+  The latter limits incidences per scramble per production pass. A second
+  independent pass replaces unresolved angles below the cap. Each look
+  uses 97.5% pointwise intervals to account for the two possible looks.
+- Check `run.json`, `allocation.csv`, `half_width95.csv` and
+  `ratio_width95.csv`. Exit code 3 means at least one angle remained
+  unresolved. The output is then `mueller_partial.csv` instead of `mueller.csv`.
+  `replicas.npz` records pilot and final replicates.
+- On a convex column, `--backend cpu --depth-pair d --depth D` with
+  `0 <= d < D` computes only the paired direct difference at two depths.
+  `--beam-importance` sets the direct relative cutoff, default 0. Depths above
+  30 require a nonabsorbing column. This diagnostic can run alongside a
+  streamed calculation without loading its matrix. `delta.csv` contains
+  the change and the confidence scale uses the observed deeper M11.
+  It cannot test the matrix orders or the omitted tail beyond D.
+
+### CUDA and SSD streaming
+
+`--stream` supports all the shapes above on CUDA. The prism, droxtal and hollow prism use $D_{6h}$. Bullets use $C_{6v}$ with both incident hemispheres and cross-parity coupling. Other shapes and `--symmetry none` keep all signed azimuth differences and all 16 Mueller elements. These cases may require much more space. The default `--max-m` equals the output order outside $D_{6h}$. The same `--ri`, `--abs-points` and `--wavelength-um` apply. Start a new directory when changing the shape or optical parameters. It uses compressed spectral blocks, azimuth cutoff `--max-m` and a separate grid scaled from ka=400. Its default depth is 34. Estimate storage first.
+
+```bash
+exe=gpu/bin/mbs_po_gpu_float_ds_contour
+$exe --tmatrix --stream --ka 400 --output results/S400
+$exe --tmatrix --stream --ka 400 --output results/S400 --run
+```
+
+Without `--run` the planner prints three disk scenarios. Repeat the same command with `--run` to resume. Keep the whole directory. `--passes` selects 1 to 8 passes. `--sector-ram-gib` budgets RAM for sector codes (24 GiB), and `--reserve-gib` sets the free disk reserve (33 GiB). More passes trade additional tracing for smaller temporary files. This format is separate from `T.npz`. Check order, cutoff and quantization errors independently.
+
+If completed sectors compress well, add `--merge-remaining` to trace the field once for all unfinished sectors. Keep the original `--passes` value. This requires more disk space and GPU memory. Check the estimate without `--run`, then test a single ring with `--run --ring-limit 1`. Omit the merge flag to resume the original schedule.
+
+The mean selects the number of polar nodes per scan from free host and GPU memory. A restart preserves the first saved block size. Use `--node-block N` to override it. A smaller block needs more scans. For multiple scans `--cache-mib N` caps decoded packets in host memory. The default is one eighth of available RAM, capped at 4096 MiB. Zero disables reuse. This budget is separate from the sector buffer and GPU tables. The counters under `cache_this_run` in `mean.json` count packet reads by the program, including reads served by the Linux page cache.
+
+For large streamed matrices add `--compact-mean` to reuse symmetry in the spherical harmonics and rotation matrices. This frees GPU memory for larger blocks with the same quadrature nodes and weights. If all nodes already fit in a single scan, the default can be faster. The option affects only averaging. It works with existing sector files for any supported particle.
+
+To read each packet once for multiple node blocks, combine `--band-window-mib N` with `--compact-mean`. The window uses up to N MiB in place of the usual band cache. Rebuild `po_cuda` to generate the incident harmonics in FP64 on the GPU, one node block at a time. With the CPU fallback, reserve extra host memory for all pending input tables. Leave room for decompression in both cases. Each window checkpoints partial covariances while preserving the original quadrature and expansion orders.
+
+See the [implementation guide](../experiments/po_tmatrix/README.md) for formulas, compression controls, validation and file formats.
 
 ## Physical model
 

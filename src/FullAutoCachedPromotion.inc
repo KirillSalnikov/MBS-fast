@@ -62,6 +62,72 @@ bool CachedPrefixPadding(Engine& e,int count,int depth,int lowerDepth,double ang
     padding=candidates.front();return true;
 }
 
+// A one-row prefix check still needs two native directions. An arbitrary
+// second direction can invalidate all five previously traced half windows.
+// Choose a companion by sampling metadata only. CutoffWindowSource still
+// verifies the actual commands, coefficients and dependencies before reuse.
+double StagedPrefixCompanion(Engine& e,int count,int depth,double angle,double fallback,const unsigned* seeds){
+    if(e.executionPhase!="level_prefix_validation"||e.forbidNativeWork||!e.extendCutoffChild||
+       !e.QueueEnabled()||!e.ShareCutoffSlices()||!e.CanUseSeedGrids(count,0,depth,0,seeds)||
+       count<8192||(count&(count-1))!=0||e.theta.size()<2)return fallback;
+    const auto parent=e.ExecutionHash();
+    const auto fast=Hash(parent+" staged-fast-child-v1");
+    const auto balanced=Hash(parent+" staged-balanced-child-v1");
+    const auto off=Hash(parent+" off-child-v1");
+    const Engine::CutoffSampleCounts prior(count/2);
+    auto matches=[&](const Job& j,const std::string& tag){
+        return j.executionHash==tag&&!j.paired&&!j.pairedDepth&&j.phi==e.phi&&
+            j.block==e.kernel.block&&j.warp==e.kernel.warp&&j.pipeline==e.kernel.pipeline&&
+            j.mirrored==e.mirror&&j.hasControls==e.controls&&
+            std::binary_search(j.inputAngles.begin(),j.inputAngles.end(),angle);
+    };
+    // Start from a short packet rather than scanning the requested grid.
+    // If a scramble is missing even one leg, leave the original plan intact.
+    std::set<double> possible;
+    auto common=[&](const std::string& tag,int n,bool first=false){
+        for(unsigned seed:e.seeds){
+            std::set<double> seen;
+            for(const auto& item:e.SamplingCandidates(n,seed,depth,0)){
+                const Job& j=*item.second;
+                if(!matches(j,tag)||(j.folder!=e.root+"/jobs/c"+j.identity&&
+                   j.folder!=e.root+"/jobs/v"+j.identity))continue;
+                if(first){
+                    if(j.inputAngles.size()>64)continue;
+                    for(double x:j.inputAngles)if(x!=angle&&std::abs(x-angle)<=1.&&
+                       std::binary_search(e.theta.begin(),e.theta.end(),x))seen.insert(x);
+                    if(seen.size()>64)return false;
+                }else for(double x:possible)
+                    if(std::binary_search(j.inputAngles.begin(),j.inputAngles.end(),x))seen.insert(x);
+            }
+            if(seen.empty())return false;
+            possible.swap(seen);first=false;
+        }
+        return true;
+    };
+    if(!common(fast,count/2,true)||!common(fast,prior.correction)||!common(balanced,prior.correction)||
+       !common(balanced,prior.off)||!common(off,prior.off)||possible.count(fallback))return fallback;
+    // DirectStage writes the grid before creating its first parent, even
+    // when an interruption precedes the first durable native child.
+    const auto oldGrid=Number(std::min(angle,fallback))+"\n"+Number(std::max(angle,fallback))+"\n";
+    if(Exists(e.root+"/theta_"+Hash(oldGrid)+".csv"))return fallback;
+    // When resuming a partial request, never switch away from a completed
+    // seed or from an already committed fast child (including its suffix).
+    for(unsigned seed:e.seeds)for(int offset:{0,count/2}){
+        for(const auto& item:e.SamplingCandidates(count-offset,seed,depth,offset)){
+            const Job& j=*item.second;
+            if(!matches(j,fast)&&(offset||!matches(j,parent)))continue;
+            for(auto it=possible.begin();it!=possible.end();){
+                if(!std::binary_search(j.inputAngles.begin(),j.inputAngles.end(),*it))it=possible.erase(it);
+                else ++it;
+            }
+            if(possible.empty())return fallback;
+        }
+    }
+    return *std::min_element(possible.begin(),possible.end(),[&](double a,double b){
+        return std::abs(a-angle)<std::abs(b-angle);
+    });
+}
+
 Budgets CachedCompletedBudgets(Engine& e,const std::vector<int>& depths,const Budgets& current,const std::vector<size_t>& ids){
     if(!e.angularCache||(e.controls&&!e.sharedMeans)||ids.empty())return current;
     Require(depths.size()==current.size()&&e.seeds.size()==8,"invalid cached production budget dimensions");

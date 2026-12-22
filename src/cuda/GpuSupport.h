@@ -31,6 +31,9 @@ bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error);
 bool QueryActiveGpuMemory(long long &freeBytes, long long &totalBytes,
                           std::string &error);
 int VisibleGpuDeviceCount();
+// The controller can check a replacement board without creating a context
+// or allocating workspace on the board named by the original checkpoint.
+bool MatchingVisibleGpuPair(const std::string& original,const std::string& destination);
 bool QueryVisibleGpuMemory(int device,long long& freeBytes,long long& totalBytes,std::string& error);
 bool QueryVisibleGpuMemoryTransient(int device,long long& freeBytes,long long& totalBytes,std::string& error);
 bool VisibleGpuAllowsSharedProcesses(int device);

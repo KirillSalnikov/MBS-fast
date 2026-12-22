@@ -37,6 +37,7 @@ protected:
     double m_geometryAreaTolerance;
     double m_geometryDepthTolerance;
     bool m_unitFacetNormals;
+    bool m_rosetteWholeAperture;
     std::vector<std::vector<PreparedClippingEdge>> m_clippingEdges;
     Splitting splitting;
     Light *m_incidentLight;
@@ -71,6 +72,14 @@ public:
     virtual Scattering* CloneFor(Particle *newParticle, Light *light) {
         Scattering *copy = new Scattering(newParticle, light, true, m_nActs);
         copy->CopyRuntimeOptionsFrom(*this);
+        return copy;
+    }
+    // Independent scratch for reconstructing absorption paths. The
+    // orientation and already established facet-normal policy stay fixed.
+    std::unique_ptr<Scattering> OpticalPathWorker() const {
+        std::unique_ptr<Scattering> copy(new Scattering(m_particle,m_incidentLight,true,m_nActs));
+        copy->m_unitFacetNormals=m_unitFacetNormals;
+        copy->m_wave=m_wave;
         return copy;
     }
     virtual void PrepareForParallelTrace() {}
@@ -152,6 +161,7 @@ protected:
     bool PushBeamToTree(Beam &beam, int facetId, int level, Location location);
 
 
+    bool NeedsTraceTrackIds() const;
     IdType RecomputeTrackId(const IdType &oldId, int facetId);
 
     void OrderVertices2f(std::vector<Point2f> &vertices,

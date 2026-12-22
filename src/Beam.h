@@ -23,7 +23,7 @@ public:
 #else
     BigInteger id = 0;
 #endif
-    int locations;		///< each bit of variable represents location of beam after an r/r act from left to right
+    int locations = 0;		///< each bit of variable represents location of beam after an r/r act from left to right
                         ///< "0" when beam location is "inside" and "1" if it's "outside"
 
     Location GetLocationByActNumber(int nActs) const
@@ -71,13 +71,13 @@ public:
 public:
     Matrix2x2c J;		///< Jones matrix of beam
 
-    int nActs;			///< number of preview reflections
-    int lastFacetId;	///< last reflected facet id
-    Location location; // REF: заменить на 'bool isInside'			///< beam state towards the particle (inside or outside)
+    int nActs = 0;			///< number of preview reflections
+    int lastFacetId = 0;	///< last reflected facet id
+    Location location = Location::Out; // REF: заменить на 'bool isInside'			///< beam state towards the particle (inside or outside)
 
     // REF: перенести в PhisBeam
-    double opticalPath;	///< optical path of beam
-    double front;		///< current position of phase front from Ax+By+Cz+D=0 (where D is front)
+    double opticalPath = 0;	///< optical path of beam
+    double front = 0;		///< current position of phase front from Ax+By+Cz+D=0 (where D is front)
 
 #ifdef _DEBUG // DEB
     std::vector<Polygon> pols;

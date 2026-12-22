@@ -218,6 +218,11 @@ struct GpuBeam
 template <int MaxVertices>
 struct GpuCompactBeam
 {
+#ifdef MBS_GPU_PO_CONTOUR
+    // Five normalized polygon moments, or the two scaled half-edge
+    // vectors and signed area of a centred parallelogram.
+    struct { float mx, my, mxx, myy, mxy; int paired; } contour;
+#endif
     GpuCompactBeam() {}
 
     GpuReal x[MaxVertices], y[MaxVertices];
@@ -240,6 +245,12 @@ struct GpuCompactBeam
     GpuReal jp10r, jp10i, jp11r, jp11i;
 };
 
+#ifdef MBS_GPU_PO_CONTOUR
+namespace PoContour {
+template <int Max>
+inline void pack(const PreparedBeam &, double, double, GpuCompactBeam<Max> &);
+}
+#endif
 using GpuBeam4 = GpuCompactBeam<4>;
 using GpuBeam8 = GpuCompactBeam<8>;
 
@@ -332,6 +343,7 @@ struct GpuWorkspace
     int packedMaxBeamVertices = 0;
     bool packedAllBeam8 = false;
     bool packedCompactAllAtLeast3 = true;
+    bool packedWideVoltaGrid = false;
     double packedScale = 1.0;
     double packedWaveIndex = 0.0;
     bool packedCacheValid = false;
@@ -550,6 +562,9 @@ static inline void pack_prepared_gpu_compact_beam(const PreparedBeam &pb,
     b.ceny = pb.ceny * coordinateScale;
     b.cenz = pb.cenz * coordinateScale;
     b.beam_area = pb.beam_area * scale2;
+#ifdef MBS_GPU_PO_CONTOUR
+    PoContour::pack(pb, coordinateScale, scale2, b);
+#endif
     b.pNTx = pb.pNTx; b.pNTy = pb.pNTy; b.pNTz = pb.pNTz;
     b.pNPx = pb.pNPx; b.pNPy = pb.pNPy; b.pNPz = pb.pNPz;
     b.pnxDTx = pb.pnxDTx; b.pnxDTy = pb.pnxDTy; b.pnxDTz = pb.pnxDTz;
@@ -666,6 +681,23 @@ static int gpu_warp_beams_mode()
     return -1;
 }
 
+static bool gpu_wide_volta_grid(int block, int directions)
+{
+#if defined(MBS_GPU_FP64) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+    if (directions < 1024 || block != 64) return false;
+    int device = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&device) != cudaSuccess
+        || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess
+        || cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess)
+        return false;
+    return BeamSegmentPlan::WideVoltaGrid(major, minor, block, directions);
+#else
+    (void)block;
+    (void)directions;
+    return false;
+#endif
+}
+
 static bool gpu_warp_beams_enabled()
 {
     const int mode = gpu_warp_beams_mode();
@@ -680,8 +712,8 @@ static bool gpu_warp_beams_enabled()
         return true;
 
     // A thread that owns one output cell outperforms the warp reduction on
-    // consumer GPUs with a large FP32:FP64 throughput ratio. Datacenter GPUs
-    // retain the warp path, which is better suited to their FP64 pipelines.
+    // consumer GPUs with a large FP32:FP64 throughput ratio. The direct
+    // coherent path also checks the grid and beam distribution on Volta.
     return fp32_to_fp64_ratio < 16;
 }
 
@@ -1322,8 +1354,12 @@ __device__ inline bool compute_beam_integral_ds_fused_gpu(const BeamT &b,
 }
 #endif
 
+#ifdef MBS_GPU_PO_CONTOUR
+#include "PoContour.cuh"
+#endif
+
 template <int MaxVertices, bool UnitWave = false,
-          bool NativePhase = false, typename BeamT>
+          bool NativePhase = false, bool BoundedPhase = false, typename BeamT>
 __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
                                                               int nv,
                                                               GpuReal waveIndex,
@@ -1348,6 +1384,12 @@ __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
     if (nv > MaxVertices)
         return false;
 #ifdef MBS_GPU_DS_FUSED_PHASE
+#ifdef MBS_GPU_PO_CONTOUR
+    if (UnitWave && !NativePhase && !legacySign && singularCorrection
+        && PoContour::po_integral<BoundedPhase>(b, nv, complWaveR, complWaveI, invComplWaveR, invComplWaveI,
+                                  A, B, commonPhase, usedSmallPhase, fr, fi))
+        return true;
+#endif
     if (UnitWave && !NativePhase)
         return compute_beam_integral_ds_fused_gpu<MaxVertices>(
             b, nv, waveIndex, eps1, complWaveR, complWaveI,
@@ -1472,7 +1514,7 @@ __device__ inline bool compute_beam_integral_cached_gpu(const BeamT &b,
 }
 
 template <typename BeamT, int MaxVertices, bool UnitWave = false,
-          int FixedVertices = 0>
+          int FixedVertices = 0, bool BoundedPhase = false>
 __device__ inline bool compute_beam_jones_context_limited_gpu(const BeamT &b,
                                                               GpuReal cp,
                                                               GpuReal sp,
@@ -1549,7 +1591,7 @@ __device__ inline bool compute_beam_jones_context_limited_gpu(const BeamT &b,
 
     GpuReal fr, fi;
     bool usedSmallPhase = false;
-    bool integralOk = compute_beam_integral_cached_gpu<MaxVertices, UnitWave>(
+    bool integralOk = compute_beam_integral_cached_gpu<MaxVertices, UnitWave, false, BoundedPhase>(
         b, nv, waveIndex, wi2, eps1, eps2,
         complWaveR, complWaveI, invComplWaveR, invComplWaveI,
         legacySign, singularCorrection,
@@ -6327,8 +6369,15 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     // A paired packing is never cached and never reused as a plain one: the
     // paired entry point requires g_gpuPackCacheToken == 0, and the cache
     // below is only marked valid for a nonzero token.
+    const int warpBeamsMode = gpu_warp_beams_mode();
+    const int block = gpu_block_size();
+    const bool wideVoltaGrid = warpBeamsMode < 0 && isCoh && !paired
+        && !computeNoShadow && !g_gpuFftLowDirect && gpu_wide_volta_grid(block, gridCount);
+    // One trace may be reused across angular grids. Crossing the layout
+    // threshold requires fresh packing even when the beam token matches.
     const bool reusePacked = !paired && g_gpuPackCacheToken != 0
         && ws.packedCacheValid
+        && ws.packedWideVoltaGrid == wideVoltaGrid
         && ws.packedCacheToken == g_gpuPackCacheToken
         && ws.packedStart == start
         && ws.packedOrientCount == nOrient
@@ -6472,10 +6521,15 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     // sm_86. Keep the warp packing and launch in agreement on that toolchain.
     constexpr int compilerVersion = 100 * __CUDACC_VER_MAJOR__ + __CUDACC_VER_MINOR__;
     constexpr bool segmentedFieldsSupported = compilerVersion >= 1208;
-    const int warpBeamsMode = gpu_warp_beams_mode();
     const bool denseCuda120Warp = compilerVersion == 1200 && denseCoherentGrid
         && requestedStageMueller != 1 && warpBeamsMode < 0;
-    const bool warpBeamsEnabled = denseCuda120Warp || gpu_warp_beams_enabled();
+    // On wide FP64 V100 grids, one direction per thread plus separate
+    // triangle/quad buckets is faster than a warp reducing each direction.
+    // Select it before packing, only for the measured mixed layout.
+    const bool voltaThread = wideVoltaGrid && requestedStageMueller != 1
+        && compactAllAtLeast3 && nBeams4 > 0 && nBeams8 > nBeams4 && nBeamsLarge > 0
+        && nBeams / static_cast<size_t>(nOrient) >= 4096 && gpu_compact_beam4_split_enabled();
+    const bool warpBeamsEnabled = denseCuda120Warp || (!voltaThread && gpu_warp_beams_enabled());
     const bool canUseBeam8 = gpu_compact_beams_enabled()
         && !computeNoShadow
         && requestedNoAtomics != 0
@@ -7039,6 +7093,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             ws.packedMaxBeamVertices = maxBeamVertices;
             ws.packedAllBeam8 = allBeam8;
             ws.packedCompactAllAtLeast3 = compactAllAtLeast3;
+            ws.packedWideVoltaGrid = wideVoltaGrid;
             ws.packedScale = scale;
             ws.packedWaveIndex = waveIndex;
             ws.packedCacheValid = true;
@@ -7052,7 +7107,6 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     if (timing) tCopy = gpu_now_ms() - t0;
 
     t0 = timing ? gpu_now_ms() : 0.0;
-    int block = gpu_block_size();
     const int warpsPerBlock = block / 32;
     const bool useWarpGrid3D = useWarpBeams && gpu_warp_grid_3d_enabled()
         && nOrient <= 65535 && nAz <= 65535;

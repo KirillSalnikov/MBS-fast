@@ -3,6 +3,23 @@
 #undef main
 int main(int argc,char** argv){try{
  Require(argc==3,"OUTPUT BINARY");ArgPP args;RunConfig config;
+ {
+  Engine resumed(args,config);Setup(resumed,std::string(argv[1])+"/explicit-prepare",argv[2],false,false);
+  resumed.base.insert(resumed.base.end(),{"--po-prepare-threads","4"});
+  resumed.workerThreads=4;resumed.dispatchThreads=16;resumed.collecting=true;
+  resumed.DirectStage(512,resumed.seeds.data(),1,8,resumed.theta);
+  auto job=resumed.pendingJobs.at(0);auto cmd=resumed.pendingCommands.at(0);
+  auto opt=[&](const std::string& flag){
+   Require(std::count(cmd.begin(),cmd.end(),flag)==1,"ambiguous thread option on compatible resume");
+   return cmd.at(std::find(cmd.begin(),cmd.end(),flag)-cmd.begin()+1);
+  };
+  Require(opt("--po-prepare-threads")=="4","changed original preparation before dispatch");
+  resumed.ApplyDispatchThreads(job,cmd);resumed.ApplyDispatchThreads(job,cmd);
+  Require(opt("--threads")=="4"&&opt("--po-prepare-threads")=="16"&&job.preparationThreads==16,
+          "compatible restart failed to override preparation once");
+  resumed.dispatchThreads=0;resumed.DirectStage(512,resumed.seeds.data(),1,8,resumed.theta);
+  Require(resumed.pendingJobs.at(1).identity==job.identity,"placement changed the cached worker identity");
+ }
  for(bool incoherent:{false,true}){
   const auto root=std::string(argv[1])+(incoherent?"/incoherent":"/coherent");Engine old(args,config);Setup(old,root,argv[2],false,false,incoherent);old.gpuCandidates=old.gpus;old.balancedCorrection=true;old.SaveTuning();
   const auto hash=old.ExecutionHash();

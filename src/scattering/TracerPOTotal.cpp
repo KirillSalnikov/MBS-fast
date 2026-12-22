@@ -1,4 +1,7 @@
 #include "ReturnedBeams.h"
+#include "ScatteringConvex.h"
+#include "Bullet.h"
+#include "Droxtal.h"
 #include "BulletRosette.h"
 #include "ScatteringNonConvex.h"
 #include "PreparedReuse.h"
@@ -23,7 +26,6 @@
 #include "Sobol.h"
 #include "cuda/GpuSupport.h"
 #ifdef USE_CUDA
-#include "ScatteringConvex.h"
 #include "cuda/GpuConvexQueue.h"
 #include "cuda/GpuTraceCapacity.h"
 #include "BigIntegerUtils.hh"
@@ -6004,6 +6006,40 @@ void TracerPOTotal::TraceFromEulerAdaptiveGamma(int nBeta, int nGammaMax,
                               betaSym, gammaSym);
 }
 
+// Only enabled relative cutoffs can make a paired lower pass differ from
+// the ordered subset of the upper pass. Both storage formats support replay.
+template<class Range>
+static bool PrepareIndependentLowerIfNeeded(HandlerPO &handler, Range &beams,
+                                          int depth, double weight, PreparedOrientation &lower)
+{
+    const bool useJ = (handler.m_beamCutoffJRel >= 0 ? handler.m_beamCutoffJRel : handler.m_targetEps) > 0;
+    const bool useArea = (handler.m_beamCutoffAreaRel >= 0 ? handler.m_beamCutoffAreaRel : handler.m_targetEps) > 0;
+    const bool useImportance = handler.m_beamCutoffImportanceRel > 0;
+    if (!useJ && !useArea && !useImportance) return false;
+
+    double upperMax[3] = {}, lowerMax[3] = {};
+    for (const Beam &beam : beams)
+    {
+        if (beam.lastFacetId == __INT_MAX__) continue;
+        const double j = useJ || useImportance ? beam.J.Norm() : 0.;
+        const double a = useArea || useImportance ? beam.Area() : 0.;
+        const double values[3] = {useJ ? j : 0., useArea ? a : 0., useImportance ? j*a : 0.};
+        for (int k = 0; k < 3; ++k)
+        {
+            upperMax[k] = std::max(upperMax[k], values[k]);
+            if (beam.nActs <= depth) lowerMax[k] = std::max(lowerMax[k], values[k]);
+        }
+    }
+    if (std::equal(upperMax, upperMax+3, lowerMax)) return false;
+
+    std::vector<Beam> lowerRaw;
+    for (const Beam &beam : beams)
+        if (beam.nActs <= depth || beam.lastFacetId == __INT_MAX__)
+            lowerRaw.push_back(beam);
+    handler.PrepareBeams(lowerRaw, weight, lower);
+    return true;
+}
+
 void TracerPOTotal::TraceWeightedOrientations(
     const std::vector<WeightedOrientation> &orientations,
     const std::string &label, double betaSym, double gammaSym)
@@ -6374,9 +6410,18 @@ void TracerPOTotal::TraceWeightedOrientations(
         {PreparedBlock released=std::move(block);}
         seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
     };
-    // The single-depth PO pass consumes terminal rays sequentially. Paired
-    // depths need the mutable raw upper/lower lists for cutoff comparisons.
+    // Deep convex traces can contain thousands of very small apertures.
+    // Store their live vertices only, in the same order as the vector path.
     const char *compactSetting = std::getenv("MBS_PO_COMPACT_RETURNED_BEAMS");
+    const bool deep = m_scattering->GetMaxReflections() >= 12;
+    const bool deepFaceted = deep
+        && (dynamic_cast<const Bullet *>(m_particle) || dynamic_cast<const Droxtal *>(m_particle));
+    // Eight-face prisms have fewer candidate facets. Keep their direct
+    // clipping path and amortize compact storage only in parallel runs.
+    const bool deepPrism = deep && preparationThreads >= 2 && m_particle->nFacets == 8
+        && dynamic_cast<const Hexagonal *>(m_particle);
+    const bool compactConvex = dynamic_cast<ScatteringConvex *>(m_scattering)
+        && (compactSetting ? std::strcmp(compactSetting, "1") == 0 : deepFaceted || deepPrism);
     const bool compactRosette = !m_pairedDepth && handlerPO->isCoh
         && dynamic_cast<const BulletRosette *>(m_particle)
         && (!compactSetting || std::strcmp(compactSetting, "0") != 0);
@@ -6564,15 +6609,32 @@ void TracerPOTotal::TraceWeightedOrientations(
         const auto cpuPreparationStarted=profileOrientation?CpuTraceSchedule::Clock::now():CpuTraceSchedule::Clock::time_point();
         const long long rssBefore=profileOrientation?ReadProcessRssKb():0;
         size_t traceLanes = 1;
+        bool shareRootTeam=false;
         if (useRootSplit && fineSchedule) {
             int threadBudget = prepareThreads;
 #ifdef _OPENMP
             threadBudget = std::min(threadBudget, omp_get_thread_limit());
 #endif
             traceLanes=CpuTraceSchedule::RootLanes(threadBudget,cpuPrepareThreads,scratchBudget,scratchEstimate);
+#if defined(_OPENMP) && _OPENMP >= 201307
+            const char *mode=std::getenv("MBS_ROSETTE_TEAM_LANES");
+            if((!mode||std::strcmp(mode,"0")!=0)&&!m_scattering->m_gpuTracePrefilter&&
+               !EnvEnabled("MBS_GPU_TRACE_HYBRID")){
+                const bool deepUnpruned=m_scattering->GetMaxReflections()>=14&&
+                    m_scattering->m_traceCutoffJRel<=0&&m_scattering->m_traceCutoffAreaRel<=0&&
+                    m_scattering->m_traceCutoffImportanceRel<=0;
+                const auto team=CpuTraceSchedule::PlanRootTeam(threadBudget,cpuPrepareThreads,
+                                                               thisChunk,scratchBudget,scratchEstimate,deepUnpruned);
+                if(team.threads){
+                    cpuPrepareThreads=team.threads;
+                    traceLanes=team.lanes;
+                    shareRootTeam=true;
+                }
+            }
+#endif
         }
         size_t traceGroups=0;
-        double helperCpuSeconds=0;
+        double helperCpuSeconds=0,rayPrepareCpu=0;
         std::vector<CpuTraceSchedule::ThreadProfile> cpuProfiles(profileOrientation?size_t(cpuPrepareThreads):0);
         // std::async workers do not inherit the calling thread's OpenMP ICV.
         // Keep four concurrent GPU jobs within the requested CPU budget.
@@ -6607,6 +6669,9 @@ void TracerPOTotal::TraceWeightedOrientations(
             ReturnedBeams packed;
             packed.profileRoots=profileOrientation;
             packed.traceLanes = traceLanes;
+            packed.shareTeam = shareRootTeam;
+            ScatteringConvex *convex = compactConvex
+                ? dynamic_cast<ScatteringConvex *>(localScatter) : nullptr;
             ScatteringNonConvex *nonconvex = compactRosette
                 ? dynamic_cast<ScatteringNonConvex *>(localScatter) : nullptr;
             double localRotationSeconds = 0.0;
@@ -6726,9 +6791,10 @@ void TracerPOTotal::TraceWeightedOrientations(
 #endif
                 {
                     if (!shadowOff) localScatter->FormShadowBeam(localBeams);
-                    packedOutput = nonconvex != nullptr;
-                    ok = packedOutput ? nonconvex->ScatterLightPacked(localBeams, packed)
-                                   : localScatter->ScatterLight(0, 0, localBeams);
+                    packedOutput = convex || nonconvex;
+                    if (convex) ok = convex->ScatterLightPacked(localBeams, packed, deepFaceted);
+                    else if (nonconvex) ok = nonconvex->ScatterLightPacked(localBeams, packed);
+                    else ok = localScatter->ScatterLight(0, 0, localBeams);
                     if(profileOrientation && packed.TraceGroupCount()){
                         #pragma omp atomic update
                         traceGroups+=packed.TraceGroupCount();
@@ -6748,26 +6814,18 @@ void TracerPOTotal::TraceWeightedOrientations(
                     // Relative output thresholds depend on the beam set. If
                     // their maxima differ, prepare the lower raw subset on
                     // its own before upper preparation mutates polarization.
-                    std::vector<Beam> lowerRaw;bool reusePrepared=true;
-                    if(m_pairedDepth){double upperMax[3]={},lowerMax[3]={};
-                        for(const auto& beam:localBeams){
-                            if(beam.lastFacetId==__INT_MAX__)continue;
-                            const double j=beam.J.Norm(),a=beam.Area();
-                            const double value[3]={j,a,j*a};
-                            for(int k=0;k<3;++k){upperMax[k]=std::max(upperMax[k],value[k]);if(beam.nActs<=m_pairedDepth)lowerMax[k]=std::max(lowerMax[k],value[k]);}}
-                        for(int k=0;k<3;++k)reusePrepared=reusePrepared&&upperMax[k]==lowerMax[k];
-                        // The common path reuses prepared upper beams. Avoid
-                        // copying their large raw polygons into an unused
-                        // vector; only the different-cutoff-maxima path needs
-                        // an independent lower set before upper mutation.
-                        if(!reusePrepared){
-                            for(const auto& beam:localBeams)
-                                if(beam.nActs<=m_pairedDepth||beam.lastFacetId==__INT_MAX__)
-                                    lowerRaw.push_back(beam);
-                            localHandler.PrepareBeams(lowerRaw,weight,block.lower[i]);}}
+                    const bool reusePrepared = !m_pairedDepth || !(packedOutput
+                        ? PrepareIndependentLowerIfNeeded(localHandler, packed, m_pairedDepth, weight, block.lower[i])
+                        : PrepareIndependentLowerIfNeeded(localHandler, localBeams, m_pairedDepth, weight, block.lower[i]));
                     double beforeOutput = localHandler.m_outputEnergy;
                     if (packedOutput)
+                    {
                         localHandler.PrepareBeams(packed, weight, chunkPrepared[i]);
+                        if(profileOrientation && packed.prepareHelperCpuSeconds>0){
+                            #pragma omp atomic update
+                            rayPrepareCpu+=packed.prepareHelperCpuSeconds;
+                        }
+                    }
                     else
                         localHandler.PrepareBeams(localBeams, weight, chunkPrepared[i]);
                     if(m_pairedDepth&&reusePrepared){auto& lower=block.lower[i];lower.sinZenith=weight;
@@ -6814,8 +6872,8 @@ void TracerPOTotal::TraceWeightedOrientations(
 
             if(cpuProfile)cpuProfile->loop=CpuTraceSchedule::Seconds(loopStarted,CpuTraceSchedule::Clock::now());
             const auto barrierStarted=profileOrientation?CpuTraceSchedule::Clock::now():CpuTraceSchedule::Clock::time_point();
-            // Equivalent to the previous omp-for implicit barrier; record its
-            // tail separately from useful orientation work and thread teardown.
+            // While waiting, threads can still execute tasks from other
+            // orientations. Barrier wall time then includes useful work.
             #pragma omp barrier
             if(cpuProfile){barrierFinished=CpuTraceSchedule::Clock::now();cpuProfile->barrier=CpuTraceSchedule::Seconds(barrierStarted,barrierFinished);}
             if (profileOrientation)
@@ -6847,11 +6905,15 @@ void TracerPOTotal::TraceWeightedOrientations(
                 <<" loop_sum_wall_s="<<s.loop<<" loop_max_wall_s="<<s.maxLoop
                 <<" barrier_sum_wall_s="<<s.barrier<<" barrier_max_wall_s="<<s.maxBarrier
                 <<" teardown_sum_wall_s="<<s.teardown<<" thread_cpu_available="<<(s.cpuAvailable?1:0)
+                <<" shared_root_team="<<shareRootTeam<<" root_lanes="<<traceLanes
+                <<" barrier_includes_team_work="<<shareRootTeam
                 <<" root_trace_groups="<<traceGroups<<" root_helper_cpu_s="<<helperCpuSeconds
-                <<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu+helperCpuSeconds:-1)
+                // OpenMP team clocks include helpers, even inside a barrier.
+                <<" ray_helper_cpu_s="<<rayPrepareCpu
+                <<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu+(shareRootTeam?0:helperCpuSeconds+rayPrepareCpu):-1)
                 <<" rss_before_MiB="<<rssBefore/1024.<<" rss_after_MiB="<<ReadProcessRssKb()/1024.
                 <<" hwm_MiB="<<ReadProcessStatusKb("VmHWM:")/1024.
-                <<" compact_returned_beams="<<(compactRosette?1:0)
+                <<" compact_returned_beams="<<((compactRosette||compactConvex)?1:0)
                 <<" scratch_estimate_MiB="<<scratchEstimate/1048576.<<" scratch_budget_MiB="<<scratchBudget/1048576.
                 <<" task_semantics=assigned_including_cache_or_failed_skip cpu_clock_scope=thread_region_including_barrier"
                 <<" scratch_policy="<<(fineSchedule?"admission_estimate_not_growth_limit":"legacy");

@@ -232,6 +232,8 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
          "Fullauto working storage: memory (default for new runs) or legacy (durable per-block files). Existing legacy outputs automatically retain legacy storage; conversion requires a new output directory."},
         {"fullauto_checkpoint_seconds", "fullauto-checkpoint-seconds", 1, "SECONDS", "Output",
          "Fullauto memory-mode recovery snapshot interval, nonnegative integer. Default 0 disables recovery snapshots; --checkpoint supplies 300 unless this interval is explicit."},
+        {"fullauto_delete_checkpoint", "fullauto-delete-checkpoint", 0, "", "Output",
+         "Opt in to deleting this memory-mode recovery snapshot only after convergence and durable final output. Interrupted, failed and depth-fallback runs retain it. Requires --checkpoint or a positive --fullauto-checkpoint-seconds."},
         {"fullauto_memory_mib", "fullauto-memory-mib", 1, "MIB", "Output",
          "Positive RAM budget for fullauto working-file storage, default 512 MiB per controller. Overflow uses temporary block storage; this is not a recovery checkpoint or the total process RAM limit."},
         {"fullauto_go_check_range", "fullauto-go-check-range", 2, "MIN MAX", "Orientation",
@@ -279,7 +281,7 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
         {"fullauto_dispatch_threads", "fullauto-dispatch-threads", 1, "N", "Orientation",
          "CUDA PO only: fix CPU preparation and analytic-mean pools to N without changing checkpoint identities or ordered accumulation. With --fullauto-resume-compatible this explicitly overrides saved thread pools; otherwise conflicts with explicit thread flags. CPU affinity must also allow N cores."},
         {"fullauto_dispatch_gpus", "fullauto-dispatch-gpus", 1, "LIST", "Orientation",
-         "Compatible CUDA resume only: dispatch saved work to visible devices. Repeating an index up to four times (0,0,0,0) shares a GPU; requires --fullauto-dispatch-threads per worker and divides automatic RAM/VRAM budgets. Maximum 8 slots. Saved sampling is unchanged."},
+         "Compatible CUDA resume only: dispatch saved work to visible devices. Repeating an index up to four times (0,0,0,0) shares a GPU; requires --fullauto-dispatch-threads per worker and divides automatic RAM/VRAM budgets. Maximum 8 slots. Certified single-GPU checkpoints with --fullauto-gpus 0 may dispatch to 1 with matching visible UUIDs in source,destination order. Saved sampling is unchanged."},
         {"fullauto_gpu_workers", "fullauto-gpu-workers", 1, "1|2|4", "Orientation",
          "CUDA PO: internal workers per selected GPU. Default: 2 with up to 8 threads each when no thread, placement or memory option is given, each worker gets 4+ physical cores and 2+ GiB RAM, and every selected GPU is in the shared compute mode with 7.5+ GiB, half of it free at the start (decision kept in the result folder, gpu_workers_decision.json); otherwise 1, also for bullets, droxtals and joined rosettes (one-worker GPU tracing paths). Give 1 to keep one worker. An explicit value requires per-worker --fullauto-dispatch-threads for 2/4; at most 8 workers and no CPU oversubscription. Automatic RAM/VRAM limits are divided; explicit environment limits are per worker. Resume with the same options, or use compatible dispatch overrides separately."},
         {"fullauto_gpus", "fullauto-gpus", 1, "LIST", "Orientation",
@@ -309,6 +311,8 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
         {"oldautofull", "diffraction-autofull", 1, "EPS", "Orientation",
          "Jointly converge reflection depth, phi, theta, N_beta, and N_gamma; finish on a regular Euler quadrature grid.",
          false, {"oldfullauto"}},
+        {"fullauto_relocate", "fullauto-relocate", 1, "MODE", "Orientation",
+         "Verify (check) or resume (run) an explicitly certified relocation of a single-GPU coherent PO checkpoint. Requires --fullauto-resume-compatible and a relocation receipt."},
         {"fullauto_resume_compatible", "fullauto-resume-compatible", 1, "OLD_BINARY", "Orientation",
          "Resume an existing 8ae9e85, 89f83a3 or 336ef78 result after verified native-kernel compatible controller fixes. Requires the original binary, identical build profile, inputs and environment."},
         {"fullauto_workers", "fullauto-workers", 1, "MODE", "Orientation",
@@ -561,7 +565,7 @@ std::string CliCanonicalFlag(const std::string &keyOrAlias)
 
 const char *FullAutoOptionPolicy(const std::string &key)
 {
-    static const std::set<std::string> controller={"fullauto_go_check_range","fullauto","checkpoint","fullauto_layout","fullauto_storage","fullauto_checkpoint_seconds","fullauto_memory_mib","fullauto_refine_window","fullauto_resume_compatible","fullauto_initial_model","fullauto_depth_pilot","fullauto_depth_order","fullauto_depth_search","fullauto_depth_start","fullauto_depth_percent","fullauto_depth_max","fullauto_cpu_workers","fullauto_pilot","fullauto_kernel","fullauto_initial","fullauto_correction","fullauto_rounds","fullauto_theta_range","fullauto_theta_audit","fullauto_theta_start","fullauto_gpus","fullauto_gpu_workers","fullauto_dispatch_gpus","fullauto_dispatch_threads","fullauto_dispatch_pipeline","fullauto_audit_angular","fullauto_short_packets","fullauto_resources","fullauto_rotation","fullauto_cutoffs","fullauto_cutoff_upgrade","fullauto_mirror","fullauto_symmetry_checks","fullauto_angular_cache","fullauto_controls","fullauto_workers","fullauto_trace","fullauto_work_queue","fullauto_incremental","fullauto_orientation_block","fullauto_local","fullauto_ratios","fullauto_phi_recheck","fullauto_polar_controls","fullauto_final_audit","fullauto_final_checks","fullauto_physics_audit","fullauto_depth_share"};
+    static const std::set<std::string> controller={"fullauto","checkpoint","fullauto_layout","fullauto_storage","fullauto_checkpoint_seconds","fullauto_delete_checkpoint","fullauto_memory_mib","fullauto_refine_window","fullauto_resume_compatible","fullauto_relocate","fullauto_initial_model","fullauto_depth_pilot","fullauto_depth_order","fullauto_depth_search","fullauto_go_check_range","fullauto_depth_percent","fullauto_depth_start","fullauto_depth_max","fullauto_cpu_workers","fullauto_pilot","fullauto_kernel","fullauto_initial","fullauto_correction","fullauto_rounds","fullauto_theta_range","fullauto_theta_audit","fullauto_theta_start","fullauto_gpus","fullauto_gpu_workers","fullauto_dispatch_gpus","fullauto_dispatch_threads","fullauto_dispatch_pipeline","fullauto_audit_angular","fullauto_short_packets","fullauto_resources","fullauto_rotation","fullauto_cutoffs","fullauto_cutoff_upgrade","fullauto_mirror","fullauto_symmetry_checks","fullauto_angular_cache","fullauto_controls","fullauto_workers","fullauto_trace","fullauto_work_queue","fullauto_incremental","fullauto_orientation_block","fullauto_local","fullauto_ratios","fullauto_phi_recheck","fullauto_polar_controls","fullauto_final_audit","fullauto_final_checks","fullauto_physics_audit","fullauto_depth_share"};
     if(controller.count(key))return "controller";
     static const std::set<std::string> fixed={"trace_cache_mb","po_prepare_threads","po_trace_backend","method","po","go","incoh","karczewski","legacy_sign","p","rosette_joined","pf","rs","k_eq","ri","w","n","abs","abs_points","sym","geometry","forced_nonconvex","forced_convex","r","haar_alpha","analytic_facet_average","analytic_shadow_control","analytic_mean_cache","analytic_mean_threads","mirror_gamma","grid","tgrid","nphi","backend","gpu","cpu","threads","chunk","orientation_pipeline","gpu_trace","no_gpu_trace","trace_prefilter","no_trace_prefilter","trace_prefilter_margin","trace_prefilter_stats","cutoff_profile","beam_cutoff","beam_cutoff_j","beam_cutoff_area","beam_cutoff_importance","trace_cutoff","trace_cutoff_j","trace_cutoff_area","trace_cutoff_importance","trace_max_beams","trace_limit_retries","trace_retry_factor","o","close","log","no_text_reports","shadow_off","po_shadow_model","full_only","save_geometry","ot_phase_avg","ot_phase_shift","ot_ping","allow_experimental_environment","owen_seeds"};
     static const std::set<std::string> limits={"maxorient","max_theta_points","max_phi_points","convergence_passes","adaptive_config"};
@@ -593,7 +597,10 @@ void PrintGeneratedHelp(bool includeDebugOptions)
          << "Usage:\n"
          << "  mbs_po --method po --particle ... --refractive-index REAL IMAG \\\n"
          << "      --wavelength-um LAMBDA ORIENTATION [GRID] [options]\n\n"
-         << "Required selections:\n"
+         << "  mbs_po --tmatrix --ka 40 --output results/T40 [--backend cpu|cuda]\n"
+         << "      Coherent PO. Put --tmatrix first. Use --particle or --particle-file and --ri N KAPPA.\n"
+         << "      See --tmatrix --help for the separate grid, storage and averaging options.\n\n"
+         << "Required selections for ordinary PO and GO runs:\n"
          << "  * exactly one method: --method po or --method go\n"
          << "  * exactly one particle source: --particle or --particle-file\n"
          << "  * exactly one orientation mode\n"

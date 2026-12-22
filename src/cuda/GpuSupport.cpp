@@ -30,6 +30,12 @@ bool EvaluateAnalyticAzimuthGaussianGpu(
 #endif
 
 #ifdef USE_CUDA
+// Each persistent worker runs many requests on the same thread. Only the
+// first context initialization needs to wait for another process's GPU
+// trace. A diagnostic memory read must not queue behind its aperture splits.
+// Never cache a free-memory value or a failed device check.
+static thread_local int initializedRuntimeDevice = -1;
+
 // cudaGetDeviceProperties fills every attribute of a device and takes
 // milliseconds; a persistent fullauto worker asked for it on every request.
 // Device properties cannot change while a process runs, so keep each device's
@@ -51,6 +57,38 @@ static cudaError_t CachedDeviceProperties(cudaDeviceProp &prop, int device)
     return err;
 }
 #endif
+
+bool MatchingVisibleGpuPair(const std::string& original,const std::string& destination)
+{
+#if defined(USE_CUDA) && defined(CUDART_VERSION) && CUDART_VERSION >= 9020
+    int count = 0;
+    cudaDeviceProp a, b;
+    if (original == destination || cudaGetDeviceCount(&count) != cudaSuccess || count != 2
+        || CachedDeviceProperties(a,0) != cudaSuccess || CachedDeviceProperties(b,1) != cudaSuccess)
+        return false;
+    const auto uuid = [](const cudaDeviceProp& prop) {
+        static const char digits[] = "0123456789abcdef";
+        std::string id = "GPU-";
+        for (int i=0; i<16; ++i) {
+            if (i==4 || i==6 || i==8 || i==10) id += '-';
+            const unsigned byte = static_cast<unsigned char>(prop.uuid.bytes[i]);
+            id += digits[byte >> 4]; id += digits[byte & 15];
+        }
+        return id;
+    };
+    // CUDA 13 removed computeMode from cudaDeviceProp. Query the attribute
+    // directly and reject a handoff if either device cannot report its mode.
+    int sourceMode=-1, destinationMode=-1;
+    return uuid(a)==original && uuid(b)==destination && a.major==b.major && a.minor==b.minor
+        && a.totalGlobalMem==b.totalGlobalMem && a.multiProcessorCount==b.multiProcessorCount
+        && a.ECCEnabled==b.ECCEnabled && std::string(a.name)==b.name
+        && cudaDeviceGetAttribute(&sourceMode,cudaDevAttrComputeMode,0)==cudaSuccess
+        && cudaDeviceGetAttribute(&destinationMode,cudaDevAttrComputeMode,1)==cudaSuccess
+        && sourceMode==cudaComputeModeDefault && destinationMode==cudaComputeModeDefault;
+#else
+    (void)original; (void)destination; return false;
+#endif
+}
 
 bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
 {
@@ -136,21 +174,26 @@ bool CheckGpuRuntime(GpuDeviceInfo &info, std::string &error)
         }
     }
 
-    GpuProcessLock processLock(deviceId);
+    if (initializedRuntimeDevice != deviceId)
+    {
+        GpuProcessLock processLock(deviceId);
+        err = cudaFree(0);
+        if (err != cudaSuccess)
+        {
+            error = std::string("CUDA context initialization failed: ") + cudaGetErrorString(err);
+            return false;
+        }
+    }
     size_t freeBytes = 0;
     size_t totalBytes = 0;
     err = cudaMemGetInfo(&freeBytes, &totalBytes);
     if (err != cudaSuccess)
     {
+        initializedRuntimeDevice = -1;
         error = std::string("cudaMemGetInfo failed: ") + cudaGetErrorString(err);
         return false;
     }
-    err = cudaFree(0);
-    if (err != cudaSuccess)
-    {
-        error = std::string("CUDA context initialization failed: ") + cudaGetErrorString(err);
-        return false;
-    }
+    initializedRuntimeDevice = deviceId;
 
     int runtimeVersion = 0;
     int driverVersion = 0;
@@ -180,12 +223,15 @@ bool QueryActiveGpuMemory(long long &freeBytes, long long &totalBytes,
     error = "CUDA support is not compiled into this binary";
     return false;
 #else
-    GpuProcessLock processLock;
+    // Startup and final resource reports inspect an active context. No
+    // trace workspace is allocated here. Actual trace launches retain
+    // their per-device process lock.
     size_t freeValue = 0;
     size_t totalValue = 0;
     const cudaError_t err = cudaMemGetInfo(&freeValue, &totalValue);
     if (err != cudaSuccess)
     {
+        initializedRuntimeDevice = -1;
         error = std::string("cudaMemGetInfo failed: ") + cudaGetErrorString(err);
         return false;
     }
@@ -233,6 +279,7 @@ bool QueryVisibleGpuMemoryTransient(int device,long long& freeBytes,long long& t
     if(selected!=cudaSuccess){error=cudaGetErrorString(selected);return false;}
     size_t freeValue=0,totalValue=0;const auto result=cudaMemGetInfo(&freeValue,&totalValue);
     cudaDeviceReset();
+    initializedRuntimeDevice = -1;
     if(result!=cudaSuccess){error=cudaGetErrorString(result);return false;}
     freeBytes=freeValue;totalBytes=totalValue;error.clear();return true;
 #endif

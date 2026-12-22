@@ -9,10 +9,13 @@ struct RoundOutputPriority {double error;std::vector<size_t> nodes;};
 long long PrefixMinimumCount(const Engine&,size_t,size_t);
 #include "FullAutoMandatoryPacket.inc"
 #include "FullAutoTracePacking.inc"
+#include "FullAutoColumnTrace.inc"
 void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budgets& proposed,
         const std::vector<int>& depths,const std::vector<size_t>& ids,const Statistics& stats,
         const std::vector<size_t>& knots={},const std::vector<std::vector<size_t>>& cohorts={},const Budgets* residualCounts=nullptr,
-        const std::vector<RoundOutputPriority>& outputPriorities={},const Budgets* requiredPrefixes=nullptr){
+        const std::vector<RoundOutputPriority>& outputPriorities={},const Budgets* requiredPrefixes=nullptr,
+        const std::vector<RoundOutputPriority>& failedBaseSupports={},
+        const std::vector<RoundOutputPriority>& failedCorrectionSupports={}){
     e.paddingDemand.clear();
     if(e.productivePadding&&(!e.controls||e.sharedMeans)&&requiredPrefixes){
         for(size_t l=0;l<depths.size();++l){
@@ -29,18 +32,28 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             std::sort(bucket.second.begin(),bucket.second.end());
     }
     const bool separatePhi=residualCounts&&!knots.empty()&&MixedResidualPhi(e);
+    // Restrict team-specific rates to the partition of NEW production work.
+    // Keep allocation, depth choice, recovery and accuracy gates independent.
+    const bool matchTeam=requiredPrefixes&&residualCounts&&!separatePhi&&e.ShareCutoffSlices();
     WorkForecast residualForecast;
     if(separatePhi){ResidualPhiScope scope(e,true);AdditionalWork residualWork(e,e.seeds.data());
         residualForecast=residualWork.Forecast(AuditRequests(e,depths,*residualCounts,ids,knots));}
     auto computePrice=[&](const Budgets& counts,bool packets){
-        if(separatePhi){auto result=work.Forecast(BudgetRequests(e,depths,counts,ids));
+        if(!knots.empty()&&!residualCounts)
+            return work.Forecast(AuditRequests(e,depths,counts,ids,knots),packets);
+        auto requests=BudgetRequests(e,depths,counts,ids);
+        const auto reused=work.RemoveCachedProductionPairs(requests);
+        if(separatePhi){auto result=work.Forecast(requests);
+            result.reusedDepthPairs=reused;
             result.seconds+=residualForecast.seconds;result.jobs+=residualForecast.jobs;result.measuredWidthJobs+=residualForecast.measuredWidthJobs;
+            result.coveredScrambles+=residualForecast.coveredScrambles;
             result.profiled=result.profiled&&residualForecast.profiled;return result;}
         if(residualCounts&&!knots.empty()){
-            auto requests=BudgetRequests(e,depths,counts,ids);
             const auto residual=AuditRequests(e,depths,*residualCounts,ids,knots);
-            requests.insert(requests.end(),residual.begin(),residual.end());return work.Forecast(requests,packets);}
-        return work.Forecast(knots.empty()?BudgetRequests(e,depths,counts,ids):AuditRequests(e,depths,counts,ids,knots),packets);};
+            requests.insert(requests.end(),residual.begin(),residual.end());}
+        auto result=work.Forecast(requests,packets,!knots.empty()&&matchTeam);
+        result.reusedDepthPairs=reused;
+        return result;};
     auto estimate=[&](const Budgets& counts){return computePrice(counts,false);};
     const bool observe=e.unknownRoundFeedback&&!e.go&&e.executionRound>=0&&RoundPhysicalGpus(e)==1;
     if(observe)e.FinishTimedCohort(Seconds());
@@ -66,9 +79,15 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         for(size_t id:ids){
             for(size_t l=0;l<current.size();++l)if(proposed[l][id]>current[l][id]){++growing;break;}
         }
-        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v15\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
+        e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v24\",\"applied\":false,\"decision_after_round\":"+Number(e.executionRound)
             +",\"reason\":"+Quoted(finalMinimumOnly?"last_evaluation_requires_all_planned_prefixes":"within_forecast_budget")
+            +",\"producer_team_jobs\":"+Number(original.teamJobs)
+            +",\"production_depth_pairs_cached\":"+Number(original.reusedDepthPairs)
+            +",\"producer_team_discount_seconds\":"+Number(original.teamSaving)
+            +",\"native_prefix_discount_jobs\":"+Number(original.childJobs)
+            +",\"native_prefix_discount_seconds\":"+Number(original.childSaving)
             +",\"physical_gpus\":"+Number(RoundPhysicalGpus(e))+",\"selected_growing_rows\":"+Number(growing)
+            +",\"covered_base_scrambles\":"+Number(original.coveredScrambles)
             +",\"selected_worker_seconds\":"+(original.profiled?Number(original.seconds):"null")+",\"advisory_worker_seconds\":"+Number(budget)
             +",\"within_forecast_budget\":"+(original.profiled&&original.seconds<=budget?"true":"false")+",\"accuracy_gates_unchanged\":true}");
         e.unknownRound={};return;
@@ -489,14 +508,98 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             selected,forecast,original,budget,estimate,&depths,boundedPrefixStep);
         active+=tracePack.cohorts;
     }
-    BaseTraceFill fill;
+    BaseTraceFill fill;OutputTraceFill outputFill;IntermediateTraceFill middle;
+    MeasuredTraceFill refit;CorrectionTraceFill correction;SuffixFill suffix;
+    ColumnPacket column;
+    bool pricedStencilShortened=false;
+    size_t repackedBaseRows=0,preservedMixedRows=0;double previousBaseSeconds=0.;
     if(accepted&&requiredPrefixes&&!separatePhi&&cohorts.empty()&&
        (knots.empty()||residualCounts)&&e.executionRound<e.roundLimit-2){
-        const bool rates=forecast.packetRates;
+        bool rates=forecast.packetRates;
+        const double beforeFill=forecast.seconds;
         auto quote=[&](const Budgets& counts){return computePrice(counts,rates);};
+        const bool tryMeasured=!rates&&!boundedPrefixStep&&!tracePack.added&&
+            residualCounts&&matchTeam&&forecast.profiled&&forecast.childQuote;
+        const auto initial=tryMeasured?selected:Budgets{};
         fill=FillRequiredBaseTraces(e,work,current,wanted,*requiredPrefixes,residualCounts,
                                     depths,ids,rank,coupled,selected,forecast,quote,budget);
-        active+=fill.rows;
+        if(tryMeasured){
+            auto measured=[&](const Budgets& counts){return computePrice(counts,true);};
+            refit=RefitBaseTraces(e,work,current,wanted,*requiredPrefixes,*residualCounts,
+                depths,ids,rank,coupled,initial,selected,fill,forecast,measured,budget);
+            rates=forecast.packetRates;
+        }
+        // A missing price on a later level can leave one fully priced
+        // fourfold stencil on its own. Only if the original packet could
+        // not be filled, try one dyadic step for that entire stencil.
+        // This is a new round only. Recovery has no requiredPrefixes.
+        if(!original.profiled&&observe&&e.pricedSubround&&e.productivePadding&&
+           e.automaticJoinedRosette&&e.coherent&&e.config.useGpu&&e.extendCutoffChild&&
+           e.cutoffPolicy=="staged-trace"&&active==1&&!rank.empty()&&rank.front().second.size()>1&&
+           !tracePack.added&&!fill.rows&&forecast.profiled&&forecast.jobs&&
+           forecast.seconds>budget&&std::isfinite(forecast.seconds)){
+            auto shorter=selected;
+            for(size_t id:rank.front().second)for(size_t l=0;l<current.size();++l)
+                shorter[l][id]=std::min(selected[l][id],Doubled(e,current[l][id]));
+            if(shorter!=selected){
+                auto next=quote(shorter);++prefixStepForecasts;
+                const auto better=[&](){
+                    return next.profiled&&next.jobs&&next.jobs<=forecast.jobs&&
+                           next.seconds>0.&&next.seconds<=.80*forecast.seconds;
+                };
+                if(better()){
+                    auto packed=FillRequiredBaseTraces(e,work,current,wanted,*requiredPrefixes,residualCounts,
+                                                       depths,ids,rank,coupled,shorter,next,quote,budget);
+                    // An earlier evaluation alone is insufficient. Require
+                    // more requested rows, fewer seconds including all
+                    // additional rows, and no increase in launch count.
+                    if(packed.rows&&better()){
+                        selected.swap(shorter);forecast=next;fill=std::move(packed);
+                        pricedStencilShortened=boundedPrefixStep=true;
+                    }
+                }
+            }
+        }
+        if(!boundedPrefixStep&&!original.profiled&&observe&&active<=4&&!tracePack.added){
+            const double previous=forecast.seconds;
+            repackedBaseRows=RepriceBaseStencil(e,work,current,wanted,*requiredPrefixes,residualCounts,
+                                                 depths,ids,rank,coupled,selected,forecast,quote,budget,
+                                                 fill,prefixStepForecasts,&preservedMixedRows);
+            if(repackedBaseRows){
+                previousBaseSeconds=previous;
+                pricedStencilShortened=boundedPrefixStep=true;
+            }
+        }
+        if(!boundedPrefixStep&&original.profiled&&!failedBaseSupports.empty())
+            outputFill=FillFailedOutputTraces(e,work,current,wanted,residualCounts,depths,ids,
+                failedBaseSupports,coupled,selected,forecast,quote,budget,fill,tracePack);
+        if(!boundedPrefixStep&&residualCounts&&!knots.empty()&&outputFill.cached.empty()){
+            middle=FillIntermediateTrace(e,work,current,wanted,*requiredPrefixes,*residualCounts,
+                                         depths,ids,rank,coupled,selected,forecast,quote,budget);
+            if(!middle.rows)
+                middle=FillIntermediateTrace(e,work,current,wanted,*requiredPrefixes,*residualCounts,
+                                             depths,ids,rank,coupled,selected,forecast,quote,budget,2048);
+        }
+        if(!boundedPrefixStep&&residualCounts&&!knots.empty()&&outputFill.cached.empty()&&
+           !tracePack.added&&!failedCorrectionSupports.empty()){
+            // Share the original latency allowance across all fill passes.
+            const double origin=refit.rows?std::min(refit.before,beforeFill):beforeFill;
+            const double limit=origin<=budget?budget:std::min(1.20*origin,origin+budget/10.);
+            correction=FillCorrectionTraces(e,work,current,wanted,*residualCounts,depths,ids,
+                failedCorrectionSupports,coupled,selected,forecast,quote,limit);
+        }
+        // The measured bound fits *inside* the existing isolated quote.
+        // It grants no additional budget, never undoes a shortened step
+        // and cannot change any interval already chosen by tracePack.
+        if(residualCounts&&!knots.empty()&&outputFill.cached.empty()&&
+           !middle.rows&&matchTeam)
+            suffix=FillMeasuredSuffix(e,work,current,wanted,*requiredPrefixes,*residualCounts,
+                depths,ids,rank,coupled,selected,forecast,quote);
+        if(residualCounts&&!knots.empty()&&e.packColumnSuffix)
+            column=PackColumnTrace(e,work,current,wanted,*requiredPrefixes,*residualCounts,
+                depths,ids,rank,selected,forecast,quote,budget);
+        if(column.shortened)boundedPrefixStep=true;
+        active+=fill.rows+outputFill.cohorts+middle.rows+correction.cohorts+suffix.rows.size()+column.rows.size();
     }
     if(accepted)proposed=selected;
     size_t growing=0;for(size_t id:ids){bool grows=false;for(size_t l=0;l<current.size();++l)grows=grows||proposed[l][id]>current[l][id];growing+=grows;}
@@ -509,12 +612,22 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
             e.unknownRound.workerSeconds=e.nativeWorkerSeconds;e.unknownRound.nativeBlocks=e.nativeCommitted;
         }
     }
-    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v15\",\"applied\":"+std::string(accepted?"true":"false")
+    e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v24\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
+        +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
+        +",\"repacked_base_stencil_rows\":"+Number(repackedBaseRows)
+        +",\"preserved_mixed_stencil_rows\":"+Number(preservedMixedRows)
+        +",\"repacked_base_prior_worker_seconds\":"+Number(previousBaseSeconds)
         +",\"original_forecast_profiled\":"+(original.profiled?"true":"false")
         +",\"native_jobs_priced_from_measured_widths\":"+Number(accepted?forecast.measuredWidthJobs:original.measuredWidthJobs)
         +",\"native_jobs_priced_from_packet_rates\":"+Number(accepted?forecast.packetRateJobs:0)
+        +",\"producer_team_jobs\":"+Number(accepted?forecast.teamJobs:original.teamJobs)
+        +",\"production_depth_pairs_cached\":"+Number(accepted?forecast.reusedDepthPairs:original.reusedDepthPairs)
+        +",\"producer_team_discount_seconds\":"+Number(accepted?forecast.teamSaving:original.teamSaving)
+        +",\"native_prefix_discount_jobs\":"+Number(accepted?forecast.childJobs:original.childJobs)
+        +",\"native_prefix_discount_seconds\":"+Number(accepted?forecast.childSaving:original.childSaving)
+        +",\"covered_base_scrambles\":"+Number(accepted?forecast.coveredScrambles:original.coveredScrambles)
         +",\"trace_pack_required_only\":"+(tracePack.requiredOnly?"true":"false")
         +",\"trace_pack_from_leading_cohort\":"+(tracePack.leading?"true":"false")
         +",\"trace_pack_retained_cohorts\":"+Number(tracePack.retainedCohorts)
@@ -543,12 +656,57 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"trace_pack_base_seconds\":"+Number(tracePack.base)+",\"trace_pack_apart_seconds\":"+Number(tracePack.separate)
         +",\"trace_pack_combined_seconds\":"+Number(tracePack.combined)
         +",\"required_base_trace_rows\":"+Number(fill.rows)+",\"required_base_trace_windows\":"+fill.windows
+        +",\"measured_suffix_extra_rows\":"+Number(refit.rows)
+        +",\"measured_suffix_before_seconds\":"+Number(refit.before)
+        +",\"measured_suffix_after_seconds\":"+Number(refit.after)
+        +",\"measured_suffix_apart_seconds\":"+Number(refit.apart)
+        +",\"column_packet_start\":"+Number(column.start)
+        +",\"column_packet_anchors\":"+Number(column.anchors)
+        +",\"column_packet_shortened_rows\":"+Number(column.shortened)
+        +",\"column_packet_unpriced_upper_jobs\":"+Number(column.unpriced)
+        +",\"column_packet_added_rows\":"+Number(column.rows.size())
+        +",\"column_packet_added_theta_ids\":"+OutputTraceFill::FormatIds(column.rows)
+        +",\"column_packet_measured_width\":"+Number(column.measured)
+        +",\"column_packet_limit\":"+Number(column.limit)
+        +",\"column_packet_prior_seconds\":"+Number(column.before)
+        +",\"column_packet_linear_seconds\":"+Number(column.linear)
+        +",\"column_packet_estimated_seconds\":"+Number(column.predicted)
+        +",\"suffix_envelope_count\":"+Number(suffix.count)
+        +",\"suffix_envelope_anchors\":"+Number(suffix.anchors)
+        +",\"suffix_envelope_anchors_with_correction\":"+Number(suffix.unchangedUpperAnchors)
+        +",\"suffix_envelope_candidate_rows\":"+Number(suffix.attemptedRows)
+        +",\"suffix_envelope_added_theta_ids\":"+OutputTraceFill::FormatIds(suffix.rows)
+        +",\"suffix_envelope_reserved_seconds\":"+Number(suffix.reserved)
+        +",\"suffix_envelope_upper_seconds\":"+Number(suffix.envelope)
+        +",\"suffix_envelope_ordinary_seconds\":"+Number(suffix.ordinary)
+        +",\"coverage_index_bytes\":"+Number(work.CoverageIndexBytes())
+        +",\"correction_trace_anchors\":"+Number(correction.anchors)
+        +",\"correction_trace_capacity\":"+Number(correction.capacity)
+        +",\"correction_trace_cohorts\":"+Number(correction.cohorts)
+        +",\"correction_trace_added_theta_ids\":"+OutputTraceFill::FormatIds(correction.rows)
+        +",\"correction_trace_before_seconds\":"+Number(correction.before)
+        +",\"correction_trace_after_seconds\":"+Number(correction.after)
+        +",\"correction_trace_apart_seconds\":"+Number(correction.apart)
+        +",\"shared_quarter_rows\":"+Number(middle.rows)+",\"shared_quarter_anchors\":"+Number(middle.anchors)
+        +",\"shared_quarter_offset\":"+Number(middle.start)
+        +",\"shared_quarter_before_seconds\":"+Number(middle.before)
+        +",\"shared_quarter_after_seconds\":"+Number(middle.after)
+        +",\"lookahead_cache_rows\":"+Number(outputFill.cached.size())
+        +",\"lookahead_cache_ids\":"+outputFill.CacheIds()
+        +",\"lookahead_cache_count\":"+Number(outputFill.cached.empty()?0:e.traceLookahead.count)
+        +",\"lookahead_cache_apart_seconds\":"+Number(outputFill.cachedApart)
+        +",\"lookahead_cache_together_seconds\":"+Number(outputFill.cachedTogether)
         +",\"required_base_before_seconds\":"+Number(fill.before)+",\"required_base_after_seconds\":"+Number(fill.after)
+        +",\"failed_output_trace_rows\":"+Number(outputFill.ids.size())+",\"failed_output_trace_cohorts\":"+Number(outputFill.cohorts)
+        +",\"failed_output_measured_rows\":"+Number(outputFill.measuredRows)
+        +",\"failed_output_trace_ids\":"+outputFill.Ids()+",\"failed_output_trace_before_seconds\":"+Number(outputFill.before)
+        +",\"failed_output_trace_apart_seconds\":"+Number(outputFill.apart)+",\"failed_output_trace_after_seconds\":"+Number(outputFill.after)
+        +",\"unchanged_unpriced_upper_jobs\":"+Number(fill.unchangedUnpricedJobs)
         +",\"matching_batch_forecasts\":"+Number(batchForecasts)+",\"matching_batch_cohorts\":"+Number(batchCohorts)
         +",\"sharing_backfill_admissions\":"+sharingDecisions.str()
         +",\"shared_trace_efficiency_preserved\":"+(boundedPrefixStep?"null":(preservedSharing?"true":"false"))
-        +",\"partition_overhead_scope\":"+Quoted(boundedPrefixStep?"before_prefix_step":fill.rows?"before_base_trace_fill":"selected_partition")
-        +",\"final_partition_overhead_fraction\":"+((boundedPrefixStep||fill.rows)?"null":Number(partitionOverhead))
+        +",\"partition_overhead_scope\":"+Quoted(boundedPrefixStep?"before_prefix_step":fill.rows?"before_base_trace_fill":outputFill.cohorts?"before_output_trace_fill":"selected_partition")
+        +",\"final_partition_overhead_fraction\":"+((boundedPrefixStep||fill.rows||outputFill.cohorts)?"null":Number(partitionOverhead))
         +",\"partition_cost_model\":\"selected plus complementary cached-work forecast\",\"partition_overhead_fraction\":"+Number(partitionOverhead)
         +",\"allowed_partition_overhead_fraction\":"+Number(overheadLimit)
         +",\"within_forecast_budget\":"+((accepted?forecast.profiled:original.profiled)&&(accepted?forecast.seconds:original.seconds)<=budget?"true":"false")

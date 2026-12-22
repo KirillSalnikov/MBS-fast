@@ -24,13 +24,14 @@ int main(int argc,char** argv){try{
     const auto base=e.base;const auto original=e.ExecutionHash();
     auto before=e.nativeSubmitted;
     std::map<int,std::vector<Job>> partial;
-    Require(!e.FillTiledPhi(partial,validation,1,2,rules,4,e.theta,[&]{return e.nativeSubmitted>before;}),
+    int tileSize=0;
+    Require(!e.FillTiledPhi(partial,validation,1,2,rules,4,e.theta,tileSize,[&]{return e.nativeSubmitted>before;}),
             "a losing replay continued");
     Require(e.nativeSubmitted==before+1 && e.phi==4 && e.base==base && e.ExecutionHash()==original
             && e.kernelTrialNonce.empty(),"stopping changed the native recipe");
     Require(e.memoryStore->List(e.root+"/kernel_trials",true).empty(),"aborted private outputs retained");
     std::map<int,std::vector<Job>> full;
-    Require(e.FillTiledPhi(full,validation,1,2,rules,4,e.theta),"unrestricted replay stopped");
+    Require(e.FillTiledPhi(full,validation,1,2,rules,4,e.theta,tileSize),"unrestricted replay stopped");
     before=e.nativeSubmitted;
     for(int rule:rules){
         e.phi=rule;

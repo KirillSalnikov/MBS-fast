@@ -24,6 +24,8 @@ def main():
     p.add_argument('--threads', type=int, default=2)
     p.add_argument('--repeats', type=int, default=3)
     p.add_argument('--tolerance', type=float, default=1e-12)
+    p.add_argument('--deep-paired', action='store_true',
+                   help='Run only the ka=200 paired 18/12 cases with 181 polar angles.')
     a = p.parse_args()
     root = a.output.resolve()
     root.mkdir(parents=True)
@@ -40,7 +42,8 @@ def main():
         common += ['--po-trace-backend', 'cpu', '--orientation-pipeline']
     env = os.environ.copy()
     env['OMP_WAIT_POLICY'] = 'PASSIVE'
-    env['MBS_HOST_MEM_BUDGET_MB'] = '2048'
+    if not a.deep_paired:
+        env['MBS_HOST_MEM_BUDGET_MB'] = '2048'
     binaries = {'before': str(a.before.resolve()), 'after': str(a.after.resolve())}
     droxtal = ['--particle', '4', '44.565', '--symmetry', '2', '6']
     column = ['--particle', '1', '398.1', '138.9', '--symmetry', '2', '6']
@@ -72,6 +75,9 @@ def main():
         errors = {}
         products = sorted(before.glob('result*.dat'))
         assert products
+        if a.deep_paired:
+            assert {f.name for f in products} == {'result.dat', 'result_depth12.dat'}
+            assert all(len(load(f)) == 181 for f in products)
         assert [f.name for f in products] == sorted(f.name for f in after.glob('result*.dat'))
         for f in products:
             errors[f.name] = difference(load(f), load(after/f.name))
@@ -85,37 +91,55 @@ def main():
                               phases={k:v['phase'] for k,v in results.items()})), flush=True)
         assert passed, record
 
-    for name, shape in [('droxtal89', droxtal), ('column398', column),
-                        ('asymmetric', asym), ('concave', concave)]:
-        for incoherent in [False, True]:
-            args = common+['--method', 'po']+shape+['--sobol-seed', '64', '23',
-                '--max-reflections', '12' if name != 'concave' else '4',
-                '--cutoff-profile', 'balanced' if incoherent else 'off']
-            if name != 'concave':
-                args += ['--paired-depth', '10', '--orientation-prefix-output', '32']
-            if incoherent:
-                args += ['--incoherent']
-            compare(name+('_incoherent' if incoherent else '_coherent'), args,
-                    ['after', 'before'] if incoherent else ['before', 'after'])
-    for cutoff in ['off', 'balanced']:
-        args = common+['--method', 'po']+droxtal+['--sobol-seed', '64', '7013',
-            '--max-reflections', '10', '--cutoff-profile', cutoff, '--absorption']
-        args[args.index('--ri')+2] = '.00042407'
-        compare('absorbing_'+cutoff, args, ['before', 'after'])
-
-    for name, shape, count in [('droxtal89', droxtal, 256), ('column398', column, 1024)]:
+    if a.deep_paired:
+        grid.write_text(''.join(f'{theta}\n' for theta in range(181)))
+        shapes = {'droxtal': ['4', '1'], 'bullet': ['2', '1.7503048374984231', '1'],
+                  'column': ['1', '1.4285714285714286', '1']}
+        for flag, value in [('--orientation-chunk', '16'), ('--phi-points', '4'), ('--sobol-offset', '0')]:
+            common[common.index(flag)+1] = value
         for repeat in range(a.repeats):
-            args = common+['--method', 'po']+shape+['--sobol-seed', str(count), '23',
-                '--max-reflections', '12', '--cutoff-profile', 'off', '--incoherent']
-            args[args.index('--theta-grid-file')+1] = str(small_grid)
-            compare('timing_'+name+'_'+str(repeat), args,
-                    ['before', 'after'] if repeat%2 == 0 else ['after', 'before'])
+            for name, shape in shapes.items():
+                args = common+['--method', 'po', '--particle']+shape+[
+                    '--k-eq', '200', '--sobol-seed', '32', '461', '--max-reflections', '18',
+                    '--paired-depth', '12', '--cutoff-profile', 'off']
+                compare(f'timing_{name}_{repeat}', args,
+                        ['before', 'after'] if repeat%2 == 0 else ['after', 'before'])
+        names = list(shapes)
+    else:
+        names = ['droxtal89', 'column398']
+        for name, shape in [('droxtal89', droxtal), ('column398', column),
+                            ('asymmetric', asym), ('concave', concave)]:
+            for incoherent in [False, True]:
+                args = common+['--method', 'po']+shape+['--sobol-seed', '64', '23',
+                    '--max-reflections', '12' if name != 'concave' else '4',
+                    '--cutoff-profile', 'balanced' if incoherent else 'off']
+                if name != 'concave':
+                    args += ['--paired-depth', '10', '--orientation-prefix-output', '32']
+                if incoherent:
+                    args += ['--incoherent']
+                compare(name+('_incoherent' if incoherent else '_coherent'), args,
+                        ['after', 'before'] if incoherent else ['before', 'after'])
+        for cutoff in ['off', 'balanced']:
+            args = common+['--method', 'po']+droxtal+['--sobol-seed', '64', '7013',
+                '--max-reflections', '10', '--cutoff-profile', cutoff, '--absorption']
+            args[args.index('--ri')+2] = '.00042407'
+            compare('absorbing_'+cutoff, args, ['before', 'after'])
+
+        for name, shape, count in [('droxtal89', droxtal, 256), ('column398', column, 1024)]:
+            for repeat in range(a.repeats):
+                args = common+['--method', 'po']+shape+['--sobol-seed', str(count), '23',
+                    '--max-reflections', '12', '--cutoff-profile', 'off', '--incoherent']
+                args[args.index('--theta-grid-file')+1] = str(small_grid)
+                compare('timing_'+name+'_'+str(repeat), args,
+                        ['before', 'after'] if repeat%2 == 0 else ['after', 'before'])
     summary = {}
-    for name in ['droxtal89', 'column398']:
+    for name in names:
         group = [r for r in records if r['case'].startswith('timing_'+name+'_')]
         if not group:
             continue
         summary[name] = {}
+        wall = {v: statistics.median(r['runs'][v]['seconds'] for r in group) for v in binaries}
+        summary[name]['wall'] = dict(wall, speedup=wall['before']/wall['after'])
         for phase in ['trace', 'trace_prepare', 'processing']:
             medians = {v: statistics.median(r['runs'][v]['phase'][phase] for r in group)
                        for v in binaries}

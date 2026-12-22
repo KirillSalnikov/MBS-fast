@@ -1,5 +1,9 @@
 #include "ScatteringConvex.h"
+#ifdef PO_INTERIOR
+#include "PoVolumeTrace.h"
+#endif
 #include "FacetRayBounds.h"
+#include "ReturnedBeams.h"
 #include <cstdlib>
 
 ScatteringConvex::ScatteringConvex(Particle *particle, Light *incidentLight,
@@ -12,6 +16,15 @@ bool ScatteringConvex::ScatterLight(double /*beta*/, double /*gamma*/,
                                     std::vector<Beam> &outBeams)
 {
     return PrepareExternalBeams(outBeams) && TraceInternalBeams(outBeams);
+}
+
+bool ScatteringConvex::ScatterLightPacked(std::vector<Beam> &external, ReturnedBeams &packed, bool useBounds)
+{
+    packed.Clear();
+    if (!PrepareExternalBeams(external)) return false;
+    // Keep shadow and first reflections at the front in their original order.
+    for (const Beam &beam : external) packed.Append(beam);
+    return TraceInternalBeams(external, &packed, useBounds);
 }
 
 bool ScatteringConvex::PrepareExternalBeams(std::vector<Beam>& outBeams)
@@ -125,13 +138,15 @@ bool ScatteringConvex::ScatterLight(double, double, const std::vector<std::vecto
     return true;
 }
 
-bool ScatteringConvex::TraceInternalBeams(std::vector<Beam> &outBeams)
+bool ScatteringConvex::TraceInternalBeams(std::vector<Beam> &outBeams, ReturnedBeams *packed, bool useBounds)
 {
+    const bool needTrackIds = NeedsTraceTrackIds();
     const char* setting=std::getenv("MBS_CONVEX_FACET_BOUNDS");
     const int faceCount=m_particle->nFacets;
     std::vector<double> storage;
     std::vector<unsigned char> eligible;
-    if(setting && std::string(setting)=="1" && faceCount>0){
+    if (setting) useBounds = std::string(setting) == "1";
+    if (useBounds && faceCount > 0) {
         storage.resize(size_t(faceCount)*10);
         eligible.resize(faceCount);
         for(int f=0;f<faceCount;++f){
@@ -156,6 +171,11 @@ bool ScatteringConvex::TraceInternalBeams(std::vector<Beam> &outBeams)
             continue;
         }
 
+#if defined(PO_INTERIOR) && !defined(PO_FRESNEL)
+        if (beam.nActs == 0 && po_volume::active())
+            po_volume::active()->add(beam, beam, m_facets[beam.lastFacetId].ex_normal,
+                                     beam.lastFacetId);
+#endif
         // A rejected facet does not produce a child. Reuse the scratch child
         // instead of constructing its Jones matrix and track id for every
         // candidate facet. SplitSecondaryBeams overwrites it on every hit.
@@ -185,18 +205,27 @@ bool ScatteringConvex::TraceInternalBeams(std::vector<Beam> &outBeams)
             }
 
             if(!eligible.empty() && !eligible[id])continue;
-            bool isIncident = SplitSecondaryBeams(beam, id, inBeam, outBeams);
+            bool isIncident = SplitSecondaryBeams(beam, id, inBeam, outBeams, packed, needTrackIds);
 
             if (!isIncident)
             {
                 continue;
             }
 
-            inBeam.id = RecomputeTrackId(beam.id, id);
             inBeam.locations = beam.locations;
             // PushBeamToTree sets child depth before checking cutoff.
+#if defined(PO_INTERIOR) && !defined(PO_FRESNEL)
+            const int before = m_treeSize;
+#endif
             if (!PushBeamToTree(inBeam, id, beam.nActs+1, Location::In))
                 return false;
+#if defined(PO_INTERIOR) && !defined(PO_FRESNEL)
+            if (po_volume::active()) {
+                const bool next = m_treeSize > before && inBeam.nActs < m_nActs;
+                po_volume::active()->add(beam, inBeam, m_facets[id].ex_normal, id,
+                                         next ? &inBeam : nullptr);
+            }
+#endif
         }
     }
 
@@ -204,7 +233,8 @@ bool ScatteringConvex::TraceInternalBeams(std::vector<Beam> &outBeams)
 }
 
 bool ScatteringConvex::SplitSecondaryBeams(Beam &incidentBeam, int facetID,
-                                           Beam &inBeam, std::vector<Beam> &outBeams)
+                                           Beam &inBeam, std::vector<Beam> &outBeams,
+                                           ReturnedBeams *packed, bool needTrackIds)
 {
     const Point3f &incidentDir = incidentBeam.direction;
 
@@ -217,27 +247,29 @@ bool ScatteringConvex::SplitSecondaryBeams(Beam &incidentBeam, int facetID,
         return false;
     }
 
-    // Most candidate facets miss the aperture. Clipping only needs a polygon;
-    // defer the optical state (Jones matrix, track id, etc.) until a hit.
-    Polygon aperture;
-    Intersect(facetID, incidentBeam, aperture);
-
-    if (aperture.nVertices < MIN_VERTEX_NUM)
-    {
-        return false;
-    }
-
-    Beam outBeam;
-    outBeam = aperture;
-
-#ifdef _DEBUG // DEB
-    auto id = RecomputeTrackId(incidentBeam.id, facetID);
-    if (id == 423)
-        int fff = 0;
+    // Clip directly into the scratch child. Splitting sets its Jones matrix
+    // and light, but AddOpticalPath accumulates, so reset the path on each hit.
+    Intersect(facetID, incidentBeam, inBeam);
+    if (inBeam.nVertices < MIN_VERTEX_NUM) return false;
+    inBeam.opticalPath = inBeam.front = 0;
+#ifdef _DEBUG
+    inBeam.pols.clear();
+    inBeam.dirs.clear();
+    inBeam.ops.clear();
 #endif
-    inBeam = outBeam;
+    // Both branches have the same track. For transparent PO without track
+    // diagnostics the scratch id stays zero throughout this orientation.
+    if (needTrackIds) inBeam.id = RecomputeTrackId(incidentBeam.id, facetID);
     splitting.ComputeSplittingParams(incidentBeam.direction, normal);
-//    ComputePolarisationParams(incidentBeam.direction, normal, incidentBeam);
+
+    const auto emit = [&](Beam &outBeam) {
+        if (needTrackIds) outBeam.id = inBeam.id;
+        outBeam.nActs = incidentBeam.nActs + 1;
+        outBeam.opticalPath += splitting.ComputeOutgoingOpticalPath(outBeam);
+        outBeam.lastFacetId = facetID;
+        if (packed) packed->Append(outBeam);
+        else outBeams.push_back(outBeam);
+    };
 
     if (!splitting.IsNormalIncidence())
     {	// regular incidence
@@ -260,32 +292,27 @@ bool ScatteringConvex::SplitSecondaryBeams(Beam &incidentBeam, int facetID,
 
         ComputePolarisationParams(incidentBeam.direction, normal, incBeam);
 
-        if (!splitting.IsCompleteReflection())
+        if (splitting.IsCompleteReflection())
         {
-            outBeam.id = RecomputeTrackId(incidentBeam.id, facetID);
-
-            splitting.ComputeRegularBeamsParams(normal, incBeam, inBeam, outBeam);
-            outBeam.nActs = incidentBeam.nActs + 1;
-            outBeam.opticalPath += splitting.ComputeOutgoingOpticalPath(outBeam); // добираем оптический путь
-            outBeam.lastFacetId = facetID;
-            outBeams.push_back(outBeam);
-        }
-        else // complete internal reflection incidence
-        {
+#ifdef PO_FRESNEL
+            if (auto* capture = po_volume::active())
+                capture->reflect(incBeam, inBeam, normal, facetID);
+#endif
             splitting.ComputeCRBeamParams(normal, incBeam, inBeam);
+            return true;
         }
+
+        Beam outBeam;
+        outBeam.SetPolygon(inBeam);
+        splitting.ComputeRegularBeamsParams(normal, incBeam, inBeam, outBeam);
+        emit(outBeam);
     }
     else
-    {	// normal incidence
+    {
+        Beam outBeam;
+        outBeam.SetPolygon(inBeam);
         splitting.ComputeNormalBeamParams(incidentBeam, inBeam, outBeam);
-
-        outBeam.nActs = incidentBeam.nActs + 1;
-        outBeam.id = RecomputeTrackId(incidentBeam.id, facetID);
-        double path = splitting.ComputeOutgoingOpticalPath(outBeam); // добираем оптический путь
-        outBeam.opticalPath += path;
-        outBeam.lastFacetId = facetID;
-        outBeams.push_back(outBeam);
+        emit(outBeam);
     }
-
     return true;
 }

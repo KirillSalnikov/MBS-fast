@@ -19,14 +19,21 @@ void AnnotatedMatrixRow(std::ostringstream& out,double theta,const char* kind,co
     out<<'\n';
 }
 void WriteOutputGuide(Engine& e,const std::string& folder,size_t fullRows,size_t directRows,size_t supportRows,bool commonPrefix){
+    const auto slopes=folder+"/matched_slope_sources.tsv";
+    const bool matched=!e.go&&Exists(slopes)&&!Read(slopes).empty();
+    const auto probes=folder+"/paired_output_checks.tsv";
+    const bool probed=!e.go&&Exists(probes)&&!Read(probes).empty();
     Atomic(folder+"/matrix_output_schema.json","{\"schema\":1,\"method\":"+Quoted(e.go?"go":"po")
         +",\"full_matrix\":\"mueller_fullauto_annotated.csv\",\"direct_matrix\":\"mueller_evaluated.dat\",\"direct_matrix_with_errors\":\"mueller_evaluated_annotated.csv\""
         +",\"full_rows\":"+Number(fullRows)+",\"direct_rows\":"+Number(directRows)+",\"support_rows\":"+Number(supportRows)
         +",\"ratio_accuracy_enabled\":"+(e.ratios?"true":"false")
         +",\"interpolation_checks_use_common_prefix\":"+(commonPrefix?"true":"false")
         +",\"interpolation_policy\":"+Quoted(POOutputInterpolationPolicy(e.go,e.coherent))
+        +SlopeSamplingField(e)+",\"matched_slope_sources\":"+(matched?"\"matched_slope_sources.tsv\"":"null")
+        +",\"paired_output_checks\":"+(probed?"\"paired_output_checks.tsv\"":"null")
         +",\"value_source\":{\"direct\":\"direct orientation average\",\"interpolated\":"
-        +Quoted(UseLinearPOInterpolation(e.go,e.coherent)?"fixed piecewise-linear interpolation of support estimates, including guard angles":"local cubic interpolation of support estimates, including guard angles")
+        +Quoted(UseLinearPOInterpolation(e.go,e.coherent)?"fixed piecewise-linear interpolation of support estimates, including guard angles":
+            (matched?"local cubic interpolation with shared-prefix slope corrections, including guard angles":"local cubic interpolation of support estimates, including guard angles"))
         +",\"direct_bin\":\"GO finite solid-angle bin density; poles are separate\"}"
         +",\"point_type\":{\"support\":\"PO interpolation anchor\",\"guard\":\"PO angle with a separate direct interpolation check\",\"interpolated\":\"no direct calculation in this production estimator; may have been evaluated in a pilot or earlier round\",\"finite_bin\":\"GO direct bin, no interpolation\"}"
         +",\"errors\":\"Dimensionless, multiply by 100 for percent of M11 or percentage points of Mij/M11. Statistical columns are pointwise 95% half-width estimates, not bounds on physical error. Empty fields mean not provided or not checked, never zero error.\""
@@ -48,7 +55,8 @@ void WritePOOutputAnnotations(Engine& e,const std::string& folder,const std::vec
         const char* kind=support?"support":(hasDirect?"guard":"interpolated");
         const auto residual=ResidualAt(e,interp,ids,q);
         double maximum=0;for(int j=0;j<16;++j){maximum=std::max(maximum,residual.matrix[j]);if(e.ratios&&j)maximum=std::max(maximum,residual.ratio[j]);}
-        const char* check=support?"support_zero":(hasDirect?(commonPrefix?"common_prefix_guard95":"paired_guard95"):"unmeasured_allowance");
+        const char* check=support?"support_zero":(hasDirect?(commonPrefix?"common_prefix_guard95":"paired_guard95"):
+            (residual.outputOnly?"paired_output_probe95":"unmeasured_allowance"));
         AnnotatedMatrixRow(full,e.theta[q],kind,support?"direct":"interpolated",support,hasDirect,check,
             output,q,true,e.ratios,maximum,MetricTotal(e,BudgetMetric(e,output,q,residual),residual));
         if(hasDirect){

@@ -31,6 +31,7 @@
 #include <omp.h>
 #endif
 
+#include "ConfiguredParticle.h"
 #include "HexagonalAggregate.h"
 #include "ConcaveHexagonal.h"
 #include "CertainAggregate.h"
@@ -292,173 +293,6 @@ void ApplyTraceCutoffOptions(const ArgPP &args, Scattering *scattering,
         scattering->m_tracePrefilterStats = true;
 }
 
-enum class ParticleType : int
-{
-    Hexagonal = 1,
-    Bullet = 2,
-    BulletRosette = 3,
-    Droxtal = 4,
-    ConcaveHexagonal = 10,
-    TiltedHexagonal = 11,
-    HexagonalAggregate = 12,
-    CertainAggregate = 999
-};
-
-
-static std::unique_ptr<Particle> CreateConfiguredParticle(const ArgPP& args,
-        const ::complex& refrIndex,double wave,std::string& additionalSummary)
-{
-    Particle *particle = nullptr;
-    std::unique_ptr<Particle> particleOwner;
-
-
-    additionalSummary += "Particle: ";
-
-    if (args.IsCatched("pf"))
-    {
-        std::string filename = args.GetStringValue("pf", 0);
-        particleOwner.reset(new Particle());
-        particle = particleOwner.get();
-        particle->SetFromFile(filename);
-        particle->SetRefractiveIndex(refrIndex);
-
-        double origDMax = particle->MaximalDimention();
-        additionalSummary += "from file: " + filename + "\n";
-        additionalSummary += "\tOriginal Dmax: " + std::to_string(origDMax);
-
-        if (args.IsCatched("rs"))
-        {
-//            std::string dimension = args.GetStringValue("resize", 0);
-            double newSize = args.GetDoubleValue("rs", 0);
-
-//            if (dimension == "d")
-//            {
-                particle->Resize(newSize);
-//            }
-//            else if (dimension == "v")
-//            {
-//                double oldV = particle->Volume();
-//                double ratio = newSize/oldV;
-//                ratio = pow(ratio, 1.0/3);
-//                particle->Scale(ratio);
-//            }
-        }
-
-        double newDMax = particle->MaximalDimention();
-        additionalSummary += ", new Dmax: " + std::to_string(newDMax)
-                + ", resize factor: " + std::to_string(newDMax/origDMax) + '\n';
-    }
-    else
-    {
-        ParticleType type = (ParticleType)args.GetIntValue("p", 0);
-        double height;
-        double diameter;
-
-        double sup;
-        int num;
-
-        switch (type)
-        {
-        case ParticleType::Hexagonal:
-            height = args.GetDoubleValue("p", 1);
-            diameter = args.GetDoubleValue("p", 2);
-            particleOwner.reset(new Hexagonal(refrIndex, diameter, height));
-            particle = particleOwner.get();
-            break;
-        case ParticleType::Bullet:
-            height = args.GetDoubleValue("p", 1);
-            diameter = args.GetDoubleValue("p", 2);
-            sup = (diameter*sqrt(3)*tan(DegToRad(62)))/4;
-            particleOwner.reset(new Bullet(refrIndex, diameter, height, sup));
-            particle = particleOwner.get();
-            break;
-        case ParticleType::BulletRosette:
-            height = args.GetDoubleValue("p", 1);
-            diameter = args.GetDoubleValue("p", 2);
-            sup = (args.GetArgNumber("p") == 4)
-                    ? args.GetDoubleValue("p", 3)
-                    : diameter*sqrt(3)*tan(DegToRad(62))/4;
-            particleOwner.reset(new BulletRosette(refrIndex, diameter, height, sup, args.IsCatched("rosette_joined")));
-            particle = particleOwner.get();
-            break;
-        case ParticleType::Droxtal:
-            sup = args.GetDoubleValue(
-                "p", args.GetArgNumber("p") == 2 ? 1 : 3);
-            particleOwner.reset(new Droxtal(
-                refrIndex, DegToRad(32.35), DegToRad(71.81), sup));
-            particle = particleOwner.get();
-            break;
-//		case ParticleType::TiltedHexagonal:
-//			sup = parser.argToValue<double>(vec[3]);
-//			particle = new TiltedHexagonal(r, hh, ri, sup);
-//			break;
-        case ParticleType::ConcaveHexagonal:
-            height = args.GetDoubleValue("p", 1);
-            diameter = args.GetDoubleValue("p", 2);
-            sup = args.GetDoubleValue("p", 3);
-            particleOwner.reset(new ConcaveHexagonal(
-                refrIndex, diameter, height, sup));
-            particle = particleOwner.get();
-            break;
-        case ParticleType::HexagonalAggregate:
-            height = args.GetDoubleValue("p", 1);
-            diameter = args.GetDoubleValue("p", 2);
-            num = args.GetIntValue("p", 3);
-            particleOwner.reset(new HexagonalAggregate(
-                refrIndex, diameter, height, num));
-            particle = particleOwner.get();
-            break;
-        case ParticleType::CertainAggregate:
-            sup = args.GetDoubleValue("p", 1);
-            particleOwner.reset(new CertainAggregate(refrIndex, sup));
-            particle = particleOwner.get();
-            break;
-        default:
-            assert(false && "ERROR! Incorrect type of particle.");
-            break;
-        }
-    }
-
-    if (args.IsCatched("k_eq"))
-    {
-        double targetKEq = args.GetDoubleValue("k_eq", 0);
-        if (targetKEq <= 0)
-        {
-            std::cerr << "ERROR: --k_eq must be positive." << std::endl;
-            throw std::runtime_error("cannot apply --k-eq to this particle");
-        }
-        if (wave <= 0)
-        {
-            std::cerr << "ERROR: --k_eq requires positive wavelength (-w)." << std::endl;
-            throw std::runtime_error("cannot apply --k-eq to this particle");
-        }
-
-        double currentVolume = particle->Volume();
-        double currentReq = (currentVolume > 0)
-            ? pow(3.0 * currentVolume / (4.0 * M_PI), 1.0 / 3.0)
-            : 0.0;
-        if (currentReq <= DBL_EPSILON)
-        {
-            std::cerr << "ERROR: cannot apply --k_eq because current equivalent radius is zero.\n"
-                      << "  Fix: use a closed particle with nonzero volume, or remove --k-eq."
-                      << std::endl;
-            throw std::runtime_error("cannot apply --k-eq to this particle");
-        }
-
-        double targetReq = targetKEq * wave / (2.0 * M_PI);
-        double ratio = targetReq / currentReq;
-        double oldDMax = particle->MaximalDimention();
-        particle->Resize(oldDMax * ratio);
-        additionalSummary += "\tResized by k_eq: target " + std::to_string(targetKEq)
-                + ", old r_eq: " + std::to_string(currentReq)
-                + ", new Dmax: " + std::to_string(particle->MaximalDimention())
-                + ", resize factor: " + std::to_string(ratio) + "\n";
-    }
-
-    return particleOwner;
-}
-
-
 static bool persistentWorker = false;
 
 static int FinishWithCode(int code)
@@ -537,6 +371,9 @@ void PrintVersion()
     // Fused vertex-phase arithmetic (docs/DS_FUSED_PHASE.md); a distinct
     // token keeps it from being bridged to checkpoints of the previous kernel.
     std::cout << " vertex-phase-fused";
+#ifdef MBS_GPU_PO_CONTOUR
+    std::cout << " aperture-contour-v1";
+#endif
 #endif
 #elif defined(MBS_GPU_PHASE_FP32)
     std::cout << " phase-build-mixed phase-trig-fp32";
@@ -4057,7 +3894,54 @@ static int RunWorkerService(int fd,const char* executable) {
     }
     close(fd);persistentWorker=false;return FinishWithCode(0);
 }
+// A T-matrix has its own grid and output contract. Dispatch before MPI,
+// FullAuto configuration and CUDA initialization. Keep the caller's working
+// directory for relative output paths and never pass arguments to a shell.
+static int RunTMatrix(int argc, const char* argv[]) {
+    for (const char* key : {"OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "MV2_COMM_WORLD_SIZE"}) {
+        const char* value = std::getenv(key);
+        if (value && std::atoi(value) > 1) {
+            std::cerr << "--tmatrix needs a single process. Use --threads for OpenMP.\n";
+            return 2;
+        }
+    }
+    char executable[4096];
+    const ssize_t len = readlink("/proc/self/exe", executable, sizeof(executable));
+    std::string path = len > 0 && len < ssize_t(sizeof(executable))
+        ? std::string(executable, len) : std::string(argv[0]);
+    std::string script;
+    for (int level = 0; level < 3; ++level) {
+        const size_t slash = path.rfind('/');
+        if (slash == std::string::npos) break;
+        path.resize(slash);
+        const std::string candidate = path + "/experiments/po_tmatrix/cli.py";
+        if (access(candidate.c_str(), R_OK) == 0) {
+            script = candidate;
+            break;
+        }
+    }
+    if (script.empty()) {
+        std::cerr << "Missing experiments/po_tmatrix/cli.py. Run the binary from its MBS-fast build tree.\n";
+        return 2;
+    }
+    std::vector<std::string> args{"python3", script};
+#ifdef USE_CUDA
+    args.push_back("cuda");
+#else
+    args.push_back("cpu");
+#endif
+    for (int i = 2; i < argc; ++i) args.emplace_back(argv[i]);
+    std::vector<char*> command;
+    for (auto& arg : args) command.push_back(const_cast<char*>(arg.c_str()));
+    command.push_back(nullptr);
+    execvp(command.front(), command.data());
+    std::cerr << "Could not start python3 for --tmatrix: " << std::strerror(errno) << "\n";
+    return 127;
+}
+
 int main(int argc,const char* argv[]) {
+    if (argc >= 2 && std::string(argv[1]) == "--tmatrix")
+        return RunTMatrix(argc, argv);
     if(argc==3&&std::string(argv[1])=="--fullauto-worker-server") {
         char* end=nullptr;long fd=std::strtol(argv[2],&end,10);
         if(!end||*end||fd<3||fd>1048576)return 125;
