@@ -73,6 +73,15 @@ out.mkdir()
     def run_op(self, op):
         return handle(self.root, self.host, op, self.jobs, ctl=self.ctl)
 
+    def test_checkpoint_retention_reaches_the_native_job(self):
+        params=dict(shape='bullet',size_um=5)
+        plain=dispatch._record(self.host,'lan_smoke',params)
+        opt=dispatch._record(self.host,'lan_smoke',dict(params,delete_checkpoint=True))
+        self.assertNotIn('--fullauto-delete-checkpoint',plain['arguments'])
+        self.assertEqual(opt['arguments'].count('--fullauto-delete-checkpoint'),1)
+        self.assertNotEqual(plain['lan_request_sha256'],opt['lan_request_sha256'])
+        self.assertNotIn('lan_refinement',opt)
+
     def test_depth_build_uses_admitted_gpu_and_verified_binary(self):
         import refine_worker
         config=json.loads((self.root/'config.json').read_text())

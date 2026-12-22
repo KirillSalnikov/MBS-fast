@@ -100,6 +100,8 @@ def checked_command(original,edited,start,adda):
         if not good:
             raise ValueError('Проверьте значение '+key)
     if not adda:
+        if '--fullauto-delete-checkpoint' in after and '--fullauto-checkpoint-seconds' not in after:
+            raise ValueError('Для удаления после сходимости нужен интервал сохранения чекпоинта.')
         start_depth=int(after.get('--fullauto-depth-start',['6'])[0])
         if '--fullauto-depth-max' not in after:
             raise ValueError('Сохраните верхний предел поиска FullAuto.')
@@ -145,6 +147,8 @@ def prepare(body,p,host,sample,geom,output,edited):
     method=mode(body)
     node=SERVERS[host]
     cuda=method=='cuda'
+    if method=='adda' and p.get('delete_checkpoint'):
+        raise ValueError('Управление чекпоинтами FullAuto доступно только для ФО и ГО.')
     if method=='go':
         if p.get('tolerance_percent') in ('',None):
             p['tolerance_percent']=3
@@ -195,11 +199,16 @@ def prepare(body,p,host,sample,geom,output,edited):
         run['argv']=checked_command(cmd,edited,len(prefix),True)
     else:
         if method=='go':
+            interval=get('fullauto-checkpoint-seconds')[0]
             args[1]='go'
             # Keep FullAuto depth search and validation when removing PO-only options.
             auto=[token for i,key in enumerate(args) if key.startswith(('--fullauto-depth-','--fullauto-final-'))
                   or key=='--fullauto-physics-audit' for token in args[i:i+2]]
             args=args[:args.index('--fullauto')+2]+auto
+            # GO formerly kept no periodic snapshots. Preserve that default,
+            # but enable recovery while an opted-in job is still unfinished.
+            if p.get('delete_checkpoint'):
+                args+=['--fullauto-checkpoint-seconds',interval,'--fullauto-delete-checkpoint']
             intervals,control=go_grid(body)
             run.update(go_control=control,go_intervals=intervals)
             args+=['--scattering-grid','0','180','1',str(intervals),'--convergence-passes','2']

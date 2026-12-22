@@ -54,6 +54,48 @@ class CalculationTests(unittest.TestCase):
         cmd=calculation.prepare(body,p,'cpu',{'threads':4},'geom','out',edited)
         return cmd,p['_direct']
 
+    def test_delete_checkpoint_is_an_explicit_plan_option(self):
+        flag='--fullauto-delete-checkpoint'
+        interval='--fullauto-checkpoint-seconds'
+        for method,backend in (('po','cuda'),('po','cpu'),('go','cpu')):
+            def command(opt=None,edited=None):
+                p=dict(shape='bullet',size_um=.1)
+                if opt is not None:
+                    p['delete_checkpoint']=opt
+                return calculation.prepare(dict(method=method,backend=backend),p,
+                    'gpu' if backend=='cuda' else 'cpu',{'threads':4},'geom','out',edited)
+            with self.subTest(method=method,backend=backend):
+                default=command()
+                self.assertEqual(default,command(False))
+                self.assertNotIn(flag,default)
+                selected=shlex.split(command(True))
+                self.assertEqual(selected.count(flag),1)
+                self.assertEqual(selected[selected.index(interval)+1],'300')
+                self.assertEqual(selected.count(interval),1)
+                self.assertEqual(interval in shlex.split(default),method=='po')
+                for bad in ('false','true',1,0,[],{}):
+                    with self.assertRaises(ValueError):
+                        command(bad)
+                with self.assertRaises(ValueError):
+                    command(False,default+' '+flag)
+                with self.assertRaises(ValueError):
+                    command(True,command(True).replace(flag,''))
+                with self.assertRaises(ValueError):
+                    command(True,command(True).replace(interval+' 300',''))
+        with self.assertRaisesRegex(ValueError,'чекпоинт'):
+            calculation.prepare(dict(method='adda',backend='cpu'),dict(delete_checkpoint=True),
+                                'cpu',{'threads':4},'geom','out',None)
+
+    def test_refinements_do_not_inherit_cleanup(self):
+        from refine_worker import refinement_plan
+        info=dict(argv=['--output','old','--fullauto','0.04','--fullauto-delete-checkpoint'],
+                  available=True,selected=dict(automatic_depth=True,final_checks=True),
+                  support={'fullauto-refine-window':True,'fullauto-depth-start':True,'fullauto-initial':False},
+                  kind='disk',root='old',output='old',percent=4)
+        for percent in (2,5):
+            self.assertNotIn('--fullauto-delete-checkpoint',refinement_plan(info,percent,(0,180))['args'])
+        self.assertIn('--fullauto-delete-checkpoint',info['argv'])
+
     def test_automatic_depth(self):
         for mode in ('go','po','cuda'):
             def make(edit=None,**advanced):

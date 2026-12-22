@@ -576,6 +576,9 @@ def detail(root, host, job_id, publication_path, archived=None):
     if output is None or any(k != job_id and z.get('output') == str(output) for k, z in jobs.items()):
         return result
     result['origin_directory'] = str(output)
+    storage = obj(output / 'fullauto_storage.json')
+    if isinstance(storage, dict) and storage.get('delete_checkpoint_on_success') is True:
+        result['checkpoint_cleanup'] = 'retired' if storage.get('checkpoint_retired') is True else 'requested'
     journal = output / 'fullauto_history.jsonl'
     if safe_file(journal):
         result['log_paths'].append(str(journal))

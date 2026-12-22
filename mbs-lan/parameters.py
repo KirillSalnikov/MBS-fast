@@ -407,7 +407,9 @@ def build_arguments(params, *, backend="cuda", geometry_file=None, host=None):
     if not isinstance(name, str) or name not in SHAPE_BY_NAME:
         raise ValueError("Неизвестная форма частицы")
     fields = FIELDS + SHAPE_BY_NAME[name]["fields"]
-    keys = {f["key"] for f in fields} | {"shape", "advanced"}
+    keys = {f["key"] for f in fields} | {"shape", "advanced", "delete_checkpoint"}
+    if type(params.get("delete_checkpoint", False)) is not bool:
+        raise ValueError("Для удаления чекпоинта укажите логическое значение.")
     if name == "uploaded":
         keys.update(("particle_id","particle_name"))
     if params.keys() - keys:
@@ -456,6 +458,8 @@ def build_arguments(params, *, backend="cuda", geometry_file=None, host=None):
         args.extend(["--" + key, _fmt(value)])
     if backend == "cuda":
         args.append("--orientation-pipeline")
+    if params.get("delete_checkpoint"):
+        args.append("--fullauto-delete-checkpoint")
     return args + ["--close"]
 
 
@@ -528,6 +532,7 @@ _CLI_REFERENCE = [
     ('fullauto-layout', ('--fullauto_layout',), 'MODE', 'Output', 'Result directory layout: legacy (default) or compact. Compact places controller state in work/ and publishes config.json, status.json and atomic latest -> results/. Use a new directory; same command resumes it.', False, 'controller'),
     ('fullauto-storage', ('--fullauto_storage',), 'MODE', 'Output', 'Fullauto working storage: memory (default for new runs) or legacy (durable per-block files). Existing legacy outputs automatically retain legacy storage; conversion requires a new output directory.', False, 'controller'),
     ('fullauto-checkpoint-seconds', ('--fullauto_checkpoint_seconds',), 'SECONDS', 'Output', 'Fullauto memory-mode recovery snapshot interval, nonnegative integer. Default 0 disables recovery snapshots; --checkpoint supplies 300 unless this interval is explicit.', False, 'controller'),
+    ('fullauto-delete-checkpoint', ('--fullauto_delete_checkpoint',), '', 'Output', 'После сходимости и проверки итоговых файлов удалить чекпоинт этого расчёта. При прерывании или недостигнутом допуске он сохраняется.', False, 'controller'),
     ('fullauto-memory-mib', ('--fullauto_memory_mib',), 'MIB', 'Output', 'Positive RAM budget for fullauto working-file storage, default 512 MiB per controller. Overflow uses temporary block storage; this is not a recovery checkpoint or the total process RAM limit.', False, 'controller'),
     ('go-fullauto-worker', ('--go_fullauto_worker',), '', 'Output', 'Internal GO controller product: full-precision finite bins and separate full Mueller delta matrices.', True, 'unsupported'),
     ('fullauto-initial-model', ('--fullauto_initial_model',), 'MODE', 'Orientation', 'Automatic initial budget: empirical (default, completed-data size model) or xi (legacy fine beta/gamma proxy). Explicit fullauto-initial wins.', False, 'controller'),

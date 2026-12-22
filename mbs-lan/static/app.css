@@ -236,3 +236,10 @@ aside{overflow-y:auto}
 .roundChanges button.secondary{padding:6px 9px;margin:0;font:inherit;width:auto;white-space:normal;min-height:0;background:#fff}
 .roundChanges button b{margin-left:4px}
 .roundChanges button.secondary[aria-pressed=true]{background:#354a85;color:white}
+
+/* An explicit choice for this launch only. */
+#mbsFields .checkpoint-policy{display:grid;grid-template-columns:1.15rem minmax(0,1fr);align-items:start;gap:.24rem .7rem;margin:1rem 0 .45rem;padding:.85rem 1rem;border:1px solid #dfe4ed;border-radius:.65rem;cursor:pointer;background:#f8f9fc;color:#28334c;font-size:.94rem;line-height:1.45;font-weight:600}
+#mbsFields .checkpoint-policy input{width:1.1rem;height:1.1rem;min-height:0;margin:.12rem 0 0;padding:0;accent-color:#5b49bd;cursor:pointer}
+#mbsFields .checkpoint-policy small{grid-column:2;font-weight:400;font-size:.85rem;color:#505d74;line-height:1.5}
+#mbsFields .checkpoint-policy:has(:checked){background:#f5f3ff;border-color:#a399df}
+#mbsFields .checkpoint-policy:focus-within{outline:2px solid #6959c7;outline-offset:2px}

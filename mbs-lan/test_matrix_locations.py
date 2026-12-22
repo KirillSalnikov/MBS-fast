@@ -13,6 +13,20 @@ from log_remote import attempt_log
 
 
 class TransferTest(unittest.TestCase):
+    def test_cleanup_state_comes_from_a_published_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            output = root/'results'/'job'
+            output.mkdir(parents=True)
+            (root/'config.json').write_text(json.dumps(dict(host='dst',campaign_root=str(root))))
+            (root/'jobs.json').write_text(json.dumps(dict(jobs=[dict(id='job')])))
+            (root/'status.json').write_text(json.dumps(dict(jobs=dict(job=dict(output=str(output),state='converged')))))
+            self.assertNotIn('checkpoint_cleanup',detail(root,'dst','job',None))
+            for retired,state in ((False,'requested'),(True,'retired')):
+                (output/'fullauto_storage.json').write_text(json.dumps(dict(
+                    delete_checkpoint_on_success=True,checkpoint_retired=retired)))
+                self.assertEqual(detail(root,'dst','job',None)['checkpoint_cleanup'],state)
+
     def test_exact_attempt_only_no_unpinned_lookup(self):
         entry = dict(host='dst', id='job', output='/new/results/job', previous='/old/job', matrix='/new/results/job/mueller_fullauto.dat')
         registry = {'a':entry}

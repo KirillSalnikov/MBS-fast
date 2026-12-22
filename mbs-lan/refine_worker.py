@@ -110,6 +110,9 @@ def refinement_plan(info, percent, angles):
             a.extend(['--fullauto-depth-start',str(depth)])
         output=next(k for k in ('--output','-o') if k in a)
         a[a.index(output)+1]='@new_output'
+    # A new refinement must not inherit permission to delete its own
+    # checkpoint from an earlier run. A resume of the same job is separate.
+    a=[arg for arg in a if arg not in ('--fullauto-delete-checkpoint','--fullauto_delete_checkpoint')]
     return dict(mode='window' if window else 'fresh',args=a,percent=p,angles=limits)
 
 

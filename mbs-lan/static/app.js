@@ -146,6 +146,8 @@ function refreshMethod(){
  $('addaControls').hidden=!adda;$('dpl').disabled=!adda;$('averaging').disabled=!adda;
  $('jmax').disabled=!adda||$('averaging').value!=='avg';
  $('mbsFields').hidden=adda;$('mbsFlags').hidden=adda;
+ $('deleteCheckpoint').disabled=adda;
+ if(adda)$('deleteCheckpoint').checked=false;
  for(const id of ['calculationAngles','poAdvanced','budget'])$(id).hidden=!po;
  for(const el of document.querySelectorAll('#mbsFields [data-group],#angleFields [data-group]')){
    if(el===direct||el===fraction){
@@ -181,6 +183,7 @@ if(p.advanced['fullauto-depth-percent']===25)delete p.advanced['fullauto-depth-p
 if(p.shape==='uploaded' && uploadedFile){p.particle_id=uploadedFile.id;p.particle_name=uploadedFile.name}
 const selected=[...$('hostpick').querySelectorAll(':checked')].map(x=>x.value);
 const mode=$('method').value;
+if(mode!=='adda'&&$('deleteCheckpoint').checked)p.delete_checkpoint=true;
 const go=mode==='go'?{go_control:$('goControl').value,go_step:readGoStep(),go_min:Number($('goMin').value),go_max:Number($('goMax').value)}:{};
 return {...go,method:mode==='cuda'?'po':mode,backend:mode==='cuda'?'cuda':'cpu',threads_by_host:Object.fromEntries([...document.querySelectorAll('#execution [data-threads-host]:enabled')].map(el=>[el.dataset.threadsHost,Number(el.value)])),dpl:Number($('dpl').value),jmax:Number($('jmax').value),average:$('averaging').value==='avg',priority:$('priority').value,output_parents:Object.fromEntries(selected.map(h=>[h,$('path-'+h).value.trim()||$('path-'+h).placeholder])),name:$('batchname').value.trim(),params:p,hosts:selected,...dimensionBody()}}
 let planRows=[], approvedPlan=null, planVersion=0, submitting=false;
@@ -213,6 +216,9 @@ function showPlan(rows){
  $('planTitle').textContent='План запуска · '+rows.length;
  $('planStatus').textContent=!rows.length?'План пуст. Укажите размеры для расчёта.':
   approvedPlan?'Проверьте состав плана перед созданием очереди.':'Проверяем распределение по серверам…';
+ if(approvedPlan&&rows.some(r=>r.params.delete_checkpoint)){
+  $('planStatus').textContent+=' После сходимости чекпоинты этих задач будут удалены. Итоговые файлы сохранятся.';
+ }
  $('planItems').innerHTML=rows.map(r=>{
   const size=esc(r.geometry_label);
   const spec=r.params._direct;
@@ -234,7 +240,7 @@ $('plan').addEventListener('click',guarded(async event=>{
 function plannedBody(){const body=formBody();const ser=JSON.stringify(body);if(lastBody!==ser||!requestId){requestId='xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,c=>{const v=crypto.getRandomValues(new Uint8Array(1))[0]&15;return(c==='x'?v:(v&3)|8).toString(16)});lastBody=ser;approvedPlan=null}
 return {...body,request_id:requestId}}
 async function launch(body){
-try{const r=await api('submit',body);invalidatePlan();lastBody='';$('qsearch').value=r.batch;$('qstate').value='';location.hash='queue';await queues();notice('Очередь сохранена. Состояние передачи видно у каждой задачи.')}catch(e){if(e.status===403){setAdmin(false);openLogin()}throw e}}
+try{const r=await api('submit',body);$('deleteCheckpoint').checked=false;invalidatePlan();lastBody='';$('qsearch').value=r.batch;$('qstate').value='';location.hash='queue';await queues();notice('Очередь сохранена. Состояние передачи видно у каждой задачи.')}catch(e){if(e.status===403){setAdmin(false);openLogin()}throw e}}
 function matches(j,q){const normalize=s=>s.toLowerCase().replace(/(\d),(?=\d)/g,'$1.');return normalize([j.id,j.method,j.particle_name,j.host,j.shape,j.size,j.geometry_label,j.wave,j.batch,j.batch_id,j.planned_revision,j.revision,j.transfer_from,j.transfer_to,shapes[j.shape]].join(' ')).includes(normalize(q))}
 states.awaiting_checkpoint='Ожидает переноса чекпоинта';
 const waitStates=['pending','waiting','submitted','queued','unavailable','awaiting_checkpoint'];
