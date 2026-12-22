@@ -13,7 +13,7 @@ void ConfigureMemoryStorage(){
     Require(!(marked&&!memoryMode),"a memory calculation cannot resume through legacy storage");
     Require(!(memoryMode&&legacy),"memory storage requires a new output directory; existing legacy checkpoints are preserved");
     Require(!(memoryMode&&refinementWindow),"memory refinement import is not supported; use legacy storage for an existing refinement window");
-    if(!memoryMode){Require(!args.IsCatched("fullauto_checkpoint_seconds")&&!args.IsCatched("fullauto_memory_mib"),"memory checkpoint/budget options cannot apply to an existing legacy output");return;}
+    if(!memoryMode){Require(!args.IsCatched("fullauto_delete_checkpoint")&&!args.IsCatched("fullauto_checkpoint_seconds")&&!args.IsCatched("fullauto_memory_mib"),"memory checkpoint/budget options cannot apply to an existing legacy output");return;}
     btrfsOutput=FullAutoMemoryStore::BtrfsOutput(root);
     WorkerMemoryStage::CleanupDeadWorkers(root);
     CleanupMemoryAbandonedPublications();
@@ -25,10 +25,10 @@ void ConfigureMemoryStorage(){
     const size_t storeBytes=size_t(mib)*1024*1024;
     // Move a large path catalogue out before it crowds hot matrix payloads out.
     // This is a split of the existing limit, not additional RAM.
-    // controller.lock is held for this engine's entire lifetime. Only the
-    // append-only V2 snapshot can back the working set on local ext filesystems.
+    // controller.lock is held throughout the run. Committed compressed frames
+    // are immutable and can serve reads directly on both ext4 and Btrfs.
     memoryStore.reset(new FullAutoMemoryStore::Store(root,storeBytes,root,storeBytes>=16*1024*1024?storeBytes/4:0,
-                       checkpointInterval>0&&FullAutoMemoryStore::ExtOutput(root)));
+                       checkpointInterval>0));
     if(relocation.Active())memoryStore->RelocateFrom(relocation.sourceRoot);
     std::vector<std::pair<std::string,std::string>> ownedInputs;
     if(!marked){for(const auto& arg:base)if(memoryStore->Owns(arg)){
@@ -51,12 +51,15 @@ void ConfigureMemoryStorage(){
     memoryCheckpointAt=Seconds();
     Record(root+"/fullauto_storage.json",MemoryStorageReport());
 }
+bool checkpointRetired=false;
 std::string MemoryStorageReport()const{
     if(!memoryMode)return "{\"storage\":\"legacy\"}";
     const auto s=memoryStore->Stats();
     return "{\"storage\":\"memory\",\"schema\":1,\"checkpoint_interval_seconds\":"+Number(checkpointInterval)
         +",\"observation_interval_seconds\":"+Number(btrfsOutput?10:2)
-        +",\"resume_enabled\":"+(checkpointInterval>0?"true":"false")+",\"memory_limit_bytes\":"+Number(s.limitBytes)
+        +",\"delete_checkpoint_on_success\":"+(args.IsCatched("fullauto_delete_checkpoint")?"true":"false")
+        +",\"checkpoint_retired\":"+(checkpointRetired?"true":"false")
+        +",\"resume_enabled\":"+(checkpointInterval>0&&!checkpointRetired?"true":"false")+",\"memory_limit_bytes\":"+Number(s.limitBytes)
         +",\"metadata_catalog_trigger_bytes\":"+Number(s.metadataLimitBytes)
         +",\"resident_bytes\":"+Number(s.residentBytes)+",\"metadata_bytes\":"+Number(s.metadataBytes)
         +",\"spill_bytes\":"+Number(s.spillBytes)+",\"spill_read_bytes\":"+Number(s.spillReadBytes)
@@ -152,18 +155,23 @@ void CleanupMemoryAbandonedPublications(){
         WorkerMemoryStage::RemoveTree(path);if(lstat(path.c_str(),&st)!=0&&errno==ENOENT)++memoryAbandonedTemps;
     }closedir(directory);
 }
-std::string PublishMemoryMatrixGeneration(const std::string& source){
+std::string PublishMemoryMatrixGeneration(const std::string& reference){
+    // Historical snapshot pointers keep the old host path. Derive member
+    // names in exactly the same namespace as the values returned by List.
+    const auto source=memoryStore->ResolvePath(reference),prefix=source+"/";
     std::vector<std::string> files;std::ostringstream manifest;
     manifest<<"mbs_public_matrix_v1\n";
     for(const auto& path:memoryStore->List(source,true))if(!memoryStore->IsDirectory(path)){
-        files.push_back(path);manifest<<path.substr(source.size()+1)<<'\t'<<FileHash(path)<<'\n';}
+        Require(path.size()>prefix.size()&&path.compare(0,prefix.size(),prefix)==0,
+                "public snapshot member outside source directory: "+path);
+        files.push_back(path.substr(prefix.size()));manifest<<files.back()<<'\t'<<FileHash(path)<<'\n';}
     Require(!files.empty(),"empty public matrix generation");
     const auto parent=root+"/public_snapshots",destination=parent+"/"+Hash(manifest.str());
     if(memoryPublishedGenerations.count(destination))return destination;
     bool present=false;{PhysicalStorageScope disk;Directory(parent);present=Exists(destination);
         if(present){Require(Read(destination+"/.mbs-public-v1")==manifest.str(),"public matrix generation manifest changed");
-            for(const auto& path:files){const auto published=destination+path.substr(source.size());
-                Require(FileHash(published)==Hash(memoryStore->Read(path)),"public matrix generation payload changed");}}
+            for(const auto& member:files){const auto published=destination+"/"+member;
+                Require(FileHash(published)==Hash(memoryStore->Read(prefix+member)),"public matrix generation payload changed");}}
     }
     if(!present){
         const auto pattern=parent+"/.pending-"+Number(getpid())+"-XXXXXX";
@@ -175,7 +183,7 @@ std::string PublishMemoryMatrixGeneration(const std::string& source){
             // This directory is private until its final rename. Queue all writes
             // before the durability barrier so small members can share journal IO.
             std::set<std::string> directories;
-            for(const auto& path:files){const auto bytes=Read(path),target=stage+path.substr(source.size());
+            for(const auto& member:files){const auto bytes=Read(prefix+member),target=stage+"/"+member;
                 {PhysicalStorageScope disk;
                     auto folder=target.substr(0,target.find_last_of('/'));
                     Directory(folder);
@@ -188,7 +196,7 @@ std::string PublishMemoryMatrixGeneration(const std::string& source){
                 MBS_MEMORY_PUBLICATION_EVENT("member",target);
             }
             {PhysicalStorageScope disk;
-                for(const auto& path:files)AtomicFileBatch::FlushPath(stage+path.substr(source.size()),false);
+                for(const auto& member:files)AtomicFileBatch::FlushPath(stage+"/"+member,false);
                 for(auto dir=directories.rbegin();dir!=directories.rend();++dir)AtomicFileBatch::FlushPath(*dir,true);
                 Atomic(stage+"/.mbs-public-v1",manifest.str());
                 AtomicFileBatch::FlushPath(stage,true);
@@ -306,22 +314,93 @@ void MaybeMemoryCheckpoint(bool force=false){
     // completion marker and will be recomputed after a restart.
     if(activeAtomicFileBatch)return;
     const double checkpointStarted=Seconds();
-    const auto cost=memoryStore->SnapshotIncremental(root+"/fullauto_checkpoint.bin",signature+"\n");
+    const auto file=root+"/fullauto_checkpoint.bin";
+    const auto cost=FullAutoCheckpointCodec::Library().Available()
+        ?memoryStore->SnapshotPacked(file,signature+"\n")
+        :memoryStore->SnapshotIncremental(file,signature+"\n");
     memoryCheckpointAt=Seconds();
-    if(cost.written==0)return;
+    if(cost.written==0){
+        // A request can arrive immediately after the previous commit.
+        // Honour it without forcing another write of the same generation.
+        if(yield){ExportMemoryPublic(true);throw CheckpointYield{};}
+        return;
+    }
     ++memoryCheckpoints;
-    Log("memory_checkpoint_timing","{\"seconds\":"+Number(memoryCheckpointAt-checkpointStarted)+",\"written_bytes\":"+Number(cost.written)+",\"reused_payload_bytes\":"+Number(cost.reused)+",\"reflink_bytes\":"+Number(cost.cloned)+",\"compaction_deferred_reason\":"+(cost.deferredReason?Quoted(cost.deferredReason):"null")+",\"compacted\":"+std::string(cost.compacted?"true":"false")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
+    Log("memory_checkpoint_timing","{\"seconds\":"+Number(memoryCheckpointAt-checkpointStarted)
+        +",\"format_version\":"+(cost.packed?"3":"2")+",\"codec\":"+Quoted(cost.packed?"zstd":"none")
+        +",\"changed_records\":"+Number(cost.changed)+",\"encoded_payload_bytes\":"+Number(cost.encoded)
+        +",\"written_bytes\":"+Number(cost.written)+",\"reused_payload_bytes\":"+Number(cost.reused)
+        +",\"reflink_bytes\":"+Number(cost.cloned)+",\"compaction_deferred_reason\":"
+        +(cost.deferredReason?Quoted(cost.deferredReason):"null")+",\"compacted\":"+(cost.compacted?"true":"false")
+        +",\"generation\":"+Number(memoryStore->Epoch())+"}");
     Log("memory_checkpoint","{\"file\":"+Quoted(root+"/fullauto_checkpoint.bin")+",\"generation\":"+Number(memoryStore->Epoch())+"}");
     ExportMemoryPublic(true);
     if(yield)throw CheckpointYield{};
 }
-void FinishMemoryRun(){MaybeMemoryCheckpoint(true);ExportMemoryPublic(true);ExportCompactResults(true);}
+// Re-read the published files without going through the virtual catalogue or the
+// validation cache. The previous checkpoint is still attached at this point.
+void CheckFinalPublication(){
+    Require(Read(root+"/fullauto_status.json").find("\"status\":\"converged\"")!=std::string::npos,
+            "missing convergence receipt");
+    std::istringstream manifest(Read(root+"/final_outputs.fnv"));
+    std::string name,digest;bool matrix=false;
+    while(manifest>>name>>digest){
+        if(name=="mueller_fullauto.dat"&&digest==FileHash(root+"/"+name))matrix=true;
+    }
+    Require(matrix,"final matrix does not match the convergence receipt");
+    PhysicalStorageScope disk;
+    for(const char* member:{"fullauto_status.json","final_parameters.json","final_outputs.fnv",
+                            "mueller_fullauto.dat","mueller_evaluated.dat","mueller_fullauto_integrals.tsv",
+                            "mueller_forward.dat","mueller_backward.dat"}){
+        if(!go&&(std::strcmp(member,"mueller_forward.dat")==0||std::strcmp(member,"mueller_backward.dat")==0))continue;
+        const std::string path=root+"/"+member;
+        FullAutoMemoryStore::Descriptor fd(::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
+        struct stat st{};
+        Require(fd.fd>=0&&::fstat(fd.fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>0,
+                "missing published result: "+path);
+        char buffer[65536];uint64_t hash=UINT64_C(14695981039346656037);off_t total=0;
+        for(;;){
+            const auto n=::read(fd.fd,buffer,sizeof(buffer));
+            if(n<0&&errno==EINTR)continue;
+            Require(n>=0,"cannot verify published result: "+path);
+            if(!n)break;
+            total+=n;hash=FullAutoMemoryStore::HashBytes(buffer,size_t(n),hash);
+        }
+        Require(total==st.st_size&&hash==memoryStore->Digest(path),"published result changed: "+path);
+        FullAutoMemoryStore::Sync(fd.fd);
+    }
+    AtomicFileBatch::FlushPath(root,true);
+}
+void FinishMemoryRun(bool success=false){
+    const bool retire=success&&memoryMode&&checkpointInterval>0&&!depthFallback
+        &&args.IsCatched("fullauto_delete_checkpoint");
+    // Never write a final multi-GiB image just to throw it away. If publishing
+    // fails, the exception path still saves a recovery checkpoint.
+    if(!retire)MaybeMemoryCheckpoint(true);
+    ExportMemoryPublic(true);ExportCompactResults(true);
+    if(!retire)return;
+    // A verification failure takes the same recovery path as a failed write.
+    CheckFinalPublication();
+    try{
+        const uint64_t bytes=memoryStore->RetireCommittedCheckpoint();
+        checkpointRetired=true;
+        const auto summary=MemoryStorageReport();
+        {PhysicalStorageScope disk;Atomic(root+"/fullauto_storage.json",summary);}
+        Log("memory_checkpoint_cleanup","{\"action\":"+Quoted(bytes?"deleted":"not_created")
+            +",\"bytes\":"+Number(bytes)+",\"final_verified\":true}");
+    }catch(const std::exception& error){
+        // A cleanup problem never invalidates a successful calculation.
+        std::cerr<<"fullauto: checkpoint cleanup warning: "<<error.what()<<'\n';
+        try{Log("memory_checkpoint_cleanup","{\"action\":\"warning\",\"reason\":"+Quoted(error.what())+"}");}
+        catch(...){}
+    }
+}
 std::vector<std::string> MemoryWorkerInputPaths(const std::vector<std::string>& command)const{
     std::vector<std::string> files;std::set<std::string> found;
     for(const auto& argument:command){
         for(const auto& input:{argument,argument+".visibility"}){
             if(!memoryStore->Owns(input)||!memoryStore->Exists(input)||memoryStore->IsDirectory(input))continue;
-            const auto path=FullAutoMemoryStore::Canonical(input);
+            const auto path=memoryStore->ResolvePath(input);
             if(!found.insert(path).second)continue;
             files.push_back(path);
         }

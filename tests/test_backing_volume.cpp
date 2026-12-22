@@ -51,5 +51,31 @@ int main(int argc,char** argv){
     assert(deferred.deferredReason&&std::string(deferred.deferredReason)=="available_data");
     guestFull=false;assert(s.SnapshotIncremental(file,"fifth").compacted);
     assert(restored.Restore(file)=="fifth"&&restored.Read(root+"/delta")=="D");
+    if(FullAutoCheckpointCodec::Library().Available()){
+        const std::string packed=file+".zstd";
+        setenv("MBS_FULLAUTO_BACKING_VOLUME",backing,1);
+        // Space for the compressed representation, not for the raw payload.
+        hostFree=reserve+(1<<20);
+        Store v(root,1024*1024,"/tmp",0,true);
+        const std::string large(18*1024*1024,'z');
+        v.Write(root+"/large",large);v.Write(root+"/repeat",large);
+        assert(v.SnapshotPacked(packed,"start").written<1<<20);
+        v.Remove(root+"/repeat");v.SnapshotPacked(packed,"removed");
+        hostFree=reserve;
+        assert(v.SnapshotPacked(packed,"removed").written==0);
+        v.Write(root+"/one","x");
+        bool outOfSpace=false;
+        try{v.SnapshotPacked(packed,"full");}catch(const std::runtime_error&){outOfSpace=true;}
+        assert(outOfSpace&&restored.Restore(packed)=="removed"&&!restored.Exists(root+"/one"));
+        hostFree=reserve+4096;
+        auto d=v.SnapshotPacked(packed,"delta");
+        assert(d.written<4096&&d.encoded==1&&d.deferredReason&&std::string(d.deferredReason)=="backing_volume");
+        assert(restored.Restore(packed)=="delta"&&restored.Read(root+"/large")==large);
+        hostFree=reserve+(1<<20);
+        v.Write(root+"/one","new");
+        assert(v.SnapshotPacked(packed,"compact").compacted);
+        assert(restored.Restore(packed)=="compact"&&restored.Read(root+"/one")=="new");
+        unsetenv("MBS_FULLAUTO_BACKING_VOLUME");
+    }
     std::cout<<"PASS bounded VHD compaction, tiny update, unchanged last good generation and recovery\n";
 }

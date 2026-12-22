@@ -1071,6 +1071,16 @@ int main()
                                           "--fullauto-checkpoint-seconds","0","--fullauto-memory-mib","1024",
                                           "--fullauto-symmetry-checks","off","--no-text-reports"});
     ExpectSuccess("compact fullauto for joined rosettes",joinedQueue);
+    auto retire=localAuto;
+    retire.push_back("--fullauto-delete-checkpoint");
+    ExpectFailure("retire requires a checkpoint",retire,"requires checkpointing");
+    retire.push_back("--checkpoint");
+    ExpectSuccess("explicitly retire after convergence",retire);
+    retire.insert(retire.end(),{"--fullauto-checkpoint-seconds","0"});
+    ExpectFailure("disabled recovery overrides shorthand",retire,"requires checkpointing");
+    auto retireLegacy=localAuto;
+    retireLegacy.insert(retireLegacy.end(),{"--checkpoint","--fullauto-delete-checkpoint","--fullauto-storage","legacy"});
+    ExpectFailure("retire cannot target legacy storage",retireLegacy,"only for fullauto memory");
     auto tripleGpu=sharedGpu;*std::find(tripleGpu.begin(),tripleGpu.end(),"0,0")="0,0,0,0,0";
     ExpectFailureForBuild("five dispatch workers rejected",tripleGpu,false,true,"too many worker slots");
     auto unboundedGpu=sharedGpu;unboundedGpu.resize(unboundedGpu.size()-2);

@@ -16,7 +16,31 @@ private:
 #include "FullAutoCheckpointClone.inc"
 #include "FullAutoCheckpointBacking.inc"
 public:
-    struct CheckpointBytes {uint64_t written=0,reused=0,cloned=0;bool compacted=false;const char* deferredReason=nullptr;};
+    // Called with controller.lock held, after the final matrix has been verified.
+    // No caller-supplied path. A shared, switched, missing or foreign checkpoint
+    // must not be unlinked, even if its basename happens to match.
+    uint64_t RetireCommittedCheckpoint(){
+        std::lock_guard<std::recursive_mutex> guard(mutex);
+        RequireHealthy();
+        Descriptor dir(::open(root.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+        Require(dir.fd>=0,"cannot open checkpoint directory");
+        const char* name="fullauto_checkpoint.bin";
+        Descriptor file(::openat(dir.fd,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
+        if(file.fd<0&&!checkpointSerial&&errno==ENOENT)return 0; // finished before first timer
+        struct stat st{},now{};
+        Require(file.fd>=0&&checkpointSerial&&::fstat(file.fd,&st)==0&&S_ISREG(st.st_mode)
+            &&st.st_nlink==1&&st.st_uid==::geteuid()&&st.st_dev==checkpointDevice&&st.st_ino==checkpointInode,
+            "refusing to remove an unowned or shared checkpoint");
+        const auto h=FullAutoCheckpointIndex::read(file.fd,st.st_size);
+        Require(h.serial==checkpointSerial&&h.end==uint64_t(st.st_size)
+            &&::fstatat(dir.fd,name,&now,AT_SYMLINK_NOFOLLOW)==0&&now.st_dev==st.st_dev&&now.st_ino==st.st_ino
+            &&now.st_nlink==1&&now.st_size==st.st_size,"checkpoint changed before cleanup");
+        Require(::unlinkat(dir.fd,name,0)==0,"cannot remove completed checkpoint");
+        checkpointSerial=0;
+        Sync(dir.fd);
+        return h.end;
+    }
+    struct CheckpointBytes {uint64_t written=0,reused=0,cloned=0,encoded=0,changed=0;bool compacted=false,packed=false;const char* deferredReason=nullptr;};
     CheckpointBytes SnapshotIncremental(const std::string& path,const std::string& metadata){
         using namespace FullAutoCheckpointIndex;
         std::lock_guard<std::recursive_mutex> guard(mutex);RequireHealthy();
@@ -30,6 +54,7 @@ public:
             Require(fstat(old.fd,&st)==0&&S_ISREG(st.st_mode),"invalid checkpoint descriptor");
             previous=FullAutoCheckpointIndex::read(old.fd,st.st_size);
         }
+        if(previous.packed)return SnapshotPacked(path,metadata);
         // Preserve external hard-linked backups and allow a read-only V1 input.
         bool append=writable&&st.st_nlink==1&&previous.serial&&previous.serial==checkpointSerial&&
             st.st_dev==checkpointDevice&&st.st_ino==checkpointInode;
@@ -163,13 +188,13 @@ public:
             MBS_MEMORY_STORE_EVENT("before_snapshot_fsync",path);Sync(fd);
             MBS_MEMORY_STORE_EVENT("before_snapshot_publish",path);publish(fd,h);Sync(fd);
             if(!append){
-                Require(::rename(temp.data(),path.c_str())==0,"cannot publish checkpoint");
-                Descriptor dir(::open(Parent(path).c_str(),O_RDONLY|O_DIRECTORY));Require(dir.fd>=0,"cannot open checkpoint directory");Sync(dir.fd);
+                PublishFreshCheckpoint(temp.data(),path,fresh,pending,st);
             }else if(uint64_t(st.st_size)>h.end){
                 Require(ftruncate(fd,end)==0,"cannot trim interrupted checkpoint tail");
             }
-            Require(fstat(fd,&st)==0,"cannot identify new checkpoint");RememberCheckpoint(st,h);
-            pending.Commit(h);
+            if(append)Require(fstat(fd,&st)==0,"cannot identify new checkpoint");
+            RememberCheckpoint(st,h);
+            pending.Commit(h);ResetChanges(false);
             ++snapshots;cost.written=h.end-(append?previous.end:start)-cost.cloned+48;return cost;
         }catch(...){if(!append)::unlink(temp.data());throw;}
     }

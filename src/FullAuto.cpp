@@ -10,6 +10,7 @@
 #include "AnalyticFacetAverage.h"
 #include "TraceCachePolicy.h"
 #include "FullAutoPhiTileMemory.h"
+#include "FullAutoWorkerLog.h"
 #include "FullAutoInterpolationPolicy.h"
 #include "FullAutoKnotWork.h"
 #include "FullAutoAngularPilotCost.h"
@@ -293,12 +294,28 @@ std::string ProcessStart(pid_t pid){
 }
 bool WorkerAlive(const std::string& path){
     std::istringstream file(Read(path));int pid=0;std::string start,boot;file>>pid>>start>>boot;
-    if(pid<=0||kill(pid,0)!=0)return false;
-    const std::string state=Read("/proc/"+std::to_string(pid)+"/stat");const auto stateEnd=state.rfind(')');
-    if(stateEnd!=std::string::npos&&stateEnd+2<state.size()&&state[stateEnd+2]=='Z')return false;
-    if(start.empty()||boot.empty())return true; // Legacy record: refuse ambiguous ownership.
-    std::string currentBoot=Read("/proc/sys/kernel/random/boot_id");currentBoot.erase(currentBoot.find_last_not_of("\n\r ")+1);
-    return boot==currentBoot&&start==ProcessStart(pid);
+    if(pid<=0)return false;
+    const auto statPath="/proc/"+std::to_string(pid)+"/stat";
+    // On immediate restart a worker killed with the old process group can
+    // briefly still have a live PID. Never submit twice for a live owner.
+    for(int attempt=0;;++attempt){
+        if(kill(pid,0)!=0)return errno!=ESRCH;
+        std::string state;
+        if(!std::getline(std::ifstream(statPath),state))return kill(pid,0)==0||errno!=ESRCH;
+        const auto end=state.rfind(')');
+        if(end!=std::string::npos&&end+2<state.size()&&(state[end+2]=='Z'||state[end+2]=='X'))return false;
+        if(start.empty()||boot.empty()||end==std::string::npos)return true;
+        std::istringstream fields(state.substr(end+2));std::string actual;
+        for(int i=0;i<=19;++i)if(!(fields>>actual))return true;
+        if(start!=actual)return false;
+        if(!attempt){
+            std::string currentBoot=Read("/proc/sys/kernel/random/boot_id");
+            currentBoot.erase(currentBoot.find_last_not_of("\n\r ")+1);
+            if(boot!=currentBoot)return false;
+        }
+        if(!FullAutoMemoryStore::Active()||attempt>=20)return true;
+        usleep(25000);
+    }
 }
 std::string Quoted(const std::string& x) {
     std::ostringstream o;o<<'"';for(unsigned char c:x){if(c=='"'||c=='\\')o<<'\\'<<c;
@@ -1676,7 +1693,10 @@ struct Engine {
             // in the fingerprint and the saved estimator is not rewritten.
             if(argv[i][0]=='-'&&(option=="fullauto-symmetry-checks"||option=="fullauto_symmetry_checks")){++i;continue;}
             if(argv[i][0]=='-'&&(option=="fullauto-storage"||option=="fullauto_storage"||option=="fullauto-checkpoint-seconds"||option=="fullauto_checkpoint_seconds"||option=="fullauto-memory-mib"||option=="fullauto_memory_mib")){++i;continue;}
-            if(argv[i][0]=='-'&&option=="checkpoint"&&fingerprintMemory)continue;
+            // Output retention is not part of the estimator. A resumed calculation
+            // can keep or discard its own snapshot independently of the first launch.
+            if(argv[i][0]=='-'&&fingerprintMemory&&(option=="checkpoint"||
+                    option=="fullauto-delete-checkpoint"||option=="fullauto_delete_checkpoint"))continue;
             if(argv[i][0]=='-' && (option=="fullauto-dispatch-pipeline"||option=="fullauto_dispatch_pipeline"||option=="fullauto-cutoff-upgrade"||option=="fullauto_cutoff_upgrade"||option=="fullauto-resume-compatible"||option=="fullauto_resume_compatible"||option=="fullauto-dispatch-gpus"||option=="fullauto_dispatch_gpus"||option=="fullauto-dispatch-threads"||option=="fullauto_dispatch_threads"||option=="fullauto-final-checks"||option=="fullauto_final_checks")){++i;continue;}
             if(argv[i][0]=='-'&&(option=="fullauto-refine-window"||option=="fullauto_refine_window")){i+=3;continue;}
             if(argv[i][0]=='-'&&(option=="fullauto-relocate"||option=="fullauto_relocate")){++i;continue;}
@@ -1715,7 +1735,8 @@ struct Engine {
         auto opticalEnvironment=environment;
         opticalEnvironment.active.erase(std::remove_if(opticalEnvironment.active.begin(),opticalEnvironment.active.end(),
             [](const std::pair<std::string,std::string>& entry){
-                return entry.first=="MBS_FULLAUTO_BACKING_VOLUME" || entry.first=="MBS_FULLAUTO_PACK_JOBS"
+                return entry.first=="MBS_FULLAUTO_BACKING_VOLUME" || entry.first=="MBS_FULLAUTO_CATALOG_DIR"
+                    || entry.first=="MBS_FULLAUTO_PACK_JOBS"
                     || entry.first=="MBS_FULLAUTO_INTERPOLATION_KNOT_COST";
             }),opticalEnvironment.active.end());
         fingerprint<<FormatRuntimeEnvironmentReport(opticalEnvironment);
@@ -3625,7 +3646,7 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
         try {
             PrepareDepthStartup(e);if(!SelectAutomaticDepth(e)){e.FinishMemoryRun();return 4;}e.Record(e.root+"/fullauto_parameters.json",e.Parameters("{}"));
             const int result=e.go?RunGO(e):RunAdaptive(e);
-            if(!PromoteAutomaticDepth(e,result)){e.FinishMemoryRun();return result;}
+            if(!PromoteAutomaticDepth(e,result)){e.FinishMemoryRun(result==0);return result;}
         }catch(const CheckpointYield&) {
             // The on-disk generation is already durable. Leave public accuracy
             // and status unchanged, so a resumption can continue normally.

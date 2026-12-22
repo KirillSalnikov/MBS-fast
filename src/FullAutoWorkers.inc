@@ -35,6 +35,13 @@ void CompleteNative(Job& j) {
     if(measuringPhiMemory)ObservePhiMemory(j);
     j=Load(j);Require(j.matrix.size()==j.inputAngles.size(),"worker returned wrong theta count");
     for(size_t r=0;r<j.inputAngles.size();++r)Require(std::fabs(j.angles[r]-j.inputAngles[r])<1e-10,"worker returned wrong theta coordinates");
+    if(memoryMode&&checkpointInterval>0&&!go&&!args.IsCatched("profile_phases")&&!FullAutoWorkerLog::Verbose()){
+        const auto path=j.folder+"/stdout.log";
+        if(memoryStore->Size(path)>=16384){
+            const auto lighter=FullAutoWorkerLog::Compact(Read(path));
+            if(!lighter.empty())Atomic(path,lighter);
+        }
+    }
     // Packed native jobs stay private: manifests are atomically visible but
     // their durability comes from the verified pack record and its frontier.
     std::unique_ptr<AtomicFileBatch> privateFiles;

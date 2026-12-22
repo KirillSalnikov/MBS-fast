@@ -13,6 +13,8 @@
 #include <limits>
 #include <list>
 #include <map>
+#include <set>
+#include "FullAutoCheckpointCodec.h"
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -56,13 +58,25 @@ inline std::string Canonical(const std::string& input){
     return out.empty()?"/":out;
 }
 inline void WriteAll(int fd,const char* data,size_t length){
-    while(length){const ssize_t n=::write(fd,data,length);if(n<0&&errno==EINTR)continue;
-        Require(n>0,"write failed: "+std::string(std::strerror(errno)));data+=n;length-=size_t(n);}
+    FullAutoCheckpointIndex::Transfer io;
+    while(length){
+        const auto part=io.Request(length);
+        const ssize_t n=::write(fd,data,part);
+        if(n<0&&io.Retry(part))continue;
+        if(n<=0)throw std::runtime_error("fullauto memory store: write failed: "+std::string(n?std::strerror(errno):"short write"));
+        data+=n;length-=size_t(n);
+    }
 }
 inline void ReadAt(int fd,uint64_t offset,char* data,size_t length){
     Require(offset<=uint64_t(std::numeric_limits<off_t>::max()),"file offset overflow");
-    while(length){const ssize_t n=::pread(fd,data,length,off_t(offset));if(n<0&&errno==EINTR)continue;
-        Require(n>0,"truncated or unreadable spill/checkpoint");data+=n;length-=size_t(n);offset+=uint64_t(n);}
+    FullAutoCheckpointIndex::Transfer io;
+    while(length){
+        const auto part=io.Request(length);
+        const ssize_t n=::pread(fd,data,part,off_t(offset));
+        if(n<0&&io.Retry(part))continue;
+        Require(n>0,"truncated or unreadable spill/checkpoint");
+        data+=n;length-=size_t(n);offset+=uint64_t(n);
+    }
 }
 inline void Sync(int fd){int rc;do{rc=::fsync(fd);}while(rc<0&&errno==EINTR);Require(rc==0,"checkpoint fsync failed");}
 struct Descriptor {
@@ -112,6 +126,7 @@ inline bool BtrfsMetadataTight(int fd){
     (void)fd;return false;
 #endif
 }
+#include "FullAutoPackedFrames.inc"
 struct Statistics {
     size_t residentBytes=0,metadataBytes=0,limitBytes=0,metadataLimitBytes=0,files=0,directories=0;
     uint64_t spillBytes=0,liveSpillBytes=0,spillReadBytes=0,snapshotReadBytes=0,spillWriteBytes=0,evictions=0,snapshots=0,epoch=0;
@@ -126,7 +141,7 @@ class Store {
         std::string bytes;
         std::list<std::string>::iterator recent;
     };
-    std::string root,spillDirectory,originalRoot;
+    std::string root,spillDirectory,originalRoot,catalogDirectory;
     size_t limit,metadataLimit,residentBytes=0,metadataBytes=0;
     std::map<std::string,Entry> entries;
     std::list<std::string> recent;
@@ -135,10 +150,42 @@ class Store {
     bool poisoned=false,streamCallbackActive=false;
     int spill=-1;
     // The controller holds the output lock. Only payloads in the committed
-    // V2 prefix may be borrowed. Neither the heads nor an interrupted tail
+    // V2/V3 prefix may be borrowed. Neither the heads nor an interrupted tail
     // are data. New values always use the private, unlinked spill.
     const bool borrowCommitted;
     Descriptor backing;
+    std::unique_ptr<Packed::Frames> packedBacking;
+    // A delta needs just the final state of each changed name. Spill the
+    // change set to the same disposable, anonymous catalogue as the cache.
+    bool trackPacked=false;
+    uint64_t packedBaseOverhead=0;
+    size_t dirtyBytes=0;
+    std::set<std::string> dirtyNames;
+    std::unique_ptr<FullAutoMemoryCatalog::Catalog> dirtyCatalog;
+    void ResetChanges(bool track){
+        dirtyCatalog.reset();dirtyNames.clear();dirtyBytes=0;trackPacked=track;
+    }
+    void MarkChanged(const std::string& path){
+        if(!trackPacked)return;
+        try{
+            if(dirtyCatalog){dirtyCatalog->Put(path,FullAutoMemoryCatalog::Row{});return;}
+            if(!dirtyNames.insert(path).second)return;
+            dirtyBytes+=128+path.size();
+            if(dirtyBytes<=std::min<size_t>(4<<20,std::max<size_t>(16384,limit/32)))return;
+            dirtyCatalog.reset(new FullAutoMemoryCatalog::Catalog(catalogDirectory,
+                std::min<size_t>(1<<20,CatalogCache()),root));
+            for(const auto& item:dirtyNames)dirtyCatalog->Put(item,FullAutoMemoryCatalog::Row{});
+            dirtyNames.clear();dirtyBytes=0;
+        }catch(...){
+            // The change index is an optimisation only. If unavailable, the
+            // next save must copy the complete live state into a fresh file.
+            ResetChanges(false);
+        }
+    }
+    template<class Visitor> void Changes(Visitor visit)const{
+        if(dirtyCatalog)dirtyCatalog->All([&](const std::string& path,const FullAutoMemoryCatalog::Row&){visit(path);});
+        else for(const auto& path:dirtyNames)visit(path);
+    }
     uint64_t backingEnd=0,backingLive=0,restoreBackedBytes=0,backingChanges=0;
     uint64_t restoreClonedBytes=0;
     uint64_t spillEnd=0,liveSpill=0,spillReads=0,snapshotReads=0,spillWrites=0,evictions=0,snapshots=0,epoch=0;
@@ -190,6 +237,7 @@ class Store {
     std::string Relative(const std::string& path)const{return path==root?"":path.substr(root=="/"?0:root.size());}
     std::string Absolute(const std::string& relative)const{return relative.empty()?root:(root=="/"?relative:root+relative);}
     uint64_t Next(){Require(epoch<UINT64_MAX,"generation overflow");return ++epoch;}
+    uint64_t Next(const std::string& path){MarkChanged(path);return Next();}
     // Millions of virtual job paths otherwise thrash a 1 MiB SQLite cache.
     // This reservation is charged to the existing store limit, not extra RAM.
     size_t CatalogCache()const{return std::min<size_t>(limit/8,64*1024*1024);}
@@ -216,7 +264,8 @@ class Store {
     void ReadWorking(uint64_t at,char* data,size_t n)const{
         if(at<backingEnd){
             Require(at>=FullAutoCheckpointIndex::start&&n<=backingEnd-at,"invalid checkpoint backing range");
-            ReadAt(backing.fd,at,data,n);
+            if(packedBacking)packedBacking->Read(backing.fd,at,data,n);
+            else ReadAt(backing.fd,at,data,n);
         }else{
             Require(at<=spillEnd&&n<=spillEnd-at,"invalid private spill range");
             ReadAt(spill,at-backingEnd,data,n);
@@ -267,7 +316,7 @@ class Store {
     void MigrateCatalog(){
         if(catalog)return;
         Require(limit>=1024*1024,"metadata exceeds working-memory limit; use at least 1 MiB for metadata spill");
-        std::unique_ptr<FullAutoMemoryCatalog::Catalog> staged(new FullAutoMemoryCatalog::Catalog(spillDirectory,CatalogCache(),root));
+        std::unique_ptr<FullAutoMemoryCatalog::Catalog> staged(new FullAutoMemoryCatalog::Catalog(catalogDirectory,CatalogCache(),root));
         for(auto& item:entries){if(!item.second.directory)SaveSpill(item.second);staged->Put(item.first,Row(item.second));}
         entries.clear();recent.clear();residentBytes=0;metadataBytes=CatalogReservation();catalog.swap(staged);
     }
@@ -279,7 +328,7 @@ class Store {
         }
         std::reverse(result.begin(),result.end());return result;
     }
-    void AddDirectory(const std::string& path){Entry e;e.directory=true;e.metadata=Charge(path);e.generation=Next();++directoryCount;
+    void AddDirectory(const std::string& path){Entry e;e.directory=true;e.metadata=Charge(path);e.generation=Next(path);++directoryCount;
         if(catalog){catalog->Put(path,Row(e));return;}metadataBytes+=e.metadata;entries.emplace(path,std::move(e));}
     void Preflight(const std::string& key,const std::vector<std::string>& parents){
         if(catalog)return;
@@ -298,13 +347,13 @@ class Store {
         const auto parents=MissingParents(key);for(const auto& path:parents)AddDirectory(path);OpenSpill();
         Require(value.size()<=uint64_t(std::numeric_limits<off_t>::max())-spillEnd,"spill size overflow");
         SeekSpill();WriteAll(spill,value.data(),value.size());
-        FullAutoMemoryCatalog::Row row;row.size=value.size();row.digest=Hash(value);row.offset=spillEnd;row.generation=Next();spillEnd+=value.size();spillWrites+=value.size();
+        FullAutoMemoryCatalog::Row row;row.size=value.size();row.digest=Hash(value);row.offset=spillEnd;row.generation=Next(key);spillEnd+=value.size();spillWrites+=value.size();
         catalog->Put(key,row);liveSpill+=row.size;if(exists){if(Spilled(old))ReleaseRange(old.offset,old.size);}else ++fileCount;
         DropResident(key);CacheCatalog(key,row,value);Compact();
     }
     void RemoveCatalog(const std::string& key,bool recursive){
         FullAutoMemoryCatalog::Row row;if(!Lookup(key,row))return;auto children=List(key,true);Require(recursive||children.empty(),"directory is not empty");children.push_back(key);
-        for(const auto& path:children){FullAutoMemoryCatalog::Row item;Require(Lookup(path,item),"catalog entry disappeared");DropResident(path);catalog->Erase(path);
+        for(const auto& path:children){FullAutoMemoryCatalog::Row item;Require(Lookup(path,item),"catalog entry disappeared");MarkChanged(path);DropResident(path);catalog->Erase(path);
             if(item.directory)--directoryCount;else{if(Spilled(item))ReleaseRange(item.offset,item.size);--fileCount;}}
         Next();Compact();
     }
@@ -315,7 +364,7 @@ class Store {
         if(catalog){
             while(!recent.empty())EvictOne();
             Descriptor replacement(NewSpill());uint64_t end=backingEnd;char buffer[65536];
-            std::unique_ptr<FullAutoMemoryCatalog::Catalog> next(new FullAutoMemoryCatalog::Catalog(spillDirectory,CatalogCache(),root));
+            std::unique_ptr<FullAutoMemoryCatalog::Catalog> next(new FullAutoMemoryCatalog::Catalog(catalogDirectory,CatalogCache(),root));
             catalog->All([&](const std::string& path,FullAutoMemoryCatalog::Row row){
                 if(!row.directory&&row.offset>=backingEnd){Require(row.offset<=spillEnd&&row.size<=spillEnd-row.offset,"invalid compacted catalog range");uint64_t done=0,digest=UINT64_C(14695981039346656037);const auto oldOffset=row.offset;row.offset=end;
                     while(done<row.size){const auto n=size_t(std::min<uint64_t>(sizeof(buffer),row.size-done));ReadWorking(oldOffset+done,buffer,n);digest=HashBytes(buffer,n,digest);WriteAll(replacement.fd,buffer,n);done+=n;spillReads+=n;spillWrites+=n;}
@@ -364,11 +413,20 @@ class Store {
 public:
     explicit Store(const std::string& ownedRoot,size_t limitBytes,const std::string& temporaryDirectory="/tmp",size_t metadataBudget=0,bool borrowLockedCheckpoint=false)
         :root(Canonical(ownedRoot)),spillDirectory(Canonical(temporaryDirectory)),limit(limitBytes),metadataLimit(metadataBudget?std::min(limitBytes,metadataBudget):limitBytes),borrowCommitted(borrowLockedCheckpoint){
+        // The small random-access SQLite index can live on a fast local
+        // volume even when the checkpoint and all spill bytes are on a HDD.
+        // Never put the unbounded working data in tmpfs implicitly.
+        const char* dir=std::getenv("MBS_FULLAUTO_CATALOG_DIR");
+        catalogDirectory=dir&&*dir?Canonical(dir):spillDirectory;
         Require(limit>=Charge(root),"working-memory limit too small");AddDirectory(root);
     }
     ~Store(){if(spill>=0)::close(spill);}
     Store(const Store&)=delete;Store& operator=(const Store&)=delete;
     const std::string& Root()const{return root;}
+    // List returns canonical paths in the current store, even for an original-host alias.
+    std::string ResolvePath(const std::string& path)const{
+        std::lock_guard<std::recursive_mutex> guard(mutex);RequireHealthy();return Key(path);
+    }
     void RelocateFrom(const std::string& path){
         Require(originalRoot.empty()&&fileCount==0&&directoryCount==1&&Canonical(path)==path
                 &&!Under(root,path)&&!Under(path,root),"invalid or overlapping checkpoint roots");
@@ -404,7 +462,7 @@ public:
             replacement.spilled=true;replacement.offset=spillEnd;spillEnd+=value.size();spillWrites+=value.size();}
         if(old!=entries.end())Drop(old);
         for(const auto& p:parents)AddDirectory(p);
-        replacement.generation=Next();metadataBytes+=replacement.metadata;
+        replacement.generation=Next(key);metadataBytes+=replacement.metadata;
         if(replacement.spilled)liveSpill+=replacement.size;
         if(replacement.resident){Room(ResidentCharge(replacement.bytes));recent.push_front(key);replacement.recent=recent.begin();residentBytes+=ResidentCharge(replacement.bytes);}
         entries.emplace(key,std::move(replacement));++fileCount;Compact();
@@ -437,7 +495,7 @@ public:
                 // assigned it a spill offset. Refresh its authoritative row.
                 Require(!existed||Lookup(key,old),"overwritten stream entry disappeared");
                 Mutation mutation(*this,true);for(const auto& parent:parents)AddDirectory(parent);
-                Entry replacement;replacement.size=size;replacement.digest=digest;replacement.generation=Next();replacement.resident=true;
+                Entry replacement;replacement.size=size;replacement.digest=digest;replacement.generation=Next(key);replacement.resident=true;
                 replacement.metadata=Charge(key);replacement.bytes.swap(value);
                 if(catalog){catalog->Put(key,Row(replacement));if(existed&&Spilled(old))ReleaseRange(old.offset,old.size);DropResident(key);if(!existed)++fileCount;}
                 else{const auto found=entries.find(key);if(found!=entries.end())Drop(found);++fileCount;}
@@ -465,7 +523,7 @@ public:
         // map backend: no checkpoint may publish an incomplete installation.
         Mutation mutation(*this,true);spillEnd=start+size;
         for(const auto& parent:parents)AddDirectory(parent);
-        FullAutoMemoryCatalog::Row row;row.size=size;row.digest=digest;row.offset=start;row.generation=Next();
+        FullAutoMemoryCatalog::Row row;row.size=size;row.digest=digest;row.offset=start;row.generation=Next(key);
         if(catalog){catalog->Put(key,row);liveSpill+=size;if(existed){if(Spilled(old))ReleaseRange(old.offset,old.size);}else ++fileCount;DropResident(key);}
         else{auto found=entries.find(key);if(found!=entries.end())Drop(found);Entry replacement;replacement.size=size;replacement.digest=digest;replacement.offset=start;
             replacement.generation=row.generation;replacement.spilled=true;replacement.metadata=Charge(key);metadataBytes+=replacement.metadata;
@@ -506,7 +564,7 @@ public:
     }
     void Remove(const std::string& path,bool recursive=false){
         std::lock_guard<std::recursive_mutex> guard(mutex);RequireHealthy();Mutation mutation(*this);const auto key=Writable(path);Require(key!=root,"cannot remove owned root");if(catalog){RemoveCatalog(key,recursive);return;}auto found=entries.find(key);if(found==entries.end())return;
-        auto children=List(key,true);Require(recursive||children.empty(),"directory is not empty");for(const auto& child:children)Drop(entries.find(child));Drop(entries.find(key));Next();Compact();
+        auto children=List(key,true);Require(recursive||children.empty(),"directory is not empty");for(const auto& child:children){MarkChanged(child);Drop(entries.find(child));}MarkChanged(key);Drop(entries.find(key));Next();Compact();
     }
     void Link(const std::string& from,const std::string& to){
         std::lock_guard<std::recursive_mutex> guard(mutex);Require(!Exists(to),"link destination exists");Write(to,Read(from));
@@ -517,7 +575,7 @@ public:
             Require(!Exists(b)&&b.compare(0,a.size()+1,a+"/")!=0,"invalid directory rename destination");const auto parents=MissingParents(b);for(const auto& path:parents)AddDirectory(path);
             auto paths=List(a,true);paths.insert(paths.begin(),a);for(const auto& path:paths){const auto cached=entries.find(path);if(cached!=entries.end()&&!cached->second.directory)SaveSpill(cached->second,path);
                 FullAutoMemoryCatalog::Row row;Require(Lookup(path,row),"rename source missing");const auto destination=b+path.substr(a.size());Require(!Exists(destination),"rename destination exists");
-                row.generation=Next();catalog->Put(destination,row);catalog->Erase(path);DropResident(path);}return;}
+                MarkChanged(path);row.generation=Next(destination);catalog->Put(destination,row);catalog->Erase(path);DropResident(path);}return;}
         const auto found=entries.find(a);Require(found!=entries.end(),"rename source missing");
         if(!found->second.directory){Write(b,Read(a));Remove(a);return;}
         Require(!Exists(b)&&b.compare(0,a.size()+1,a+"/")!=0,"invalid directory rename destination");
@@ -528,7 +586,7 @@ public:
         if(newCharge>oldCharge)Room(newCharge-oldCharge);
         for(const auto& p:parents)AddDirectory(p);
         for(const auto& path:paths){auto old=entries.find(path);const auto destination=b+path.substr(a.size());Entry moved=std::move(old->second);entries.erase(old);
-            metadataBytes-=moved.metadata;moved.metadata=Charge(destination);metadataBytes+=moved.metadata;moved.generation=Next();if(moved.resident)*moved.recent=destination;entries.emplace(destination,std::move(moved));}
+            metadataBytes-=moved.metadata;moved.metadata=Charge(destination);metadataBytes+=moved.metadata;MarkChanged(path);moved.generation=Next(destination);if(moved.resident)*moved.recent=destination;entries.emplace(destination,std::move(moved));}
     }
     std::vector<std::string> List(const std::string& path,bool recursive=true)const{
         std::lock_guard<std::recursive_mutex> guard(mutex);RequireHealthy();const auto key=Key(path);const auto prefix=key=="/"?key:key+"/";std::vector<std::string> result;
@@ -581,10 +639,12 @@ public:
         }catch(...){::unlink(temp.data());throw;}
     }
 #include "FullAutoIncrementalCheckpoint.inc"
+#include "FullAutoPackedCheckpoint.inc"
     std::string Restore(const std::string& path){
         std::lock_guard<std::recursive_mutex> guard(mutex);Require(!streamCallbackActive,"stream callbacks cannot reenter this store");Descriptor fd(::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW));Require(fd.fd>=0,"cannot open checkpoint");struct stat st{};
         Require(::fstat(fd.fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>=8,"invalid checkpoint file");Reader reader(fd.fd,uint64_t(st.st_size));
         const auto head=FullAutoCheckpointIndex::read(fd.fd,st.st_size);
+        if(head.packed)return RestorePacked(fd.fd,st,head);
         if(head.serial){reader.offset=head.index;reader.length=head.end;}
         Require(reader.Text(64)==(head.serial?"MBS_FULLAUTO_INDEX_V2":"MBS_FULLAUTO_MEMORY_STORE_V1"),"unsupported checkpoint schema");Require(MatchesRoot(reader.Text(4096)),"checkpoint root differs");const auto metadata=reader.Text(16*1024*1024);const auto savedEpoch=reader.Number(),count=reader.Number();
         Require(count>=1&&count<=uint64_t(st.st_size)/40,"invalid checkpoint record count");
@@ -645,6 +705,11 @@ public:
                     "checkpoint changed during shared restore");
 #endif
         }
+        AdoptRestored(staged,st,head,cloned);
+        return metadata;
+    }
+private:
+    void AdoptRestored(Store& staged,const struct stat& st,const CheckpointHead& head,bool cloned){
         // Swapping both containers preserves Entry's list iterators. A failed
         // restore never changes the existing live computation.
         entries.swap(staged.entries);recent.swap(staged.recent);catalog.swap(staged.catalog);std::swap(spill,staged.spill);std::swap(spillEnd,staged.spillEnd);std::swap(liveSpill,staged.liveSpill);
@@ -655,7 +720,9 @@ public:
         restoreBackedBytes=backingLive=backing.fd>=0?head.live:0;
         backingChanges=0;
         restoreClonedBytes=cloned?head.live:0;
-        RememberCheckpoint(st,head);return metadata;
+        packedBacking.swap(staged.packedBacking);
+        packedBaseOverhead=staged.packedBaseOverhead;
+        ResetChanges(head.packed);RememberCheckpoint(st,head);
     }
 };
 inline Store*& Active(){static Store* value=nullptr;return value;}

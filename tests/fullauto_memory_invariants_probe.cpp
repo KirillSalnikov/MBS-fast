@@ -175,6 +175,39 @@ int main(int argc,char** argv){try{
             &&e.memoryAbandonedTemps==2,"abandoned publication cleanup removed live/committed data or leaked a dead temporary");
         WorkerMemoryStage::RemoveTree(live);
     }
+    // A previous host may have recorded the snapshot directory using a
+    // different length root. Matrix members are listed in the new namespace.
+    for(const std::string alias:{"old","long-hostname","same"}){
+        const auto base=disk+"/move-"+alias;
+        const auto original=base+"/"+alias,root=base+"/dest";
+        Directory(root);
+        ArgPP args;RunConfig config;Engine e(args,config);e.root=root;e.memoryMode=true;
+        e.memoryStore.reset(new FullAutoMemoryStore::Store(root,1024*1024,disk));
+        e.memoryStore->RelocateFrom(original);
+        e.memoryScope.reset(new FullAutoMemoryStore::Scope(*e.memoryStore));
+        const auto folder="/round_snapshots/round_133";
+        Directory(root+folder+"/detail");
+        Atomic(root+folder+"/matrix.dat","matrix");
+        Atomic(root+folder+"/detail/parameters.csv","parameters");
+        const auto pointer=root+"/intermediate_current.json";
+        const auto inputs=e.MemoryWorkerInputs({original+folder+"/matrix.dat",root+folder+"/matrix.dat"});
+        Require(inputs.size()==1&&inputs[0].path=="round_snapshots/round_133/matrix.dat"
+                &&inputs[0].bytes=="matrix","worker input used a historical host path");
+        const std::string saved="{\"snapshot_folder\":"+Quoted(original+folder)
+            +",\"matrix\":"+Quoted(original+folder+"/matrix.dat")+"}";
+        Atomic(pointer,saved);e.ExportMemoryPublic(true);
+        Require(Read(pointer)==saved,"publishing a relocated snapshot rewrote checkpoint bytes");
+        auto raw=[](const std::string& path){std::ifstream f(path,std::ios::binary);
+            Require(bool(f),"missing relocated file "+path);return std::string((std::istreambuf_iterator<char>(f)),{});};
+        const auto current=raw(pointer),dest=e.MemorySnapshotFolder(current);
+        Require(dest.find(root+"/public_snapshots/")==0&&current.find(original)==std::string::npos
+                &&current.find(dest+"/matrix.dat")!=std::string::npos,"relocated public pointer outside destination");
+        Require(raw(dest+"/matrix.dat")=="matrix"&&raw(dest+"/detail/parameters.csv")=="parameters",
+                "lost relocated snapshot members");
+        e.memoryPublishedGenerations.clear();
+        Require(e.PublishMemoryMatrixGeneration(root+folder)==dest,"same snapshot published under two names");
+        struct stat st{};Require(lstat(original.c_str(),&st)!=0,"publication touched the source host path");
+    }
     {
         // An explicitly requested geometry export is a narrow exception to
         // the per-job namespace, never permission to accept another root file.

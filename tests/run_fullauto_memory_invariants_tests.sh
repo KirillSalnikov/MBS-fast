@@ -28,3 +28,14 @@ if [[ $(stat -f -c %T "$task_output") == btrfs ]]; then
         -Wl,--wrap=fstatvfs,--wrap=ioctl -ldl -pthread -o "$task_output/bin/btrfs-pressure"
     "$task_output/bin/btrfs-pressure" "$task_output/pressure.bin"
 fi
+"${CXX:-g++}" -std=c++11 -O2 "$task_root/tests/test_packed_checkpoint.cpp" -ldl -pthread -o "$task_output/bin/packed"
+mkdir -p "$task_output/packed"
+"$task_output/bin/packed" "$task_output/packed"
+"${CXX:-g++}" -std=c++11 -O2 "$task_root/tests/test_backing_volume.cpp" -ldl -pthread \
+    -Wl,--wrap=statvfs,--wrap=fstatvfs -o "$task_output/bin/backing-volume"
+"$task_output/bin/backing-volume" "$task_output/volume.bin"
+"${CXX:-g++}" -std=c++11 -O2 "$task_root/tests/test_checkpoint_short_io.cpp" -ldl -pthread \
+    -Wl,--wrap=write,--wrap=pwrite,--wrap=pread -o "$task_output/bin/short-io"
+"$task_output/bin/short-io" "$task_output/short-io.bin"
+"${CXX:-g++}" -std=c++11 -O2 "$task_root/tests/test_fullauto_worker_log.cpp" -o "$task_output/bin/worker-log"
+"$task_output/bin/worker-log"

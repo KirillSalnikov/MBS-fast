@@ -286,6 +286,20 @@ MBS_GPU_STREAM_BEAMS=1 gpu/bin/mbs_po_gpu_float_ds \
   --fullauto-checkpoint-seconds 300 --close --output results/column200
 ```
 
+Use `--checkpoint` for jobs you plan to resume. In memory mode it requests
+a snapshot every 300 seconds unless you set another interval. With the
+Zstandard runtime installed, fullauto writes a lossless V3 checkpoint and
+appends only changes at each save. It keeps separate seed estimates, sample
+ranges and paired corrections. V1 and V2 remain readable. Reading V3 requires
+`libzstd`. Keep the entire output directory and a backup before upgrading.
+See [checkpoint verification and offline compression](docs/FULLAUTO_RU.md#проверка-и-упаковка-остановленного-расчёта).
+
+The default keeps the checkpoint after convergence. To reclaim space on
+success, add `--fullauto-delete-checkpoint` to a checkpointed run. Fullauto
+verifies the published matrix, integrals, parameters and status on disk first.
+Interrupted, failed, depth-fallback and unconverged runs keep recovery data.
+Deleting the checkpoint precludes continuing that sampling history.
+
 With memory storage and periodic checkpoints enabled, a scheduler can create
 `results/column200/yield_after_checkpoint`. The controller publishes a durable
 snapshot at the next safe transaction boundary and returns **75**. Remove the

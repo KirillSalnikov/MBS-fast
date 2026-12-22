@@ -886,6 +886,16 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
         }
         if(args.IsCatched("fullauto_checkpoint_seconds"))
             RequireNonnegativeInt(args,"fullauto_checkpoint_seconds");
+        if(args.IsCatched("fullauto_delete_checkpoint")){
+            if((args.IsCatched("fullauto_storage")&&args.GetStringValue("fullauto_storage")=="legacy")
+                    ||args.IsCatched("fullauto_refine_window"))
+                Fail("--fullauto-delete-checkpoint is only for fullauto memory storage.",
+                     "remove it for legacy files or a refinement window.");
+            if(args.IsCatched("fullauto_checkpoint_seconds")
+                    ? IntValue(args,"fullauto_checkpoint_seconds")<=0 : !args.IsCatched("checkpoint"))
+                Fail("--fullauto-delete-checkpoint requires checkpointing.",
+                     "supply --checkpoint or a positive --fullauto-checkpoint-seconds.");
+        }
         if(args.IsCatched("fullauto_memory_mib"))
             RequirePositiveInt(args,"fullauto_memory_mib");
         if(args.IsCatched("fullauto_initial_model")){

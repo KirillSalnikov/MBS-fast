@@ -286,6 +286,43 @@ class Suite:
         self.receipt['final_exports'] = exports
         self.save()
 
+    def check_checkpoint_retention(self):
+        flag = '--fullauto-delete-checkpoint'
+        for case in ('po_coherent', 'go'):
+            for mode in ('keep', 'discard', 'incomplete', 'compact'):
+                label = 'retention_' + case + '_' + mode
+                output = self.root / label
+                folder = output / 'work' if mode == 'compact' else output
+                command = self.command(case, output, 'memory', checkpoint=True)
+                if mode != 'incomplete':
+                    command[command.index('--fullauto') + 1] = '.5'
+                    command[command.index('--max-orientations') + 1] = '4096' if case == 'go' else '128'
+                    command[command.index('--fullauto-max-rounds') + 1] = '8' if case == 'go' else '2'
+                if mode != 'keep':
+                    command.append(flag)
+                if mode == 'compact':
+                    command += ['--fullauto-layout', 'compact']
+                self.run(label, command, expected=(3,) if mode == 'incomplete' else (0,))
+                saved = folder / 'fullauto_checkpoint.bin'
+                if mode == 'incomplete':
+                    assert saved.stat().st_size and not load(folder / 'fullauto_storage.json')['checkpoint_retired']
+                    continue
+                assert load(folder / 'fullauto_status.json')['status'] == 'converged'
+                final = folder / 'mueller_fullauto.dat'
+                original = final.read_bytes()
+                assert original and (folder / 'mueller_fullauto_integrals.tsv').stat().st_size
+                if mode == 'keep':
+                    assert saved.stat().st_size
+                    assert not load(folder / 'fullauto_storage.json')['delete_checkpoint_on_success']
+                    self.run(label + '_retire', command + [flag], expected=(0,))
+                    assert final.read_bytes() == original
+                if mode == 'compact':
+                    assert (output / 'latest' / 'mueller_bins.dat').stat().st_size
+                storage = load(folder / 'fullauto_storage.json')
+                assert storage['checkpoint_retired'] and not storage['resume_enabled'] and not saved.exists()
+                assert load(folder / 'fullauto_status.json')['status'] == 'converged'
+                assert (folder / 'final_outputs.fnv').stat().st_size
+
     def check_automatic_depth(self):
         captures = {}
         for mode in ['legacy', 'memory']:
@@ -373,6 +410,7 @@ class Suite:
         self.save()
 
         self.check_completed_exports()
+        self.check_checkpoint_retention()
         self.check_automatic_depth()
 
         if self.args.crash:
