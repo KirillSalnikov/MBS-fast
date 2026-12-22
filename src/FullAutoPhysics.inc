@@ -8,7 +8,7 @@ void SaveSelectedDepth(Engine& e,int selected){
     e.Log("physical_depth_selected","{\"target_depth\":"+Number(selected)+",\"start\":"+Number(e.depthStart)+",\"maximum\":"+Number(e.depthMaximum)+",\"budget\":"+Number(e.depthBudget)+"}");
 }
 struct DepthResidual {double upper=0,lower=0,mean=0,interval=0;};
-DepthResidual DepthDifference(const Samples& first,const Samples& second,bool go,size_t bins,bool ratios=true,const Matrix* requestedScale=nullptr,std::vector<DepthResidual>* perRow=nullptr){
+DepthResidual DepthDifference(const Samples& first,const Samples& second,bool go,size_t bins,bool ratios=true,const Matrix* requestedScale=nullptr,std::vector<DepthResidual>* perRow=nullptr,const std::vector<bool>* mask=nullptr){
     const auto a=Mean(first),b=Mean(second);const auto& scale=requestedScale?*requestedScale:b;
     const auto delta=Subtract(second,first);const auto mean=Mean(delta),variance=Variance(delta);
     DepthResidual total;if(perRow)perRow->clear();
@@ -18,8 +18,10 @@ DepthResidual DepthDifference(const Samples& first,const Samples& second,bool go
             if(!std::isfinite(bias)||!std::isfinite(ci)){result.upper=1e100;return;}
             result.upper=std::max(result.upper,bias+ci);result.lower=std::max(result.lower,std::max(0.,bias-ci));
             result.mean=std::max(result.mean,bias);result.interval=std::max(result.interval,ci);};
-        auto finish=[&](){total.upper=std::max(total.upper,result.upper);total.lower=std::max(total.lower,result.lower);
-            total.mean=std::max(total.mean,result.mean);total.interval=std::max(total.interval,result.interval);if(perRow)perRow->push_back(result);};
+        auto finish=[&](){if(perRow)perRow->push_back(result);
+            if(mask&&!mask->empty()&&!mask->at(row))return;
+            total.upper=std::max(total.upper,result.upper);total.lower=std::max(total.lower,result.lower);
+            total.mean=std::max(total.mean,result.mean);total.interval=std::max(total.interval,result.interval);};
         if(!std::isfinite(scale[row][0])){result.upper=1e100;finish();continue;}
         if(!(scale[row][0]>0)){
             if(!go||row<bins||mean[row][0]!=0||variance[row][0]!=0)result.upper=1e100;
@@ -45,8 +47,8 @@ DepthResidual DepthDifference(const Samples& first,const Samples& second,bool go
         finish();
     }return total;
 }
-double PhysicalDepthBound(const Samples& first,const Samples& second,const Matrix& reference,bool go,size_t bins,bool ratios){
-    return DepthDifference(first,second,go,bins,ratios,&reference).upper;
+double PhysicalDepthBound(const Samples& first,const Samples& second,const Matrix& reference,bool go,size_t bins,bool ratios,const std::vector<bool>* mask){
+    return DepthDifference(first,second,go,bins,ratios,&reference,nullptr,mask).upper;
 }
 void PrepareDepthPhi(Engine& e,const std::vector<double>& x){
     if(e.fixedPhi)return;
