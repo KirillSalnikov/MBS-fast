@@ -7,6 +7,7 @@
 #include <functional>
 #include <exception>
 #include "FullAuto.h"
+#include "FullAutoPhiCost.h"
 #include "AnalyticFacetAverage.h"
 #include "TraceCachePolicy.h"
 #include "FullAutoPhiTileMemory.h"
@@ -1211,6 +1212,7 @@ struct Engine {
     std::string controlPolicy="auto";int thetaAuditCount=0;
     bool extendCutoffChild=false,reuseCutoffDepth=false,shareMiddleDepth=false;
     bool phiScoreFloor=false,unknownRoundFeedback=false,pricedSubround=false;
+    bool phiRowCost=false;
     bool costedInterpolationKnots=false,packColumnSuffix=false;
 
     static bool PlanningOption(const char* name,bool fallback){
@@ -1228,7 +1230,9 @@ struct Engine {
         extendCutoffChild=PlanningOption("MBS_FULLAUTO_EMBEDDED_PREFIX_GROWTH",defaults)&&coherent&&!go&&incremental&&angularCache;
         reuseCutoffDepth=PlanningOption("MBS_FULLAUTO_CUTOFF_DEPTH_WINDOWS",defaults)&&extendCutoffChild&&depthSharing;
         shareMiddleDepth=PlanningOption("MBS_FULLAUTO_SHARE_MIDDLE_DEPTH",defaults)&&reuseCutoffDepth;
-        phiScoreFloor=PlanningOption("MBS_FULLAUTO_PHI_SCORE_FLOOR",defaults)&&coherent&&!go&&!fixedPhi;
+        phiRowCost=args.IsCatched("fullauto_phi_cost") && args.GetStringValue("fullauto_phi_cost")=="rows";
+        // The peak-error lower bound is not a bound for the mean row cost.
+        phiScoreFloor=PlanningOption("MBS_FULLAUTO_PHI_SCORE_FLOOR",defaults)&&coherent&&!go&&!fixedPhi&&!phiRowCost;
         unknownRoundFeedback=PlanningOption("MBS_FULLAUTO_UNKNOWN_ROUND_FEEDBACK",defaults);
         pricedSubround=PlanningOption("MBS_FULLAUTO_PRICED_SUBROUND",defaults)&&unknownRoundFeedback;
     }
@@ -1243,7 +1247,7 @@ struct Engine {
     int PhiForTheta(size_t id)const{const auto p=thetaPhi.find(id);return p==thetaPhi.end()?phi:p->second;}
     bool depthSharing=true,depthVerified=false,nonconvexGeometry=false;
     bool DepthSharingRequested(){
-        return !go&&!nonconvexGeometry&&On("fullauto_depth_share");
+        return !go&&!nonconvexGeometry&&!UsesIntegratedPhi(args)&&On("fullauto_depth_share");
     }
     bool completedCheckpoint=false;
     bool automaticJoinedRosette=false;
@@ -1313,9 +1317,15 @@ struct Engine {
             +",\"depth_accuracy_scope\":"+Quoted(depthFallback?"unverified at requested maximum":autoDepth?"automatic finite-depth pilot":"explicit fixed depth")
             +",\"accuracy_conditional_on_fixed_depth\":"+std::string(depthFallback?"true":"false");
     }
+    std::string PhiIntegrationFields() const {
+        if(args.IsCatched("phi_fourier"))return R"(,"azimuth_integration":"fourier_parseval","phi_is_output_cell":true)";
+        if(args.IsCatched("phi_bandlimit"))return R"(,"azimuth_integration":"bessel_bandlimit","phi_is_output_cell":true)";
+        if(phiRowCost)return R"(,"phi_cost":"rows")";
+        return "";
+    }
     std::string Parameters(const std::string& state)const{
         std::ostringstream out;out<<"{\"configuration_fnv1a64\":"<<Quoted(signature)<<",\"binary_fnv1a64\":"<<Quoted(binaryHash)
-            <<DepthAccuracyFields()<<",\"working_storage\":"<<MemoryStorageReport()
+            <<PhiIntegrationFields()<<DepthAccuracyFields()<<",\"working_storage\":"<<MemoryStorageReport()
             <<",\"compatible_origin_binary_fnv1a64\":"<<Quoted(compatibleHash)
             <<RefinementFields()<<GOCheckFields()<<",\"requested_options\":"<<requestedOptions<<",\"effective_worker_base\":[";
         for(size_t i=0;i<base.size();++i)out<<(i?",":"")<<Quoted(base[i]);
@@ -1402,6 +1412,12 @@ struct Engine {
         coherent=!go&&!args.IsCatched("incoh");
         nonconvexGeometry=nonconvex;depthSharing=DepthSharingRequested();
         fixedPhi=args.IsCatched("nphi")?args.GetIntValue("nphi"):(args.IsCatched("grid")?args.GetIntValue("grid",args.GetArgNumber("grid")-2):0);
+        if(UsesIntegratedPhi(args)) {
+            // This slot holds the average over the full azimuth.
+            fixedPhi=1;
+            phiRecheck=false;
+            polarControls=false;
+        }
         // CUDA PO starts from the orientation pipeline (CPU tracing overlaps GPU
         // diffraction; its two host packets share the same memory budget).
         // Kernel calibration still times the plain layout and can select it;
@@ -1485,6 +1501,9 @@ struct Engine {
 
         controlPolicy=args.IsCatched("fullauto_controls")?args.GetStringValue("fullauto_controls"):((args.IsCatched("analytic_facet_average")||args.IsCatched("analytic_shadow_control"))?"on":"auto");
         if(controlPolicy=="auto"&&(args.IsCatched("analytic_facet_average")||args.IsCatched("analytic_shadow_control")))controlPolicy="on";
+        // The sampled controls use individual azimuths. They would be
+        // inconsistent with a worker returning only the full integral.
+        if(UsesIntegratedPhi(args))controlPolicy="off";
         // These controls are facet SELF intensities, with a Haar mean of the
         // same scalar function. F + b*(E[C]-C) is valid for both a coherent
         // field intensity and an incoherent per-beam Mueller sum. No coherent
@@ -1699,6 +1718,7 @@ struct Engine {
             if(costedInterpolationKnots)fingerprint<<"interpolation_knot_work_v1=1\n";
         }
         if(phiScoreFloor)fingerprint<<"phi_validation_score_floor_v1=1\n";
+        if(phiRowCost)fingerprint<<"phi_row_cost_v1=1\n";
         const bool fingerprintMemory=MemoryPath(root)||Exists(root+"/memory_storage_v1.txt")
             ||((!args.IsCatched("fullauto_storage")||args.GetStringValue("fullauto_storage")!="legacy")
                 &&((args.IsCatched("fullauto_storage")&&args.GetStringValue("fullauto_storage")=="memory")
@@ -1849,7 +1869,7 @@ struct Engine {
             <<",\"execution_budget\":"<<((resourcePolicy=="auto"||config.useGpu)?eps/1024:0)<<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
             <<",\"rotation_beta_factor\":"<<rotationBeta<<",\"rotation_gamma_factor\":"<<rotationGamma<<",\"rotation_budget\":"<<((rotationBeta>1||rotationGamma>1)?eps/256:0)
             <<",\"cutoff_estimator\":"<<Quoted(balancedCorrection?CutoffEstimator():"direct")<<",\"cutoff_correction_fraction\":"<<(balancedCorrection?.125:0)<<",\"cutoff_off_correction_nominal_fraction\":"<<(balancedCorrection?(StagedCutoff()?1./64:.125):0)<<",\"cutoff_correction_minimum_count\":64"<<",\"selected_cutoff\":"<<Quoted(selectedCutoff)<<",\"cutoff_budget\":"<<(selectedCutoff!="requested"&&selectedCutoff!="off"?eps/8:0)<<",\"max_cutoff_residual95\":"<<cutoffError
-            <<angularSamplingStatus<<",\"coherent\":"<<(coherent?"true":"false")<<",\"fixed_phi\":"<<fixedPhi<<",\"scope\":\"eight-seed pointwise intervals; interpolation guards on requested grid; mirror paired pilot when enabled; current target physics; final audit policy is reported separately; no global simultaneous confidence claim\"}\n";
+            <<PhiIntegrationFields()<<angularSamplingStatus<<",\"coherent\":"<<(coherent?"true":"false")<<",\"fixed_phi\":"<<fixedPhi<<",\"scope\":\"eight-seed pointwise intervals; interpolation guards on requested grid; mirror paired pilot when enabled; current target physics; final audit policy is reported separately; no global simultaneous confidence claim\"}\n";
         Record(root+"/fullauto_status.json",s.str());
         if(status=="converged")Record(root+"/final_parameters.json",Parameters(s.str()));
         std::cout<<"fullauto "<<status<<" round="<<round<<" theta="<<nodes;
@@ -3359,6 +3379,8 @@ struct Engine {
             if(!nearby.empty())phiCandidates=nearby;
         }
         const bool scoreFloor=phiScoreFloor&&controls;
+        Samples previousRaw;
+        int previousRule=0,previousCount=0;
         size_t meanRejected=0;
         if(scoreFloor&&working){
             const auto prior=std::find(phiCandidates.begin(),phiCandidates.end(),previousPhi);
@@ -3428,6 +3450,14 @@ struct Engine {
                 }
                 train=PhiPilotStage(fitParts,calibrationCount,training,depth,x,&packedPhi);
             }
+            Samples raw;
+            if(phiRowCost){
+                raw=adjusted;
+                // A facet worker may already have replaced M11 in the
+                // matrix file. Compare the paired, unadjusted estimates.
+                if(controls)for(size_t s=0;s<valid.size();++s)
+                    for(size_t r=0;r<x.size();++r)raw[s][r][0]=valid[s].controls[r][0];
+            }
             std::vector<std::array<double,2>> fitted(x.size(),{{0.,0.}});
             std::vector<std::array<Mueller,2>> fittedPolar(x.size());std::array<int,16> accepted{};
             if(controls)for(size_t r=0;r<x.size();++r){
@@ -3478,7 +3508,20 @@ struct Engine {
             // If every bounded pilot is inconclusive, use a documented raw
             // matrix scheduling proxy. Never rank all candidates by 1e100.
             const double schedulingError=resolved?uncertainty:(FullAutoScheduling::Resolved(stats.maxInterval)?stats.maxInterval:1e25);
-            const double pointwiseMultiplier=std::max(double(initial)/calibrationCount,std::pow(schedulingError/statistical,2));
+            const double minimumMultiplier=double(initial)/calibrationCount;
+            const double peakMultiplier=std::max(minimumMultiplier,std::pow(schedulingError/statistical,2));
+            const double pointwiseMultiplier=phiRowCost && resolved
+                ? FullAutoPhiCost::RowMultiplier(stats,ratios,statistical,minimumMultiplier)
+                : peakMultiplier;
+            std::string costDetails;
+            if(phiRowCost){
+                double nested=-1.;
+                if(previousRule*2==candidate && previousCount==calibrationCount)
+                    nested=FullAutoPhiCost::NestedRms(previousRaw,raw);
+                previousRaw.swap(raw);previousRule=candidate;previousCount=calibrationCount;
+                costDetails=",\"peak_multiplier\":"+Number(peakMultiplier)
+                    +",\"paired_half_phi_rms_M11\":"+(nested<0.?std::string("null"):Number(nested));
+            }
             // The final incoherent decision also resolves angular contrasts.
             // Rank the already computed pilots against that same contract;
             // this forecast never requests additional pilots or accepts a
@@ -3497,7 +3540,7 @@ struct Engine {
             // times. Do not make the first cold phi/kernel candidate lose
             // solely because it prepared authoritative analytic rows.
             const double score=seconds*multiplier+setup;
-            const std::string angularDetails=",\"angular_pilot_finite\":"+std::string(angularCost.finite?"true":"false")
+            const std::string angularDetails=costDetails+",\"angular_pilot_finite\":"+std::string(angularCost.finite?"true":"false")
                 +",\"angular_max_noise95_scaled_M11\":"+Number(angularCostEnabled?angularCost.maximumNoise95:0.)
                 +",\"angular_worst_element\":"+Number(angularCost.worstElement)
                 +",\"angular_worst_normalized\":"+(angularCost.worstNormalized?"true":"false")
@@ -3536,8 +3579,8 @@ struct Engine {
         std::ostringstream polar;polar<<"theta_deg";for(int j=0;j<16;++j)polar<<" R_M"<<j/4+1<<j%4+1<<" S_M"<<j/4+1<<j%4+1;polar<<'\n'<<std::setprecision(17);
         for(size_t r=0;r<x.size();++r){polar<<x[r];for(int j=0;j<16;++j)polar<<' '<<(j?selectedPolar[r][0][j]:selected[r][0])<<' '<<(j?selectedPolar[r][1][j]:selected[r][1]);polar<<'\n';}
         Record(root+"/polarization_weights.tsv",polar.str());const std::string weightPath=WriteWeights(x);
-        std::ostringstream c;c<<"{\"selected_phi\":"<<phi<<",\"block\":"<<kernel.block<<",\"pipeline\":"<<(kernel.pipeline?"true":"false")<<",\"warp\":"<<Quoted(kernel.warp)<<",\"pilot_count\":"<<(solePlainPhi?0:pilot)<<",\"score\":"<<(solePlainPhi?"null":Number(best))<<",\"weights\":"<<Quoted(weightPath)<<",\"phi_candidates\":"<<candidatesJson.str()
-          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"single_phi_without_controls\":"<<(solePlainPhi?"true":"false")<<",\"score_model\":"<<Quoted(solePlainPhi?"single allowed phi; no fit or ranking":!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
+        std::ostringstream c;c<<"{\"selected_phi\":"<<phi<<PhiIntegrationFields()<<",\"block\":"<<kernel.block<<",\"pipeline\":"<<(kernel.pipeline?"true":"false")<<",\"warp\":"<<Quoted(kernel.warp)<<",\"pilot_count\":"<<(solePlainPhi?0:pilot)<<",\"score\":"<<(solePlainPhi?"null":Number(best))<<",\"weights\":"<<Quoted(weightPath)<<",\"phi_candidates\":"<<candidatesJson.str()
+          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"single_phi_without_controls\":"<<(solePlainPhi?"true":"false")<<",\"score_model\":"<<Quoted(solePlainPhi?"single allowed phi; no fit or ranking":phiRowCost?"mean of per-row pilot work with minimum production count":!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
           <<",\"control_training_required\":"<<(controls?"true":"false")<<",\"training_scrambles_per_phi\":"<<(controls?8:0)
           <<",\"validation_scrambles_per_phi\":"<<(solePlainPhi?0:8)<<",\"independent_training_validation\":"<<(solePlainPhi?"false":"true")<<",\"mirror_gamma\":"<<(mirror?"true":"false")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)<<"}";
         Record(root+"/calibration.json",c.str());

@@ -335,6 +335,8 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
          "Per-theta multilevel Sobol budgets: auto (default, cost-gated), on (force local), off (global reference)."},
         {"fullauto_ratios", "fullauto-ratio-accuracy", 1, "MODE", "Orientation",
          "Also bound normalized Mij/M11 using paired Fieller intervals: on (default), off."},
+        {"fullauto_phi_cost", "fullauto-phi-cost", 1, "peak|rows", "Orientation",
+         "Rank azimuth rules by worst pilot error (peak, default) or predicted work per theta row (rows, coherent local PO). Both retain all convergence tests."},
         {"fullauto_phi_recheck", "fullauto-phi-recheck", 1, "MODE", "Orientation",
          "Recheck phi after the dense pilot and, once per depth, on persistently noisy working angles with independent cost-gated confirmation: on (default), off. Explicit phi/pilot settings are retained."},
         {"fullauto_polar_controls", "fullauto-polarization-controls", 1, "MODE", "Orientation",
@@ -403,6 +405,10 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
         {"nphi", "phi-points", 1, "N", "Scattering grid",
          "Explicit scattering-azimuth count used for the equivalent laboratory-alpha average. Overrides NPHI embedded in --scattering-grid.",
          false, {"alpha-points"}},
+        {"phi_fourier", "phi-fourier", 0, "", "Scattering grid",
+         "Experimental CPU PO: integrate the complete coherent azimuth by polygon Fourier modes and Parseval. Use --fullauto, --so3-rule or --sobol-seed with --haar-alpha. One output cell holds the mean."},
+        {"phi_bandlimit", "phi-bandlimit", 0, "", "Scattering grid",
+         "Experimental CUDA PO: compute the azimuth mean on per-theta periodic grids sized from the Bessel tail of the coherent intensity. Same output and orientation modes as --phi-fourier."},
         {"phi_subrules", "phi-subrules", 1, "N[,N...]", "Scattering grid",
          "Worker option: also write the azimuth average of each smaller rule N (P/N a power of two, P = --phi-points) from the same cells, under OUTPUT/phi_N/. Seeded Haar Sobol PO only.", true},
         {"max_theta_points", "max-theta-points", 1, "N", "Scattering grid",
@@ -563,11 +569,16 @@ std::string CliCanonicalFlag(const std::string &keyOrAlias)
     return FlagToken(spec ? spec->canonical : keyOrAlias);
 }
 
+bool UsesIntegratedPhi(const ArgPP &args)
+{
+    return args.IsCatched("phi_fourier") || args.IsCatched("phi_bandlimit");
+}
+
 const char *FullAutoOptionPolicy(const std::string &key)
 {
-    static const std::set<std::string> controller={"fullauto","checkpoint","fullauto_layout","fullauto_storage","fullauto_checkpoint_seconds","fullauto_delete_checkpoint","fullauto_memory_mib","fullauto_refine_window","fullauto_resume_compatible","fullauto_relocate","fullauto_initial_model","fullauto_depth_pilot","fullauto_depth_order","fullauto_depth_search","fullauto_go_check_range","fullauto_depth_percent","fullauto_depth_start","fullauto_depth_max","fullauto_cpu_workers","fullauto_pilot","fullauto_kernel","fullauto_initial","fullauto_correction","fullauto_rounds","fullauto_theta_range","fullauto_theta_audit","fullauto_theta_start","fullauto_gpus","fullauto_gpu_workers","fullauto_dispatch_gpus","fullauto_dispatch_threads","fullauto_dispatch_pipeline","fullauto_audit_angular","fullauto_short_packets","fullauto_resources","fullauto_rotation","fullauto_cutoffs","fullauto_cutoff_upgrade","fullauto_mirror","fullauto_symmetry_checks","fullauto_angular_cache","fullauto_controls","fullauto_workers","fullauto_trace","fullauto_work_queue","fullauto_incremental","fullauto_orientation_block","fullauto_local","fullauto_ratios","fullauto_phi_recheck","fullauto_polar_controls","fullauto_final_audit","fullauto_final_checks","fullauto_physics_audit","fullauto_depth_share"};
+    static const std::set<std::string> controller={"fullauto","checkpoint","fullauto_layout","fullauto_storage","fullauto_checkpoint_seconds","fullauto_delete_checkpoint","fullauto_memory_mib","fullauto_refine_window","fullauto_resume_compatible","fullauto_relocate","fullauto_initial_model","fullauto_depth_pilot","fullauto_depth_order","fullauto_depth_search","fullauto_go_check_range","fullauto_depth_percent","fullauto_depth_start","fullauto_depth_max","fullauto_cpu_workers","fullauto_pilot","fullauto_kernel","fullauto_initial","fullauto_correction","fullauto_rounds","fullauto_theta_range","fullauto_theta_audit","fullauto_theta_start","fullauto_gpus","fullauto_gpu_workers","fullauto_dispatch_gpus","fullauto_dispatch_threads","fullauto_dispatch_pipeline","fullauto_audit_angular","fullauto_short_packets","fullauto_resources","fullauto_rotation","fullauto_cutoffs","fullauto_cutoff_upgrade","fullauto_mirror","fullauto_symmetry_checks","fullauto_angular_cache","fullauto_controls","fullauto_workers","fullauto_trace","fullauto_work_queue","fullauto_incremental","fullauto_orientation_block","fullauto_local","fullauto_ratios","fullauto_phi_cost","fullauto_phi_recheck","fullauto_polar_controls","fullauto_final_audit","fullauto_final_checks","fullauto_physics_audit","fullauto_depth_share"};
     if(controller.count(key))return "controller";
-    static const std::set<std::string> fixed={"trace_cache_mb","po_prepare_threads","po_trace_backend","method","po","go","incoh","karczewski","legacy_sign","p","rosette_joined","pf","rs","k_eq","ri","w","n","abs","abs_points","sym","geometry","forced_nonconvex","forced_convex","r","haar_alpha","analytic_facet_average","analytic_shadow_control","analytic_mean_cache","analytic_mean_threads","mirror_gamma","grid","tgrid","nphi","backend","gpu","cpu","threads","chunk","orientation_pipeline","gpu_trace","no_gpu_trace","trace_prefilter","no_trace_prefilter","trace_prefilter_margin","trace_prefilter_stats","cutoff_profile","beam_cutoff","beam_cutoff_j","beam_cutoff_area","beam_cutoff_importance","trace_cutoff","trace_cutoff_j","trace_cutoff_area","trace_cutoff_importance","trace_max_beams","trace_limit_retries","trace_retry_factor","o","close","log","no_text_reports","shadow_off","po_shadow_model","full_only","save_geometry","ot_phase_avg","ot_phase_shift","ot_ping","allow_experimental_environment","owen_seeds"};
+    static const std::set<std::string> fixed={"trace_cache_mb","po_prepare_threads","po_trace_backend","method","po","go","incoh","karczewski","legacy_sign","p","rosette_joined","pf","rs","k_eq","ri","w","n","abs","abs_points","sym","geometry","forced_nonconvex","forced_convex","r","haar_alpha","analytic_facet_average","analytic_shadow_control","analytic_mean_cache","analytic_mean_threads","mirror_gamma","grid","tgrid","nphi","phi_fourier","phi_bandlimit","backend","gpu","cpu","threads","chunk","orientation_pipeline","gpu_trace","no_gpu_trace","trace_prefilter","no_trace_prefilter","trace_prefilter_margin","trace_prefilter_stats","cutoff_profile","beam_cutoff","beam_cutoff_j","beam_cutoff_area","beam_cutoff_importance","trace_cutoff","trace_cutoff_j","trace_cutoff_area","trace_cutoff_importance","trace_max_beams","trace_limit_retries","trace_retry_factor","o","close","log","no_text_reports","shadow_off","po_shadow_model","full_only","save_geometry","ot_phase_avg","ot_phase_shift","ot_ping","allow_experimental_environment","owen_seeds"};
     static const std::set<std::string> limits={"maxorient","max_theta_points","max_phi_points","convergence_passes","adaptive_config"};
     if(fixed.count(key))return "fixed";
     if(limits.count(key))return "limit";

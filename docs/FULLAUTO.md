@@ -7,6 +7,12 @@ extended Russian explanation and worked parameter definitions, see
 For coherent PO the [optional contour build](../gpu/README.md#double-single-contour-profile)
 uses the same FullAuto controls. For a reusable operator on a homogeneous
 faceted particle see [T-matrix mode](MANUAL.md#t-matrix-mode).
+
+For coherent PO, `--fullauto-phi-cost rows` prices local per-theta work
+when ranking discrete azimuth rules. To integrate the complete azimuth
+at each incident direction, use `--phi-fourier` on CPU or the numerically
+sampled `--phi-bandlimit` on CUDA. These are mutually exclusive.
+See the [azimuth guide](AZIMUTH_FOURIER_RU.md) for formulas and tests.
 Use the two workflows separately.
 
 ## Start with the physical inputs

@@ -417,6 +417,35 @@ int main()
     });
     {
         auto core=std::vector<std::string>{"--method","po","--backend","cpu","--particle","1",".2",".1","--ri","1.31","0","-w","1","--fullauto",".01"};
+        auto fourier=core;
+        fourier.push_back("--phi-fourier");
+        ExpectSuccess("FullAuto with analytic azimuth",fourier);
+        for(const auto& extra:std::vector<std::vector<std::string>>{
+                {"--incoherent"},{"--fullauto-analytic-controls","on"},{"--fullauto-depth-sharing","on"},
+                {"--fullauto-phi-cost","rows"},{"--fullauto-phi-recheck","on"},
+                {"--max-phi-points","4"},{"--phi-points","16"}}) {
+            auto bad=fourier;
+            bad.insert(bad.end(),extra.begin(),extra.end());
+            ExpectFailure("Fourier rejects "+extra.front(),bad,"--phi-fourier");
+        }
+        auto bands=core;
+        bands.push_back("--phi-bandlimit");
+        ExpectFailure("bandlimit needs CUDA",bands,"requires CUDA");
+        bands[3]="cuda";
+        (void)ParseConfig(bands,true,true);
+        bands.back()="--phi-fourier";
+        ExpectFailureForBuild("Fourier needs CPU",bands,true,true,"requires CPU");
+        auto rows=core;
+        rows.insert(rows.end(),{"--fullauto-phi-cost","rows"});
+        ExpectSuccess("per-row FullAuto phi score",rows);
+        for(const auto& extra:std::vector<std::vector<std::string>>{
+                {"--phi-points","16"},{"--incoherent"},{"--fullauto-local-orientations","off"}}) {
+            auto bad=rows;
+            bad.insert(bad.end(),extra.begin(),extra.end());
+            ExpectFailure("per-row score rejects "+extra.front(),bad,"--fullauto-phi-cost");
+        }
+        rows.back()="global";
+        ExpectFailure("invalid phi score",rows,"choose peak or rows");
         auto inc=core;inc.push_back("--incoherent");ExpectSuccess("fullauto incoherent sampling",inc);
         auto controlled=inc;controlled.insert(controlled.end(),{"--fullauto-analytic-controls","on","--fullauto-polarization-controls","on"});ExpectSuccess("incoherent fullauto permits intensity controls",controlled);
         auto pairedInc=inc;pairedInc.insert(pairedInc.end(),{"--fullauto-depth-sharing","on"});ExpectSuccess("incoherent fullauto permits verified depth sharing",pairedInc);
@@ -1112,6 +1141,14 @@ int main()
     // --phi-subrules: smaller azimuth rules from one request's cells. The
     // request count divided by each rule must be a power of two.
     const auto subrules=std::vector<std::string>{"--method","po","--backend","cpu","--particle","1","1","1","--ri","1.3116","0","--wavelength-um","1","--max-reflections","4","--sobol-seed","64","11","--haar-alpha","--phi-points","64"};
+    {
+        auto a=subrules;
+        a.back()="1";
+        a.push_back("--phi-fourier");
+        ExpectSuccess("seeded Fourier mean",a);
+        a.erase(std::find(a.begin(),a.end(),"--haar-alpha"));
+        ExpectFailure("seeded Fourier needs Haar directions",a,"--haar-alpha");
+    }
     for(const std::string good:{"1,2,4,8,16,32","32","8"}){auto a=subrules;a.insert(a.end(),{"--phi-subrules",good});ExpectSuccess("phi subrules "+good,a);}
     {auto a=subrules;a[a.size()-1]="48";a.insert(a.end(),{"--phi-subrules","3,6,12,24"});ExpectSuccess("phi subrules of 48",a);
      a.back()="16";ExpectFailure("phi subrule stride not a power of two",a,"power of two");}

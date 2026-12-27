@@ -690,6 +690,10 @@ scale = (k_eq_target * lambda / (2*pi)) / r_eq_original
 
 ## Orientation grids
 
+For coherent physical optics, see [azimuth averaging](AZIMUTH_FOURIER_RU.md)
+for the Fourier–Bessel mean on CPU, adaptive periodic quadrature on CUDA
+and the per-angle work estimate for the sampled FullAuto rule.
+
 | Mode | Arguments | Best use | Notes |
 |---|---:|---|---|
 | `--oldauto` | `DIV` | Production regular grid | Grid step follows diffraction-limited angular scale; common values are `2`, `4`, `8`. |

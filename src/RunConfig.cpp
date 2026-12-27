@@ -976,6 +976,18 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
         if(args.IsCatched("fullauto_polar_controls")&&args.GetStringValue("fullauto_polar_controls")=="on"&&args.IsCatched("fullauto_controls")&&args.GetStringValue("fullauto_controls")=="off")
             Fail("polarization controls require analytic facet controls.","remove the polarization modifier or enable facet controls.");
         const int fixedPhi=args.IsCatched("nphi")?IntValue(args,"nphi"):(args.IsCatched("grid")?IntValue(args,"grid",args.GetArgNumber("grid")-2):0);
+        if (args.IsCatched("fullauto_phi_cost")) {
+            const auto cost=args.GetStringValue("fullauto_phi_cost");
+            if (cost!="peak" && cost!="rows")
+                Fail("Invalid --fullauto-phi-cost.","choose peak or rows.");
+            if (config.method!=RunMethod::PhysicalOptics || fixedPhi)
+                Fail("--fullauto-phi-cost requires automatic azimuth selection in PO.",
+                     "remove the explicit phi count or remove --fullauto-phi-cost.");
+            if (cost=="rows" && (args.IsCatched("incoh") ||
+                (args.IsCatched("fullauto_local") && args.GetStringValue("fullauto_local")=="off")))
+                Fail("--fullauto-phi-cost rows requires coherent local orientation refinement.",
+                     "use the default scoring mode for global or incoherent sampling.");
+        }
         if(fixedPhi&&args.IsCatched("max_phi_points")&&fixedPhi>IntValue(args,"max_phi_points"))
             Fail("fixed phi count exceeds --max-phi-points.","remove the conflicting explicit limit or increase it.");
         if(args.IsCatched("fullauto_controls")&&args.GetStringValue("fullauto_controls")=="off"&&(args.IsCatched("analytic_shadow_control")||args.IsCatched("analytic_mean_cache")||args.IsCatched("analytic_mean_threads")))
@@ -1570,6 +1582,41 @@ ThetaGridMode ValidateThetaGrid(const ArgPP &args, std::vector<std::string> &war
     return ThetaGridMode::Default;
 }
 
+void ValidateFourierAzimuth(const ArgPP &args, const RunConfig &config)
+{
+    if (!UsesIntegratedPhi(args)) return;
+    const bool analytic=args.IsCatched("phi_fourier");
+    const std::string flag=analytic?"--phi-fourier":"--phi-bandlimit";
+    if (analytic && args.IsCatched("phi_bandlimit"))
+        Fail("Select only one azimuth integrator.","choose --phi-fourier or --phi-bandlimit.");
+    if (config.useGpu==analytic)
+        Fail(flag+" requires "+(analytic?"CPU.":"CUDA."),
+             analytic?"use --backend cpu.":"use --backend cuda.");
+    if (config.method != RunMethod::PhysicalOptics ||
+        (!args.IsCatched("fullauto") && config.orientation != OrientationMode::SO3Rule &&
+         !(config.orientation == OrientationMode::SobolSeed && args.IsCatched("haar_alpha"))))
+        Fail(flag+" requires weighted coherent PO.",
+             "use --method po with --fullauto EPS, --so3-rule FILE or --sobol-seed N SEED --haar-alpha.");
+    for (const char *name : {"incoh", "coh_orient", "legacy_sign", "karczewski",
+         "analytic_facet_average", "analytic_backscatter", "noshadow_output", "paired_depth",
+         "analytic_shadow_control", "analytic_mean_threads", "analytic_mean_cache", "fullauto_phi_cost",
+         "phi_subrules", "max_phi_points", "fft", "fft_factor", "fft_tolerance", "auto_phi", "adaptive_phi",
+         "auto_tgrid", "adaptive_reflections", "multigrid", "multikeq", "multikeq_list", "jones"})
+        if (args.IsCatched(name))
+            Fail(flag+" is incompatible with "+CliCanonicalFlag(name)+".",
+                 "use one coherent particle size with a fixed theta grid and no control variates.");
+    for (const char *name : {"fullauto_depth_share","fullauto_controls","fullauto_polar_controls",
+                             "fullauto_phi_recheck"})
+        if (args.IsCatched(name) && args.GetStringValue(name)=="on")
+            Fail(flag+" is incompatible with "+CliCanonicalFlag(name)+" on.",
+                 "omit the modifier or switch it off.");
+    const int count = args.IsCatched("nphi") ? IntValue(args,"nphi") :
+        (args.IsCatched("grid") ? IntValue(args,"grid",args.GetArgNumber("grid")-2) : 0);
+    if (count > 1)
+        Fail(flag+" writes the full azimuth integral into one phi cell.",
+             "use --phi-points 1 or --scattering-grid 0 180 1 180.");
+}
+
 void ValidateSO3AzimuthIntegration(const ArgPP &args, OrientationMode mode)
 {
     if (mode != OrientationMode::SO3Quaternion)
@@ -1901,6 +1948,7 @@ RunConfig RunConfig::FromCommandLine(const ArgPP &args,
                      "remove it; extinction-only uses the full orientation domain and physical forward amplitude.");
     }
     config.thetaGrid = ValidateThetaGrid(args, config.warnings);
+    ValidateFourierAzimuth(args, config);
     ValidateSO3AzimuthIntegration(args, config.orientation);
     ValidateOrientationModifiers(args, config);
 

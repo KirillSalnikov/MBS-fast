@@ -424,6 +424,8 @@ static int RoundUpToMultiple(int value, int multiple)
 
 static int MirrorSafePhiCount(ArgPP &parser, int nphi)
 {
+    // The full integral occupies one cell. There are no azimuth samples to round.
+    if (UsesIntegratedPhi(parser)) return 1;
     if (nphi <= 0)
         return nphi;
     const bool fftRequested = parser.IsCatched("fft")
@@ -492,6 +494,10 @@ static void MakeMirrorGammaRangeConsistent(ArgPP &parser, Particle *particle,
 /// Apply --nphi override if present (highest priority for N_phi)
 void ApplyNphiOverride(ArgPP &parser, ScatteringRange &range)
 {
+    if (UsesIntegratedPhi(parser)) {
+        SetRangeNphi(parser, range, 1);
+        return;
+    }
     if (parser.IsCatched("nphi"))
     {
         int nphi = parser.GetIntValue("nphi", 0);
@@ -2874,6 +2880,8 @@ int RunCalculation(int argc, const char* argv[])
             tracer->m_analyticFacetAverage = args.IsCatched("analytic_facet_average");
             tracer->m_analyticFacetSamples = args.IsCatched("analytic_facet_samples");
             tracer->m_analyticAzimuthGaussian = args.IsCatched("analytic_azimuth_gaussian");
+            tracer->m_phiFourier = args.IsCatched("phi_fourier");
+            tracer->m_phiBandlimit = args.IsCatched("phi_bandlimit");
             tracer->m_analyticShadowControl = args.IsCatched("analytic_shadow_control")
                 ? args.GetStringValue("analytic_shadow_control",0) : "facets";
             tracer->m_analyticMeanCache=args.IsCatched("analytic_mean_cache")

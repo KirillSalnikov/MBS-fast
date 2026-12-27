@@ -892,7 +892,12 @@ int RunAdaptive(Engine& e){
         // On small grids startup, matrix assembly and tracing dominate. The
         // measured regressions do not justify grouping there; retain a
         // common budget. Explicit 'on' remains available for experiments.
-        if(e.localPolicy=="auto"&&e.theta.size()*size_t(e.phi)<=256)e.local=false;
+        // An integrated azimuth occupies one output cell but evaluates the
+        // entire cone. Pricing it as a single ray causes one noisy pole
+        // to repeat every expensive interior row. Row-cost pilots also
+        // explicitly assume that the production budgets are per row.
+        if(e.localPolicy=="auto" && !UsesIntegratedPhi(e.args) && !e.phiRowCost
+                && e.theta.size()*size_t(e.phi)<=256)e.local=false;
         e.TuneTracing(WorkingGrid(e,ids));
         e.TuneFinalResources(WorkingGrid(e,ids));
         SaveAdaptive(e,state);

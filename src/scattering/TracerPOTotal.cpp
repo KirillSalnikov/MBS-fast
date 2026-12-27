@@ -21,6 +21,7 @@
 #include "GpuChunkRetry.h"
 #include "CpuTraceSchedule.h"
 #include "AnalyticAzimuthGaussian.h"
+#include "AzimuthFourier.h"
 #include "cuda/GpuAnalyticFacet.h"
 #include <array>
 #include "Sobol.h"
@@ -1557,6 +1558,12 @@ static std::vector<std::vector<double>> AggregateSeedControlRows(
     for (const std::vector<double> &ctrl : seedCtrl)
         out.push_back(AggregateControlRows(ctrl, rows));
     return out;
+}
+
+static unsigned long long NextGpuPackCacheToken()
+{
+    static std::atomic<unsigned long long> token(1);
+    return token.fetch_add(1,std::memory_order_relaxed);
 }
 
 static matrix AzimuthAverageOutputMatrix(const Arr2D &src,
@@ -5605,8 +5612,29 @@ void TracerPOTotal::TraceFromSO3FullQuaternion(int nOrient)
 
 void TracerPOTotal::TraceFromSO3RuleFile(const std::string& path)
 {
-    const auto rule=ReadSO3RuleDegrees(path);std::vector<WeightedOrientation> orientations;orientations.reserve(rule.size());
-    for(const auto& row:rule){orientations.emplace_back(row.beta,row.gamma,row.weight);orientations.back().alpha=row.alpha;}
+    const auto rule=ReadSO3RuleDegrees(path);
+    std::vector<WeightedOrientation> orientations;
+    orientations.reserve(rule.size());
+    // Integrating a complete cone removes the laboratory azimuth offset.
+    // In a product rule trace each incident direction only once. Never bin
+    // neighbouring beta/gamma values or merge ordinary discrete rules.
+    std::map<std::pair<double,double>,size_t> directions;
+    for (const auto& row:rule) {
+        if (m_phiFourier || m_phiBandlimit) {
+            if (row.weight==0.) continue;
+            const auto key=std::make_pair(row.beta,row.gamma);
+            const auto pos=directions.emplace(key,orientations.size());
+            if (!pos.second) {
+                orientations[pos.first->second].weight+=row.weight;
+                continue;
+            }
+        }
+        orientations.emplace_back(row.beta,row.gamma,row.weight);
+        orientations.back().alpha=row.alpha;
+    }
+    if (m_mpiRank==0 && orientations.size()!=rule.size())
+        std::cout << "Integrated azimuth: " << rule.size() << " rule rows, "
+                  << orientations.size() << " distinct incident directions" << std::endl;
     TraceWeightedOrientations(orientations,"weighted full SO(3) Haar rule",M_PI,2*M_PI);
 }
 
@@ -6246,6 +6274,12 @@ void TracerPOTotal::TraceWeightedOrientations(
     // the diffraction loops in parallel with local Mueller accumulators.
     int nAz = handlerPO->m_sphere.nAzimuth;
     int nZen = handlerPO->m_sphere.nZenith;
+    int fourierMaxOrder=0;
+    AzimuthFourier::GridStats bandStats;
+    if ((m_phiFourier || m_phiBandlimit) && (nAz!=1 || !handlerPO->isCoh ||
+        handlerPO->IsGpuEnabled()!=m_phiBandlimit ||
+        computeNoShadow || m_pairedDepth || facetControl || analyticControl))
+        throw std::invalid_argument("Unsupported Fourier azimuth worker configuration");
     std::unique_ptr<Arr2D> pairedMatrices;
     double pairedExtinctionOt=0;
     if(m_pairedDepth){pairedMatrices.reset(new Arr2D(nAz+1,nZen+1,4,4));pairedMatrices->ClearArr();}
@@ -6299,7 +6333,7 @@ void TracerPOTotal::TraceWeightedOrientations(
 #ifdef USE_CUDA
     const auto* residentScattering=dynamic_cast<const ScatteringConvex*>(m_scattering);
     const bool directRequested=EnvEnabled("MBS_GPU_TRACE_CONVEX_DIRECT");
-    const bool directEligible=(!facetControl||residentFacetControl)&&!analyticControl&&!m_analyticFacetSamples
+    const bool directEligible=!m_phiBandlimit&&(!facetControl||residentFacetControl)&&!analyticControl&&!m_analyticFacetSamples
         &&!m_analyticAzimuthGaussian&&handlerPO->CanHandleResidentConvexGpu();
     const bool queueEligible=handlerPO->IsGpuEnabled()&&EnvEnabled("MBS_GPU_TRACE_CONVEX_QUEUE")
         &&residentScattering&&residentScattering->CanPrepareGpuInput()&&(!directRequested||directEligible);
@@ -6460,7 +6494,7 @@ void TracerPOTotal::TraceWeightedOrientations(
 
 #ifdef USE_CUDA
         const bool directRequested=allowResident && EnvEnabled("MBS_GPU_TRACE_CONVEX_DIRECT");
-        const bool directModeEligible=(!facetControl||residentFacetControl) && !analyticControl
+        const bool directModeEligible=!m_phiBandlimit && (!facetControl||residentFacetControl) && !analyticControl
             && !m_analyticFacetSamples && !m_analyticAzimuthGaussian
             && handlerPO->CanHandleResidentConvexGpu();
         const bool residentQueue=allowResident && handlerPO->IsGpuEnabled()
@@ -7056,7 +7090,29 @@ void TracerPOTotal::TraceWeightedOrientations(
             sharedGpu.assign(thisChunk,0);
         }
 #endif
-        if(block.residentFull){
+        if (m_phiFourier || m_phiBandlimit) {
+            Arr2D integrated(1,nZen+1,4,4);
+            integrated.ClearArr();
+            if (m_phiBandlimit) {
+#ifdef USE_CUDA
+                const auto started=std::chrono::steady_clock::now();
+                AzimuthFourier::AddGrid(chunkPrepared,*handlerPO,m_particle,&m_incidentLight,
+                    m_scattering,NextGpuPackCacheToken(),integrated,bandStats);
+                diffractionSeconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+#else
+                throw std::logic_error("The band-limited worker requires CUDA");
+#endif
+            } else {
+                fourierMaxOrder=std::max(fourierMaxOrder,
+                    AzimuthFourier::Add(chunkPrepared,handlerPO->m_sphere,m_scattering->m_wave,integrated));
+            }
+            for(int t=0;t<=nZen;t++) {
+                handlerPO->M.insert(0,t,integrated(0,t));
+                if(collectPrefix)prefixMatrices->insert(0,t,integrated(0,t));
+                if(part)part->matrix->insert(0,t,integrated(0,t));
+            }
+        }
+        else if(block.residentFull){
             if (facetControl) {
                 if (!residentFacetControl)
                     throw std::runtime_error("resident facet control reached an unsupported mode");
@@ -7724,6 +7780,11 @@ void TracerPOTotal::TraceWeightedOrientations(
             <<" cached_MiB="<<reuse.bytes/1048576.<<" limit_MiB="<<reuse.limit/1048576.;
         std::cout<<log.str()<<std::endl;AppendTextLog(log.str()+"\n");
     }
+    if (m_phiFourier)
+        std::cout << "Fourier azimuth: coherent analytic mean, max Jones order " << fourierMaxOrder << std::endl;
+    if (m_phiBandlimit)
+        std::cout << "CUDA azimuth quadrature: max nodes " << bandStats.maxNodes
+                  << ", mean nodes " << (bandStats.rows?double(bandStats.cells)/bandStats.rows:0.) << std::endl;
     const double processingWall=std::chrono::duration<double>(std::chrono::steady_clock::now()-processingStarted).count();
     DevTimeline::Mark("t_proc_end");
 
@@ -8621,9 +8682,7 @@ double TracerPOTotal::TraceFromSobolVariablePhi(int nOrient, double betaSym,
                 std::chrono::high_resolution_clock::now() - tp1).count();
 
             auto tp2 = std::chrono::high_resolution_clock::now();
-            static std::atomic<unsigned long long> nextGpuPackCacheToken(1);
-            const unsigned long long gpuPackCacheToken =
-                nextGpuPackCacheToken.fetch_add(1, std::memory_order_relaxed);
+            const unsigned long long gpuPackCacheToken=NextGpuPackCacheToken();
             int groupGpuCount = 1;
             if (handlerPO->IsGpuEnabled() && !handlerPO->IsFftEnabled())
             {

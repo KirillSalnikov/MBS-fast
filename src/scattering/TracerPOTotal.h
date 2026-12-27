@@ -27,6 +27,8 @@ public:
 	bool m_analyticFacetAverage = false;
 	bool m_analyticFacetSamples = false;
 	bool m_analyticAzimuthGaussian = false;
+    bool m_phiFourier = false;
+    bool m_phiBandlimit = false;
 	std::string m_analyticShadowControl = "facets";
 	std::string m_analyticMeanCache;
     std::string m_analyticMeanReferenceGrid;

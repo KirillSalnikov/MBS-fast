@@ -62,6 +62,21 @@ gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
     --k-eq 40 --ri 1.3116 0 --wavelength-um 0.532 --fullauto 0.04 --output results/FA40
 ```
 
+For an **orientation-averaged Mueller matrix** in coherent PO, choose
+one of three optional ways to handle the laboratory azimuth.
+
+| Goal | Flag | What is evaluated |
+|---|---|---|
+| Fast FullAuto on CPU or CUDA | `--fullauto-phi-cost rows` | Select a sampled azimuth rule by the predicted work across scattering angles. Keep the final worst-angle and polarization tests. |
+| Continuous azimuth mean on CPU | `--phi-fourier` | Integrate the coherent polygon fields with Fourier–Bessel coefficients and Parseval. |
+| Dense azimuth accuracy on CUDA | `--phi-bandlimit` | Size a periodic quadrature for each angular band using the aperture diameter and the Bessel tail. |
+
+The last two options integrate one rotation. FullAuto still samples the
+other two. They work with `--fullauto`, `--so3-rule`, or
+`--sobol-seed N SEED --haar-alpha`. Omit `--phi-points` or use 1 for the output slot. Use
+`--theta-grid-file` to prescribe scattering angles independently of the
+azimuth. [Derivation, examples and validation](docs/AZIMUTH_FOURIER_RU.md).
+
 For a **reusable T-matrix** of a homogeneous faceted particle, put
 `--tmatrix` first. The default SciIce column has height/vertex diameter
 1/0.7, relative index 1.3116 and wavelength 0.532 µm. Choose one build.

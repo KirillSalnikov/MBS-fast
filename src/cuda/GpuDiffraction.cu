@@ -344,6 +344,7 @@ struct GpuWorkspace
     bool packedAllBeam8 = false;
     bool packedCompactAllAtLeast3 = true;
     bool packedWideVoltaGrid = false;
+    bool packedDenseCoherentGrid = false;
     double packedScale = 1.0;
     double packedWaveIndex = 0.0;
     bool packedCacheValid = false;
@@ -1128,6 +1129,19 @@ __device__ inline void rotate_jones_gpu(
         r00, r01, r10, r11);
 }
 
+// Keep the generic FP32 polygon on the same small-phase branch as the
+// compact contour. At 0.008 radians the cubic Taylor remainder is below
+// one FP32 epsilon. Preserve the FP64 and non-scaled reference thresholds.
+template <bool UnitWave>
+__device__ constexpr double small_phase_limit_gpu()
+{
+#if defined(MBS_GPU_FLOAT) && defined(MBS_GPU_PO_CONTOUR)
+    return UnitWave ? .008 : .001;
+#else
+    return .001;
+#endif
+}
+
 template <bool UnitWave = false, typename BeamT>
 __device__ inline bool small_phase_polygon_factor_gpu(
     const BeamT &b, int nv, GpuReal A, GpuReal B, GpuReal waveIndex,
@@ -1145,7 +1159,7 @@ __device__ inline bool small_phase_polygon_factor_gpu(
     {
         // The small-phase cone is rare. Most directions can reject it after
         // the first few vertices instead of scanning the complete polygon.
-        if (fabs(qx * (DsReal)b.x[i] + qy * (DsReal)b.y[i]) > 1e-3)
+        if (fabs(qx * (DsReal)b.x[i] + qy * (DsReal)b.y[i]) > small_phase_limit_gpu<UnitWave>())
             return false;
     }
 
@@ -1281,9 +1295,9 @@ __device__ inline bool compute_beam_integral_ds_fused_gpu(const BeamT &b,
 
     // Small-phase cone: the moment expansion replaces the edge formula. The
     // moment routine repeats the test in two-word arithmetic; if it disagrees
-    // at the 1e-3 boundary, the regular path below is used.
+    // at the boundary, the regular path below is used.
     usedSmallPhase = false;
-    if (maxLocal <= 1.0e-3f)
+    if (maxLocal <= float(small_phase_limit_gpu<true>()))
     {
         GpuReal smallPhaseReal = 0.0f, smallPhaseImag = 0.0f;
         if (small_phase_polygon_factor_gpu<true>(
@@ -3019,7 +3033,7 @@ __global__ void diffraction_grid_mueller_full_kernel(const GpuBeam *__restrict__
     {
         GpuReal d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i;
         const GpuBeam &b = beams[bi];
-        if (!compute_beam_jones_context_limited_gpu<GpuBeam, MaxVertices>(
+        if (!compute_beam_jones_context_limited_gpu<GpuBeam, MaxVertices, true>(
                 b, cp, sp, sin_t, cos_t, dx, dy, dz, vfx, vfy, vfz,
                 vtx, vty, vtz,
                 waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
@@ -4046,12 +4060,15 @@ __global__ void diffraction_grid_mueller_mixed8_kernel(const GpuBeam4 *__restric
         }
     }
 
+    // All direct packets use k-scaled coordinates, including the mixed
+    // and paired kernels. Keep the same stable small-phase evaluator even
+    // when a single large aperture switches the rest of the batch to mixed.
     const auto octets = packed_beam_range<Segmented>(beamOffsets8[orient], beamOffsets8[orient + 1]);
     for (int bi = octets.first; bi < octets.end; ++bi)
     {
         GpuReal d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i;
         const GpuBeam8 &b = beams8[bi];
-        if (!compute_beam_jones_context_gpu8_auto(
+        if (!compute_beam_jones_context_gpu8_auto<true>(
                 b, cp, sp, sin_t, cos_t, dx, dy, dz, vfx, vfy, vfz,
                 vtx, vty, vtz,
                 waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
@@ -4070,7 +4087,7 @@ __global__ void diffraction_grid_mueller_mixed8_kernel(const GpuBeam4 *__restric
     {
         GpuReal d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i;
         const GpuBeam &b = beams[bi];
-        if (!compute_beam_jones_context_gpu(
+        if (!compute_beam_jones_context_gpu<true>(
                 b, cp, sp, sin_t, cos_t, dx, dy, dz, vfx, vfy, vfz,
                 vtx, vty, vtz,
                 waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
@@ -4180,7 +4197,7 @@ __device__ inline void accumulate_paired_range_gpu(
     {
         GpuReal d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i;
         const GpuBeam8 &b = beams8[bi];
-        if (!compute_beam_jones_context_gpu8_auto(
+        if (!compute_beam_jones_context_gpu8_auto<true>(
                 b, cp, sp, sin_t, cos_t, dx, dy, dz, vfx, vfy, vfz,
                 vtx, vty, vtz,
                 waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
@@ -4198,7 +4215,7 @@ __device__ inline void accumulate_paired_range_gpu(
     {
         GpuReal d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i;
         const GpuBeam &b = beams[bi];
-        if (!compute_beam_jones_context_gpu(
+        if (!compute_beam_jones_context_gpu<true>(
                 b, cp, sp, sin_t, cos_t, dx, dy, dz, vfx, vfy, vfz,
                 vtx, vty, vtz,
                 waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
@@ -4413,7 +4430,7 @@ __global__ void diffraction_grid_mueller_mixed8_warp_kernel(
     {
         GpuReal d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i;
         const GpuBeam8 &b = beams8[bi];
-        if (!compute_beam_jones_context_gpu8_auto(
+        if (!compute_beam_jones_context_gpu8_auto<true>(
                 b, cp, sp, sin_t, cos_t, dx, dy, dz, vfx, vfy, vfz,
                 vtx, vty, vtz,
                 waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
@@ -4432,7 +4449,7 @@ __global__ void diffraction_grid_mueller_mixed8_warp_kernel(
     {
         GpuReal d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i;
         const GpuBeam &b = beams[bi];
-        if (!compute_beam_jones_context_gpu(
+        if (!compute_beam_jones_context_gpu<true>(
                 b, cp, sp, sin_t, cos_t, dx, dy, dz, vfx, vfy, vfz,
                 vtx, vty, vtz,
                 waveIndex, wi2, eps1, eps2, complWaveR, complWaveI,
@@ -6373,14 +6390,22 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     const int block = gpu_block_size();
     const bool wideVoltaGrid = warpBeamsMode < 0 && isCoh && !paired
         && !computeNoShadow && !g_gpuFftLowDirect && gpu_wide_volta_grid(block, gridCount);
+    const auto denseGridFor = [&](size_t beams) {
+        return isCoh && !computeNoShadow
+            && static_cast<long long>(nOrient) * gridCount <= 8192
+            && beams / static_cast<size_t>(nOrient) >= 2048;
+    };
     // One trace may be reused across angular grids. Crossing the layout
     // threshold requires fresh packing even when the beam token matches.
+    // In particular CUDA 12.0 switches from split beam4+8 to unsplit warp
+    // packing on short, dense grids. The two offset tables are incompatible.
     const bool reusePacked = !paired && g_gpuPackCacheToken != 0
         && ws.packedCacheValid
         && ws.packedWideVoltaGrid == wideVoltaGrid
         && ws.packedCacheToken == g_gpuPackCacheToken
         && ws.packedStart == start
         && ws.packedOrientCount == nOrient
+        && ws.packedDenseCoherentGrid == denseGridFor(ws.packedBeamCount)
         && ws.packedScale == scale
         && ws.packedWaveIndex == waveIndex;
 
@@ -6514,9 +6539,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     const int requestedStageMueller = gpu_stage_mueller_mode();
     const int requestedNoVertexCache = gpu_no_vertex_cache_mode();
     const int requestedNoAtomics = gpu_no_atomics_mode();
-    const bool denseCoherentGrid = isCoh && !computeNoShadow
-        && static_cast<long long>(nOrient) * gridCount <= 8192
-        && nBeams / static_cast<size_t>(nOrient) >= 2048;
+    const bool denseCoherentGrid = denseGridFor(nBeams);
     // CUDA 12.0 produced wrong partial fields for dense joined rosettes on
     // sm_86. Keep the warp packing and launch in agreement on that toolchain.
     constexpr int compilerVersion = 100 * __CUDACC_VER_MAJOR__ + __CUDACC_VER_MINOR__;
@@ -7094,6 +7117,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             ws.packedAllBeam8 = allBeam8;
             ws.packedCompactAllAtLeast3 = compactAllAtLeast3;
             ws.packedWideVoltaGrid = wideVoltaGrid;
+            ws.packedDenseCoherentGrid = denseCoherentGrid;
             ws.packedScale = scale;
             ws.packedWaveIndex = waveIndex;
             ws.packedCacheValid = true;
