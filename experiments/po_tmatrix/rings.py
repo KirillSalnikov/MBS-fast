@@ -118,6 +118,9 @@ def acquire(
     optical_shape=None,
     index=1.3116,
     wavelength=0.532,
+    ray_model=None,
+    po_power=None,
+    packet_profile=None,
 ):
     shape = Shape(**(optical_shape or {}))
     sym = shape.symmetry
@@ -187,6 +190,12 @@ def acquire(
         "storage": storage,
         "layout": 1,
     }
+    if ray_model is not None:
+        conf["ray_model"] = ray_model
+    if po_power is not None:
+        conf["po_power"] = po_power
+    if packet_profile is not None:
+        conf["packet_profile"] = packet_profile
     if optical_shape:
         conf["shape"] = shape.info()
     if direct:
@@ -282,6 +291,9 @@ def acquire(
             grid,
             batch,
             beam_importance=beam_importance,
+            ray_model=ray_model,
+            po_power=po_power,
+            packet_profile=packet_profile,
             shape=shape,
             aspect=aspect,
             index=index,

@@ -15,6 +15,7 @@
 #include <omp.h>
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 
 template <int Max>
 static inline void prepare_po(const PreparedBeam &b,int i,double k,GpuCompactBeam<Max> &out) {
@@ -164,6 +165,7 @@ __global__ void add_apertures(GpuReal *row, const GpuReal *extra, int n) {
     if (q < n)
         row[q] += 2.f * extra[q];
 }
+#include "go_ray.cuh"
 struct JonesHandler : po_field::Field {
     using po_field::Field::Field;
     using HandlerPO::ApplyPreparedFallback;
@@ -213,9 +215,30 @@ struct Worker {
 };
 } // namespace
 int main(int argc, char **argv) try {
+    using coherent_go::Profile;
+    double po_power = -1.;
+    if (argc > 2 && !std::strcmp(argv[1], "--po-power")) {
+        char *end = nullptr;
+        po_power = std::strtod(argv[2], &end);
+        if (end == argv[2] || *end || !(po_power >= 0. && po_power <= 1.))
+            throw std::invalid_argument("PO power fraction must be in [0,1]");
+        argc -= 2;
+        argv += 2;
+    }
+    Profile profile = Profile::Full;
+    if (argc > 1 && !std::strcmp(argv[1], "--go-packet"))
+        profile = Profile::Ray;
+    else if (argc > 1 && !std::strcmp(argv[1], "--moment-gaussian"))
+        profile = Profile::Gaussian;
+    else if (argc > 1 && !std::strcmp(argv[1], "--moment-sinc"))
+        profile = Profile::Sinc;
+    const bool moments = profile == Profile::Gaussian || profile == Profile::Sinc;
+    const bool rays = profile == Profile::Ray;
+    if ((po_power >= 0. && profile == Profile::Full) || (moments && po_power < 0.))
+        throw std::invalid_argument("Missing aperture profile or PO power budget");
     const bool paired = argc > 1 && !std::strcmp(argv[1], "--surface-paired");
     const bool strict = argc > 1 && !std::strcmp(argv[1], "--surface-strict");
-    if (paired || strict) {
+    if (paired || strict || moments || rays) {
         ++argv;
         --argc;
     }
@@ -225,6 +248,14 @@ int main(int argc, char **argv) try {
     const int depth = atoi(argv[5]), max_batch = atoi(argv[6]), nd = atoi(argv[7]), ipc = atoi(argv[8]);
     if (max_batch < 1 || max_batch > 4096 || nd < 1 || int64_t(nd) * max_batch > INT_MAX / 8)
         return 3;
+    if (moments || rays) {
+        const double index = std::atof(argv[3]);
+        if (!(wave > 0) || !std::isfinite(wave) || !std::isfinite(index) || index < 1 ||
+            (argc > 10 && (argc < 17 || std::atof(argv[11]) != 0. ||
+                           std::strcmp(argv[15], "--particle") ||
+                           (std::atof(argv[16]) != 1. && std::atof(argv[16]) != 10.))))
+            throw std::invalid_argument("Ray packets require a type 1 or 10 column and real n >= 1");
+    }
     if (paired && !ipc)
         throw std::invalid_argument("Surface pairs require CUDA IPC");
     const double k = 2 * M_PI / wave;
@@ -234,6 +265,8 @@ int main(int argc, char **argv) try {
     read_all(grid.data(), nd);
     Buffer<Detector> dg;
     dg.upload(grid);
+    coherent_go::Batch<coherent_go::Packet> packets(moments ? max_batch : 0);
+    coherent_go::Batch<coherent_go::Ray> angular(rays ? max_batch : 0);
     Buffer<GpuReal> output;
     output.reserve(size_t(max_batch) * nd * 8);
     if (ipc) {
@@ -291,6 +324,10 @@ int main(int argc, char **argv) try {
             double beta = M_PI - dirs[2 * i], gamma = -dirs[2 * i + 1];
             try {
                 workers[omp_get_thread_num()]->prepare(beta, gamma, o[i], paired ? &patches[i] : nullptr, strict);
+                if (moments)
+                    packets.split(i, o[i], {beta, gamma}, wave, po_power);
+                if (rays)
+                    angular.split(i, o[i], {beta, gamma}, wave, po_power);
             } catch (...) {
                 failures[i] = std::current_exception();
             }
@@ -303,6 +340,10 @@ int main(int argc, char **argv) try {
         offsets.resize(n + 1);
         offsets[0] = 0;
         exceptional.clear();
+        if (moments)
+            packets.gather(n, threads, o);
+        if (rays)
+            angular.gather(n, threads, o);
         compact = !forceWide;
         for (int i = 0; i < n; ++i) {
             int packed = 0;
@@ -341,6 +382,8 @@ int main(int argc, char **argv) try {
         prepare(count);
         for (;;) {
             const int n = std::abs(count);
+            packets.upload();
+            angular.upload();
             df.upload(frames);
             di.upload(offsets);
             const dim3 blocks((nd + 127) / 128, n);
@@ -364,6 +407,22 @@ int main(int argc, char **argv) try {
                 jones_kernel<<<blocks, 128>>>(large.p, di.p, df.p, dg.p, nd, wave, k, output.p);
             }
             check(cudaGetLastError());
+            // The PO and approximate terms share the 2F convention. Add their
+            // complex Jones amplitudes before the spherical projection.
+            if (!packets.host.empty()) {
+                if (profile == Profile::Sinc)
+                    coherent_go::packet_field<true><<<blocks, 128>>>(
+                        packets.device.p, packets.device_offsets.p, dg.p, nd, output.p);
+                else
+                    coherent_go::packet_field<false><<<blocks, 128>>>(
+                        packets.device.p, packets.device_offsets.p, dg.p, nd, output.p);
+                check(cudaGetLastError());
+            }
+            if (!angular.host.empty()) {
+                coherent_go::ray_field<<<blocks, 128>>>(
+                    angular.device.p, angular.device_offsets.p, dg.p, nd, output.p);
+                check(cudaGetLastError());
+            }
             for (int i : exceptional) {
                 std::vector<const PreparedBeam *> polygons;
                 for (const auto &b : o[i].beams)
@@ -432,6 +491,9 @@ int main(int argc, char **argv) try {
             count = next;
         }
     }
+    if (moments || rays)
+        fprintf(stderr, "GO fields: %zu rays, %zu PO apertures\n",
+                packets.packet_count + angular.packet_count, packets.exact_count + angular.exact_count);
     return 0;
 } catch (const std::exception &e) {
     fprintf(stderr, "PO CUDA: %s\n", e.what());

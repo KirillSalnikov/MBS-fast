@@ -17,6 +17,7 @@ from band_mean import blocked_mean
 from bands import build, layout, matrix_info
 from optics import D6H, Shape, add_options, shape_from_args, stream_symmetry
 from project import modes
+from ray_model import add_ray_options, calibrated, reference_column, resolve
 from rings import acquire, ring_ranks
 from run import csv
 
@@ -316,6 +317,7 @@ def parser(*, integrated=False):
     p.add_argument(
         "--ka", "--k-eq", required=True, type=float, help="equivalent-volume size parameter"
     )
+    add_ray_options(p)
     action = p.add_mutually_exclusive_group()
     if integrated:
         action.add_argument("--dry-run", action="store_true", help="estimate disk only (default)")
@@ -364,9 +366,17 @@ def parser(*, integrated=False):
     p.add_argument("--stop-after", type=int, help="pause after this many additional sectors")
     p.add_argument("--ring-limit", type=int, help="limit new incident rings in each pass")
     p.add_argument("--mean-limit", type=int, help="limit new quadrature blocks")
-    p.add_argument("--batch", type=int, default=6)
+    p.add_argument(
+        "--batch", type=int,
+        help="incidences per CUDA batch. Auto splits reference rings into balanced "
+        "batches of up to 64 and uses 6 elsewhere. Resume reuses the saved batch.",
+    )
     p.add_argument("--panel", type=int, default=256)
-    p.add_argument("--depth", "--max-reflections", type=int, default=34)
+    p.add_argument(
+        "--depth", "--max-reflections", type=int,
+        help="default 8 for the reference hollow column at ka=20..200, "
+        "34 otherwise. Resuming a stream reuses its saved depth.",
+    )
     p.add_argument("--beam-importance", type=float, default=1e-8)
     p.add_argument("--ring-step", type=float, default=8e-4)
     p.add_argument("--packet-step", type=float, default=1.8e-5)
@@ -387,27 +397,51 @@ def settings(a):
         return getattr(a, name) if getattr(a, name) is not None else default
 
     shape = shape_from_args(a)
+    marker = a.folder / "stream.json"
+    saved = json.loads(marker.read_text())["optics"] if marker.is_file() else None
+    hollow = shape.kind == 10 and reference_column(shape, a.ka, a.ri[0])
+    if a.depth is None:
+        a.depth = saved["depth"] if saved is not None else (8 if hollow else 34)
+    field = resolve(a, shape, saved)
     # Rounding the extrapolated orders can leave zero quadrature slack at
     # small sizes. Pad defaults only. Reject incompatible explicit counts.
     lout = grid("lout", max(3, scale(610)))
     lin = grid("lin", max(lout, scale(816)))
     nt = grid("nt", max(6 * (lin // 6 + 1), scale(840, 6)))
+    nphi = grid("nphi", 2 * nt)
+    nout = grid("nout", max(8 * (lout // 8 + 1), scale(624, 8)))
+    full_m = shape.symmetry != D6H
+    if saved is not None and saved.get("ray_model") == "go-packet":
+        # The early circular-profile prototype defaulted to all outgoing m.
+        full_m = saved["max_m"] == saved["lout"]
+    if a.batch is None:
+        if saved is not None:
+            a.batch = saved["batch"]
+        elif calibrated(a, shape) and nout > 0 and nphi >= shape.symmetry.azimuths:
+            # One ring is transformed at a time. Avoid a tiny tail batch and
+            # limit the worker's 2F buffer (8 floats per detector) to 512 MiB.
+            width = nphi // shape.symmetry.azimuths
+            limit = max(1, min(64, (512 << 20) // (64 * nout**2)))
+            a.batch = math.ceil(width / math.ceil(width / limit))
+        else:
+            a.batch = 6
     opts = {
         "ka": a.ka,
         "depth": a.depth,
         "beam_importance": a.beam_importance,
         "lout": lout,
-        "nout": grid("nout", max(8 * (lout // 8 + 1), scale(624, 8))),
+        "nout": nout,
         "nt": nt,
-        "nphi": grid("nphi", 2 * nt),
+        "nphi": nphi,
         "batch": a.batch,
-        "max_m": grid("max_m", min(lout, max(3, scale(380))) if shape.symmetry == D6H else lout),
+        "max_m": grid("max_m", lout if full_m else min(lout, max(3, scale(380)))),
         "packet_output_width": a.width,
         "ring_step": a.ring_step,
         "ring_chunk": (2 if shape.symmetry.vertical else 1) * a.panel,
         "reserve_gib": a.reserve_gib,
     }
     # Preserve the exact checkpoint recipe for the original SciIce runs.
+    opts.update(field)
     if shape != Shape() or a.ri[0] != 1.3116 or a.wavelength_um != 0.532:
         opts.update(optical_shape=shape.info(), index=a.ri[0], wavelength=a.wavelength_um)
     if not (
@@ -456,6 +490,11 @@ def main(argv=None):
         dest = dest.parent
     free = shutil.disk_usage(dest).free / GIB
     marker = a.folder / "stream.json"
+    if marker.is_file():
+        saved = json.loads(marker.read_text())
+        if saved["optics"] != opts or saved["projection"] != params:
+            p.error("incompatible sector stream settings. Reuse the saved optics and "
+                    "grid, or choose another output directory")
     if a.passes is None:
         if marker.is_file():
             a.passes = json.loads(marker.read_text())["passes"]
@@ -464,6 +503,7 @@ def main(argv=None):
     print(
         json.dumps(
             {
+                "ray_model": opts.get("ray_model", "po"),
                 "optics": opts,
                 "symmetry": stream_symmetry(opts).name,
                 "projection": params,

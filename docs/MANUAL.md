@@ -331,6 +331,72 @@ The initial grids come from independent reference runs. For intermediate sizes t
 
 Use `3 <= lout <= lin < nt`, even `nt`, `nphi > 2*lin` (divisible by 12 for reduced sectors), and `nout > lout`. Check harmonic orders, quadrature and reflection depth separately. The presets come from column runs. Repeat these checks when changing geometry or index. This mode does not certify a tolerance.
 
+### Hybrid apertures on CUDA
+
+`--ray-model auto` is the default in dense and streamed T-matrix runs.
+It selects the hybrid for D6h columns with vertex diameter `D/H = 0.7`,
+real index 1.3116 and `20 <= ka <= 200`. The solid column (type 1) uses
+`sinc` at depth 8 or 34. The hollow column (type 10, `mu = 0.8`) uses
+`gaussian` at depth 8. The reference hollow geometry is
+`--particle 10 1 0.7 48.81407483429036`. The surface law, automatic symmetry,
+the full detector grid and `--beam-importance` at most 1e-8 are required
+for automatic selection. All other automatic runs use the original field.
+
+| Option | Effect |
+|---|---|
+| `--ray-model po` | Evaluate every retained aperture with the original PO integral. |
+| `--ray-model hybrid` | Force moment packets for weak beams on CUDA, including other type 1 or 10 columns with real index at least 1. Check the approximation there. |
+| `--po-percent P` or `--po-power F` | Set a percentage in [0,100] or a fraction in [0,1]. For example, 99.9 and 0.999 select the same budget. With `auto` either option requests hybrid mode. |
+| `--packet-profile sinc` | Use the Fourier transform of a rectangle with the same centroid and covariance as each weak aperture. |
+| `--packet-profile gaussian` | Use a Gaussian with the same centroid and covariance. Setting a profile requests hybrid mode. |
+| `--ray-model go-packet` | Experimental circular ray profile. With no power setting this also approximates the shadow. A power setting restores full PO for the shadow and the selected beams. |
+
+At each incidence the hybrid always keeps the complete shadow in PO. It
+ranks the remaining beams by their geometric power before interference.
+The retained fraction defaults to 99.5% at ka = 20, 99.8% for 20 < ka <= 40
+and 99.9% for 40 < ka <= 200. Explicit hybrid runs outside the reference
+columns start at 99.9%. Zero reserves PO for the shadow and exceptional
+polygons. A budget of 100% runs full PO. One complex field per polarization
+enters the existing projection and orientation mean. `--hybrid EPS` below
+controls a separate sampling procedure. Packet fields cannot be combined
+with that procedure, `--outgoing-eps` or another diffraction law. FullAuto
+and CPU scattering are unchanged.
+
+For the hollow column at $ka=200$ on the default SSD grid, the full PO
+build took 200.58 s on one RTX 3090 Ti. Each run used
+`--depth 8 --passes 1 --threads 16` and excluded orientation averaging.
+
+| Threshold | Build, s | Speedup | Relative complex T-matrix difference, % |
+|---|---:|---:|---:|
+| `--po-percent 99.8` | 74.28 | 2.70× | 1.350 |
+| `--po-percent 99.9` | 78.73 | 2.55× | 0.985 |
+| `--po-percent 99.95` | 87.20 | 2.30× | 0.741 |
+
+Of these three settings, the automatic 99.9% budget was the fastest
+within 1% in Frobenius norm. Use 99.95% for additional margin on this case.
+
+New streams for the reference hollow column in this range start at depth 8
+for both models. Other streams retain the depth 34 default. To reproduce a
+different depth, pass `--depth N`. Check depth convergence separately.
+`--dry-run` shows the selected field. Dense jobs record it in `run.json`.
+The stream recipe in `stream.json` preserves the actual method and depth
+on resume, including legacy jobs with no ray options. Use another output
+directory to change the method or budget.
+
+```bash
+exe=gpu/bin/mbs_po_gpu_float_ds_contour
+$exe --tmatrix --ka 40 --output results/auto40
+$exe --tmatrix --ka 40 --ray-model po --output results/po40
+python3 experiments/po_tmatrix/compare_t.py results/po40 results/auto40
+```
+
+The comparison reports $100\|T_{\rm trial}-T_{\rm PO}\|_F/\|T_{\rm PO}\|_F$
+for complex D6h matrices on matching grids. It accepts two dense archives
+(including `--compact-mirror`) or two completed SSD sector directories.
+Use `--workers 1` to reduce host memory during SSD comparison. A 1% matrix
+difference does not certify 1% at each angle, convergence in order or
+agreement with an exact electromagnetic solution. [Benchmarks and formulas](../experiments/po_tmatrix/README.md#hybrid-apertures).
+
 ### Output and memory
 
 A new `--output DIR` receives the blocks `T.npz`, settings and times `run.json`, and `mueller.csv`. The CSV lists the angle from 0 to 180 degrees in one-degree steps and M11, M12, M21, M22, M33, M34, M43 and M44 in µm²/sr. Full-sphere runs report all 16 entries in row-major order. Reciprocity relations are not imposed on these entries. The CPU stores `complex128` and CUDA stores `complex64`.
@@ -397,6 +463,12 @@ exe=gpu/bin/mbs_po_gpu_float_ds_contour
 $exe --tmatrix --stream --ka 400 --output results/S400
 $exe --tmatrix --stream --ka 400 --output results/S400 --run
 ```
+
+For the reference columns and depth settings above, the stream splits each
+azimuth ring into balanced batches of up to 64 incidences. The worker's
+Jones buffer is capped at 512 MiB by default. Allow additional memory for
+the transforms and other workspaces. Other runs default to six incidences.
+Set `--batch N` for a manual override. A restart reuses the saved batch.
 
 Without `--run` the planner prints three disk scenarios. Repeat the same command with `--run` to resume. Keep the whole directory. `--passes` selects 1 to 8 passes. `--sector-ram-gib` budgets RAM for sector codes (24 GiB), and `--reserve-gib` sets the free disk reserve (33 GiB). More passes trade additional tracing for smaller temporary files. This format is separate from `T.npz`. Check order, cutoff and quantization errors independently.
 

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from optics import DEFAULT_ASPECT, add_options, shape_from_args
+from ray_model import add_ray_options, resolve
 
 GRID = ("lin", "lout", "nt", "nphi", "nout")
 # Independent reference runs. These are starting grids, not a convergence test.
@@ -72,6 +73,7 @@ def parser(default_backend):
     p.add_argument("--method", choices=("po",), default="po")
     threads(p)
     add_options(p)
+    add_ray_options(p)
     p.add_argument(
         "--symmetry",
         choices=("auto", "none"),
@@ -161,8 +163,14 @@ def parser(default_backend):
 def check(p, a):
     try:
         shape = shape_from_args(a)
+        recipe = resolve(a, shape)
     except ValueError as exc:
         p.error(str(exc))
+    # Persist the actual field, not the user's choice of units or "auto".
+    a.ray_model = recipe.get("ray_model", "po")
+    a.po_power = recipe.get("po_power")
+    a.packet_profile = recipe.get("packet_profile")
+    del a.po_percentage
     if a.compact_mirror and (
         a.hybrid is not None or a.pilot is not None or a.mean_only or not shape.symmetry.vertical
     ):
@@ -344,6 +352,12 @@ def main(default_backend, argv):
             )
         )
         return
+    if a.ray_model != "po":
+        print(
+            f"CUDA field = {a.ray_model}, profile = {a.packet_profile or 'ray'}, "
+            f"PO power = {a.po_power}, depth = {a.depth}",
+            flush=True,
+        )
     if a.folder.exists():
         p.error(f"output already exists: {a.folder}. Choose a new directory")
     if a.hybrid is not None:

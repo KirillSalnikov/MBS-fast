@@ -76,6 +76,31 @@ gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 20 --particle 2 1.3 1 \
   --ri 1.3116 0.025 --abs-points all --output results/bullet20
 ```
 
+**Hybrid CUDA T-matrix.** The default `--ray-model auto` uses full physical
+optics (PO) for the shadow and the strongest beams of the reference SciIce
+columns at ka = 20–200. Weak beams keep their phase, polarization and the
+first two spatial moments of their apertures. The share of non-shadow
+beam power evaluated with full PO is 99.5% at 20, 99.8% through 40 and
+99.9% above 40. Other geometries and CPU runs keep full PO. For ka > 80,
+use `--stream` or set the dense grid explicitly. Check the effective
+profile with `--dry-run`.
+
+For the hollow column at ka = 200, depth 8 and equal orders 336, building
+the matrix on one RTX 3090 Ti took **84.0 s vs 292.0 s** for full PO.
+The relative Frobenius difference of the two complex matrices was 0.970%.
+This measures the effect of replacing weak apertures at fixed grids.
+A power percentage alone gives no error guarantee for individual angles.
+
+```bash
+exe=gpu/bin/mbs_po_gpu_float_ds_contour
+$exe --tmatrix --ka 40 --po-percent 99.9 --output results/hybrid40
+$exe --tmatrix --ka 40 --ray-model po --output results/po40
+python3 experiments/po_tmatrix/compare_t.py results/po40 results/hybrid40
+```
+
+[Automatic selection and overrides](docs/MANUAL.md#hybrid-apertures-on-cuda) ·
+[Настройки, формулы и проверка](experiments/po_tmatrix/README.md#hybrid-apertures).
+
 For D6h and C6v add `--compact-mirror` to keep one copy of each paired
 row in `T.npz`. The file preserves floating-point differences exactly.
 Repacking existing D6h matrices saved 22.5–24.4% on disk at ka = 20–80.

@@ -149,6 +149,7 @@ def calculate(
 
         adaptive = outgoing(a.ka, a.nout, a.lout, shape, aspect, False, a.outgoing_eps)
     points = 2 * a.nout**2 if adaptive is None else len(adaptive[2])
+    ray_model = getattr(a, "ray_model", "po")
     with CudaSource.launch(
         a.ka,
         a.depth,
@@ -156,6 +157,9 @@ def calculate(
         a.batch,
         paired=paired,
         strict=strict,
+        ray_model=None if ray_model == "po" else ray_model,
+        po_power=getattr(a, "po_power", None),
+        packet_profile=getattr(a, "packet_profile", None),
         index=index,
         wavelength=wavelength,
         aspect=aspect,

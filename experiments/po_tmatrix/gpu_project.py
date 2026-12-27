@@ -34,6 +34,9 @@ class CudaSource:
         ipc=True,
         paired=False,
         strict=False,
+        ray_model=None,
+        po_power=None,
+        packet_profile=None,
         beam_importance=0.0,
         index=1.3116,
         wavelength=0.532,
@@ -53,6 +56,23 @@ class CudaSource:
         cmd = [Path(__file__).with_name("po_cuda"), *map(str, args)]
         if not 0 <= beam_importance < 1:
             raise ValueError("relative beam importance must be in [0,1)")
+        if ray_model is not None:
+            if ray_model not in ("hybrid", "go-packet") or paired or strict:
+                raise ValueError("invalid CUDA aperture approximation")
+            if shape.kind not in (1, 10) or shape.kappa or not np.isfinite(index) or index < 1:
+                raise ValueError("ray packets require a real index >= 1 and a hexagonal column")
+            if ray_model == "hybrid":
+                if packet_profile not in ("gaussian", "sinc") or po_power is None:
+                    raise ValueError("hybrid packets need a profile and PO power budget")
+                cmd.insert(1, "--moment-" + packet_profile)
+            else:
+                cmd.insert(1, "--go-packet")
+        if packet_profile is not None and ray_model != "hybrid":
+            raise ValueError("aperture profiles require hybrid mode")
+        if po_power is not None:
+            if ray_model is None or not 0 <= po_power <= 1:
+                raise ValueError("PO power requires ray packets and a fraction in [0,1]")
+            cmd[1:1] = ["--po-power", str(po_power)]
         if strict:
             if paired or shape.kind not in (1, 10):
                 raise ValueError("use strict surface with type 1 or 10")
