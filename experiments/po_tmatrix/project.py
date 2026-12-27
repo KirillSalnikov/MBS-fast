@@ -4,11 +4,19 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from fields import DEFAULT_ASPECT, MAX_JONES_PAIRS, PAIRED_LAWS, detectors, mapped_fields, sample
-from optics import D6H, DEFAULT_SHAPE, layout
-from polar import meridian
 from scipy.fft import fft
 from scipy.special import roots_legendre, sph_harm_y_all
+
+from fields import (
+    DEFAULT_ASPECT,
+    MAX_JONES_PAIRS,
+    PAIRED_LAWS,
+    detectors,
+    mapped_fields,
+    sample,
+)
+from optics import D6H, DEFAULT_SHAPE, layout
+from polar import meridian
 
 SLAB_BYTES = 128 << 20
 
@@ -295,7 +303,24 @@ def expand(ms, blocks):
             yield rev, blocks[s, h] * sign[:nr, None] * sign
 
 
-def save(path, ms, blocks):
+def save(path, ms, blocks, *, compact_mirror=False):
+    if compact_mirror:
+        import zipfile
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+
+        from mirror_storage import write
+
+        path = Path(path)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            part = Path(tmp.name)
+        try:
+            with zipfile.ZipFile(part, "w", allowZip64=True) as archive:
+                write(archive, ms, blocks)
+            part.replace(path)
+        finally:
+            part.unlink(missing_ok=True)
+        return
     np.savez(path, modes=ms, **{f"s{s}p{h}": b for (s, h), b in blocks.items()})
 
 
@@ -309,7 +334,10 @@ def crop(ms, blocks, L):
 
 
 def load(file):
-    with np.load(file) as data:
+    from mirror_storage import decoded
+
+    with np.load(file, allow_pickle=False) as archive:
+        data = decoded(archive)
         blocks = {
             (s, h): data[f"s{s}p{h}"] for s in range(4) for h in range(2) if f"s{s}p{h}" in data
         }

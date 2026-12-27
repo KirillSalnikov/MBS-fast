@@ -23,6 +23,9 @@ from so3 import mueller
 
 def invariants(archive, lin, lout):
     """Read one symmetry sector at a time, keeping only traces and total power."""
+    from mirror_storage import decoded
+
+    archive = decoded(archive)
     ms = modes(lin)
     keys = [(s, h, ids) for s, h, ids in groups(ms) if s < 4]
     names = {f"s{s}p{h}" for s, h, _ in keys} | {"modes"}

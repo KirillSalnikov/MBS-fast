@@ -99,11 +99,22 @@ def parser(default_backend):
     )
     output = p.add_mutually_exclusive_group()
     output.add_argument(
-        "--mean-only", action="store_true", help="build and average in memory, omit T.npz"
+        "--mean-only",
+        action="store_true",
+        help="build and average in memory, omit T.npz",
     )
-    output.add_argument("--build-only", action="store_true", help="write T.npz without averaging")
+    p.add_argument(
+        "--compact-mirror",
+        action="store_true",
+        help="store D6h/C6v mirror rows once and keep exact roundoff corrections in T.npz",
+    )
     output.add_argument(
-        "--pilot", type=positive, help="CUDA timing on first N incidences, no matrix or mean"
+        "--build-only", action="store_true", help="write T.npz without averaging"
+    )
+    output.add_argument(
+        "--pilot",
+        type=positive,
+        help="CUDA timing on first N incidences, no matrix or mean",
     )
     p.add_argument("--batch", type=positive, help="CUDA incidence batch (default: 64)")
     p.add_argument("--chunk", type=positive, help="CUDA mean batch (default: 1536)")
@@ -152,6 +163,10 @@ def check(p, a):
         shape = shape_from_args(a)
     except ValueError as exc:
         p.error(str(exc))
+    if a.compact_mirror and (
+        a.hybrid is not None or a.pilot is not None or a.mean_only or not shape.symmetry.vertical
+    ):
+        p.error("--compact-mirror requires a direct T.npz output and D6h or C6v symmetry")
     if not math.isfinite(a.ka) or a.ka <= 0 or a.depth < 0:
         p.error("ka must be finite and positive, depth must be nonnegative")
     optics = {
@@ -237,13 +252,20 @@ def check(p, a):
     return optics
 
 
-def block_bytes(a, sym):
+def block_bytes(a, sym, *, mirror=False):
     # For each (ell,m) there is one polarization per horizontal parity.
     # m mod 6 = 4,5 are mirrors of 2,1 when the vertical mirror applies.
     def count(order, s):
         return sum(1 + (ell - s) // 6 + (ell + s) // 6 for ell in range(1, order + 1))
 
     entries = 2 * sum(count(a.lin, s) * count(a.lout, s) for s in range(4))
+    if mirror and sym.vertical:
+        # Keep m>=0 in the two self-mirror residues. The m=0 row
+        # occurs once for every degree in each parity of residue 0.
+        entries -= 2 * sum(
+            ((count(a.lout, s) - (a.lout if s == 0 else 0)) // 2) * count(a.lin, s)
+            for s in (0, 3)
+        )
     if not sym.vertical:
         entries = 4 * a.lin * (a.lin + 2) * a.lout * (a.lout + 2)
     elif not sym.horizontal:
@@ -291,8 +313,15 @@ def main(default_backend, argv):
         if a.outgoing_eps is not None:
             from outgrid import plan
 
-            _, _, rings = plan(a.ka, a.nout, a.lout, optics["shape"], optics["aspect"],
-                               a.diffraction == "volume", a.outgoing_eps)
+            _, _, rings = plan(
+                a.ka,
+                a.nout,
+                a.lout,
+                optics["shape"],
+                optics["aspect"],
+                a.diffraction == "volume",
+                a.outgoing_eps,
+            )
             detector_count = sum(m * n for m, n in rings)
         print(
             json.dumps(
@@ -304,6 +333,11 @@ def main(default_backend, argv):
                     "shape": optics["shape"].info(),
                     "detectors": detector_count,
                     "T_bytes": block_bytes(a, sym),
+                    **(
+                        {"T_mirror_payload_bytes": block_bytes(a, sym, mirror=True)}
+                        if a.compact_mirror
+                        else {}
+                    ),
                 },
                 indent=2,
                 default=str,

@@ -76,6 +76,11 @@ gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 20 --particle 2 1.3 1 \
   --ri 1.3116 0.025 --abs-points all --output results/bullet20
 ```
 
+For D6h and C6v add `--compact-mirror` to keep one copy of each paired
+row in `T.npz`. The file preserves floating-point differences exactly.
+Repacking existing D6h matrices saved 22.5–24.4% on disk at ka = 20–80.
+[Read and apply a saved matrix in panels](experiments/po_tmatrix/README.md#compact-mirror).
+
 This mode uses Python 3.10+, NumPy and SciPy 1.15+. The GPU path also
 needs CUDA 12 and CUDA-enabled PyTorch. It writes `T.npz`, `run.json` and
 `mueller.csv` at 181 angles. Add `--build-only` to skip averaging,

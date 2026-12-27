@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+
 from fields import DEFAULT_ASPECT, geometry
 from gpu_project import CudaSource, _polar_kernel, gpu_project, stamp
 from optics import DEFAULT_SHAPE
@@ -31,30 +32,58 @@ def write_matrix(folder, ms, blocks, metadata):
         device = next(iter(blocks.values())).device
         stream = torch.cuda.Stream(device=device)
         with torch.cuda.stream(stream), zipfile.ZipFile(temp, "w", allowZip64=True) as archive:
-            with archive.open("modes.npy", "w", force_zip64=True) as entry:
-                np.lib.format.write_array(entry, ms, allow_pickle=False)
             try:
-                buffer = torch.empty(capacity, dtype=torch.complex64, device="cpu", pin_memory=True)
+                buffer = torch.empty(
+                    capacity, dtype=torch.complex64, device="cpu", pin_memory=True
+                )
             except RuntimeError:
                 buffer = torch.empty(capacity, dtype=torch.complex64, device="cpu")
-            target = memoryview(buffer.numpy()).cast("B")
-            for (s, h), block in blocks.items():
-                if block.dtype != torch.complex64 or block.device != device:
-                    raise ValueError("matrix sectors must be complex64 on one device")
-                flat = block.view(-1)
-                with archive.open(f"s{s}p{h}.npy", "w", force_zip64=True) as entry:
-                    info = {"descr": dtype.str, "fortran_order": False, "shape": tuple(block.shape)}
-                    np.lib.format.write_array_header_1_0(entry, info)
-                    for i in range(0, flat.numel(), capacity):
-                        piece = flat[i : i + capacity]
-                        size = piece.numel()
-                        buffer[:size].copy_(piece, non_blocking=True)
-                        stream.synchronize()
-                        entry.write(target[: size * dtype.itemsize])
+            if metadata.get("compact_mirror"):
+                from mirror_storage import write
+
+                def host(part):
+                    if part.dtype != torch.complex64 or part.device != device:
+                        raise ValueError(
+                            "matrix sectors must be complex64 on one device"
+                        )
+                    if part.numel() > capacity:
+                        # One whole degree can exceed the normal copy budget.
+                        return part.cpu().contiguous().numpy()
+                    view = buffer[: part.numel()].view(part.shape)
+                    view.copy_(part, non_blocking=True)
+                    stream.synchronize()
+                    return view.numpy()
+
+                write(archive, ms, blocks, host=host)
+            else:
+                with archive.open("modes.npy", "w", force_zip64=True) as entry:
+                    np.lib.format.write_array(entry, ms, allow_pickle=False)
+                target = memoryview(buffer.numpy()).cast("B")
+                for (s, h), block in blocks.items():
+                    if block.dtype != torch.complex64 or block.device != device:
+                        raise ValueError(
+                            "matrix sectors must be complex64 on one device"
+                        )
+                    flat = block.view(-1)
+                    with archive.open(f"s{s}p{h}.npy", "w", force_zip64=True) as entry:
+                        info = {
+                            "descr": dtype.str,
+                            "fortran_order": False,
+                            "shape": tuple(block.shape),
+                        }
+                        np.lib.format.write_array_header_1_0(entry, info)
+                        for i in range(0, flat.numel(), capacity):
+                            piece = flat[i : i + capacity]
+                            size = piece.numel()
+                            buffer[:size].copy_(piece, non_blocking=True)
+                            stream.synchronize()
+                            entry.write(target[: size * dtype.itemsize])
         temp.replace(folder / "T.npz")
     finally:
         temp.unlink(missing_ok=True)
     elapsed = time.perf_counter() - start
+    if metadata.get("compact_mirror"):
+        metadata["T_file_bytes"] = (folder / "T.npz").stat().st_size
     (folder / "matrix.json").write_text(
         json.dumps({**metadata, "save_seconds": elapsed}, indent=2) + "\n"
     )
@@ -199,6 +228,8 @@ def calculate(
         meta["mean_seconds"] = mt
         csv(d / "mueller.csv", out)
         print("average", mt, flush=True)
+    if meta.get("compact_mirror") and "save_seconds" in meta:
+        meta["T_file_bytes"] = (d / "T.npz").stat().st_size
     meta["torch_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
     meta["torch_peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
     meta["total_seconds"] = stamp() - start

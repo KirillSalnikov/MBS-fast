@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+
 from fields import DEFAULT_ASPECT, PAIRED_LAWS, geometry
 from optics import DEFAULT_SHAPE
 from project import project, save
@@ -137,7 +138,10 @@ def calculate(
         stats.update(detectors=t["detectors"], outgoing_eps=t["outgoing_epsilon"])
     stats.update(build_seconds=t, T_bytes=sum(v.nbytes for v in b.values()))
     if not mean_only:
-        save(d / "T.npz", ms, b)
+        compact = getattr(a, "compact_mirror", False)
+        save(d / "T.npz", ms, b, compact_mirror=compact)
+        if compact:
+            stats.update(compact_mirror=True, T_file_bytes=(d / "T.npz").stat().st_size)
     print("projection", t, flush=True)
     start = time.perf_counter()
     if build_only:
