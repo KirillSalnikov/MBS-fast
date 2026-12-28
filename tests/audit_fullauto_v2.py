@@ -94,10 +94,11 @@ def local_spline(x,y):
             derivative[:,i]+=coefficient*y[:,j]
     return CubicHermiteSpline(x,y,derivative,axis=1)
 
-def reconstruct(root,state,angles,budgets,source,seeds,records=None):
+def reconstruct(root,state,angles,budgets,source,seeds,records=None,rules=None):
     levels=budgets.shape[1];data=np.zeros((levels,8,len(angles),16));filled=np.zeros((levels,2,8,len(angles)),bool)
     coefficients=matrix(root/'polarization_weights.tsv') if state['analytic_controls'] else None
-    seen=set();jobs=[];rules=phi_rules(root,state,angles)
+    seen=set();jobs=[]
+    if rules is None:rules=phi_rules(root,state,angles)
     for line in source.read_text().splitlines() if records is None else records:
         level,sign,count,seed,name=line.split();level,sign,count,seed=map(int,[level,sign,count,seed]);slot=seeds.index(seed)
         folder=stored_path(name,root);validate(folder,seen,root);raw=matrix(folder/'result/result.dat');values=raw[:,2:].copy()
@@ -148,18 +149,39 @@ def reconstruct_angular(root,state,angles,seeds):
 def common_bounds(root,state,label,evaluated,support,seeds,actual_budget,separate=False):
     budget=np.loadtxt(root/('interpolation_'+label+'_budgets.csv'),delimiter=',',skiprows=1,ndmin=2)
     lines=(root/('interpolation_'+label+'_sources.tsv')).read_text().splitlines();bound=np.zeros((len(evaluated),16));ratio_bound=np.zeros_like(bound);seen=set();width=min(4,len(support))
-    for group in np.unique(budget[:,0]).astype(int):
+    # Residuals have their own common sampling rule. The output budget
+    # can differ both from this rule and from the pre-promotion budget.
+    inputs=root/('interpolation_'+label+'_inputs.csv')
+    rules=None
+    if inputs.is_file():
+        raw_inputs=np.loadtxt(inputs,delimiter=',',skiprows=1,ndmin=2)
+        assert raw_inputs.shape==(len(evaluated),actual_budget.shape[1]+2)
+        assert np.allclose(raw_inputs[:,0],evaluated,rtol=0,atol=1e-10)
+        assert (raw_inputs[:,1:]>0).all() and (raw_inputs[:,1:]==np.floor(raw_inputs[:,1:])).all()
+        actual_budget=raw_inputs[:,1:-1].astype(int)
+        rules=raw_inputs[:,-1].astype(int)
+    groups=np.unique(budget[:,0]).astype(int)
+    # In older runs one group covering the whole grid is unambiguous.
+    if not inputs.is_file() and len(groups)==1:
+        assert np.allclose(budget[:,1],evaluated,rtol=0,atol=1e-10)
+        actual_budget=budget[:,2:].astype(int)
+    covered=np.zeros(len(support)-1,dtype=bool)
+    for group in groups:
         rows=budget[budget[:,0]==group];angles=rows[:,1];records=[' '.join(line.split()[1:]) for line in lines if int(line.split()[0])==group]
-        levels,checked,_=reconstruct(root,state,angles,rows[:,2:].astype(int),None,seeds,records);seen.update(checked);data=levels.sum(0)
+        group_rules=None if rules is None else rules[nearest_rows(evaluated,angles)]
+        levels,checked,_=reconstruct(root,state,angles,rows[:,2:].astype(int),None,seeds,records,group_rules);seen.update(checked);data=levels.sum(0)
         for interval in range(len(support)-1):
             left=min(max(interval-1,0),len(support)-width);right=min(interval,len(support)-width)
             stencil=support[left:right+width];target=np.flatnonzero((evaluated>=support[interval])&(evaluated<=support[interval+1]))
             all_nodes=np.concatenate([stencil,evaluated[target]]);ns=actual_budget[nearest_rows(evaluated,all_nodes)].max(0)
             if not np.array_equal(ns,rows[0,2:]):continue
+            assert not covered[interval], 'Repeated interpolation interval'
+            covered[interval]=True
             positions=nearest_rows(angles,stencil);assert np.allclose(angles[positions],stencil,rtol=0,atol=1e-10)
             predicted=local_spline(stencil,data[:,positions])(evaluated[target]);direct=data[:,nearest_rows(angles,evaluated[target])]
             raw,normalized=interpolation_components(predicted,direct,state['ratio_accuracy'])
             bound[target]=np.maximum(bound[target],raw);ratio_bound[target]=np.maximum(ratio_bound[target],normalized)
+    assert covered.all(), 'Missing matched interpolation input counts'
     return ((bound,ratio_bound) if separate else np.maximum(bound,ratio_bound)),seen
 
 def check_error_budget(state,contract,requested,checked,ci,ri,oci,ori,raw,ratios):

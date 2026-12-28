@@ -65,10 +65,13 @@ def main():
     parser.add_argument('--case', choices=['all', 'convex', 'concave', 'asymmetric',
                                          'absorbing'], default='all')
     parser.add_argument('--threads', type=int, default=2)
+    parser.add_argument('--timeout-seconds', type=int, default=7200,
+                        help='Time per controller run, including fresh independent audits.')
     parser.add_argument('--phi-points', type=int, default=4,
                         help='Fixed phi count; use 0 to test automatic selection.')
     settings = parser.parse_args()
     assert settings.threads > 0
+    assert settings.timeout_seconds > 0
     assert settings.phi_points >= 0
     output = settings.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -90,6 +93,10 @@ def main():
                    '--particle-file', str(particle), '--symmetry', '1', '1',
                    '--ri', real, imaginary, '--wavelength-um', '1',
                    '--max-reflections', str(depth), '--fullauto', '.01',
+                   # The dense audit replays saved worker commands and requires
+                   # two confirmations independently of the current CLI defaults.
+                   '--fullauto-storage', 'legacy', '--convergence-passes', '2',
+                   '--fullauto-final-audit', 'on',
                    '--fullauto-analytic-controls', 'auto',
                    '--fullauto-pilot', '64',
                    '--fullauto-initial', '256', '--fullauto-min-correction', '64',
@@ -102,7 +109,7 @@ def main():
         started = time.monotonic()
         with (output/(name+'.log')).open('w') as log:
             subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
-                           check=True, timeout=1800)
+                           check=True, timeout=settings.timeout_seconds)
         seconds = time.monotonic()-started
         state = json.loads((result/'fullauto_status.json').read_text())
         assert state['interpolation_budget'] <= .0025
@@ -130,7 +137,7 @@ def main():
             started = time.monotonic()
             with (output/(name+'_reference.log')).open('w') as log:
                 subprocess.run(reference_command, stdout=log, stderr=subprocess.STDOUT,
-                               check=True, timeout=1800)
+                               check=True, timeout=settings.timeout_seconds)
             reference_seconds = time.monotonic()-started
             reference_report = audit(reference_result, ROOT/'scripts/gpu_campaign.py', dense=True)
             previous = np.loadtxt(reference_result/'mueller_fullauto.dat', skiprows=1)

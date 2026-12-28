@@ -500,7 +500,20 @@ InterpolationResult CommonPrefixInterpolationImpl(Engine& e,const AdaptiveState&
         for(size_t id:ids){budgets<<groupNumber<<','<<Number(e.theta[id]);for(const auto& level:ns)budgets<<','<<level[id];budgets<<'\n';}++groupNumber;
     }
     for(size_t r=0;r<evaluated.size();++r){result.maximum=std::max(result.maximum,result.errors[r]);if(result.errors[r]>e.interpolation)result.bad.push_back(evaluated[r]);}
-    std::ostringstream seedNames;for(int s=0;s<8;++s)seedNames<<seeds[s]<<' ';const std::string label=seeds[0]==e.seeds[0]?"production":"validation";
+    const std::string label=seeds[0]==e.seeds[0]?"production":"validation";
+    // The sample counts used to check the interpolant can be smaller
+    // than those of the final output, even before cached promotion.
+    // Save the inputs to Stencils(), not just the resulting group maxima.
+    std::ostringstream inputs;
+    inputs<<"theta_deg";
+    for(size_t l=0;l<depths.size();++l)inputs<<",N_level"<<l;
+    inputs<<",phi_points\n";
+    for(size_t id:evaluated){
+        inputs<<Number(e.theta[id]);
+        for(const auto& level:state.counts)inputs<<','<<level[id];
+        inputs<<','<<e.PhiForTheta(id)<<'\n';
+    }
+    Atomic(e.root+"/interpolation_"+label+"_inputs.csv",inputs.str());
     Atomic(e.root+"/interpolation_"+label+"_sources.tsv",sources.str());Atomic(e.root+"/interpolation_"+label+"_budgets.csv",budgets.str());return result;
 }
 

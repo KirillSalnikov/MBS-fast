@@ -446,6 +446,17 @@ for direct estimates. Empty error fields mean unavailable, not zero.
 `parameters_accuracy.csv` and `interpolation_orientation_budget.csv` in each
 snapshot distinguish production and residual sample budgets.
 
+For common-prefix interpolation checks, the controller writes
+`interpolation_production_inputs.csv` and, when run,
+`interpolation_validation_inputs.csv`. Each row records the angle, the
+per-level orientation counts and the azimuth rule used for that check.
+These counts can change before the final matrix is written. For a dense
+replay, keep the corresponding `*_budgets.csv`, `*_sources.tsv` and worker
+files from `--fullauto-storage legacy`. The independent audit reconstructs
+each stencil with its own inputs and checks that every interval is covered
+exactly once. Use `--fullauto-final-audit on` for the extra independent
+sample and `--convergence-passes 2` to require two production passes.
+
 With recovery enabled, resume the exact command with the same binary and
 output directory. Keep the whole directory: memory mode needs its marker,
 configuration and complete binary snapshot; legacy mode also needs `jobs/`
