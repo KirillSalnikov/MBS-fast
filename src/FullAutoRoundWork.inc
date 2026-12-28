@@ -226,6 +226,27 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         if(!next.profiled||!rest.profiled||(splitSeconds>(1+overheadLimit)*fullSeconds&&!latencyPriority)){preservedSharing=true;break;}
         selected=candidate;active=nextActive;forecast=next;
     }
+    // A wide, shared packet can hide a cheap leading stencil: the first
+    // proportional split still contains a second, much more expensive row.
+    // Price the leading complete cohort before committing hours of work.
+    bool latencySplit=false;
+    if(e.local&&e.coherent&&!e.go&&original.profiled&&forecast.profiled&&
+            forecast.seconds>4*budget&&active>1&&e.executionRound<e.roundLimit-2){
+        Budgets leading=current,rest=step;
+        for(size_t id:rank.front().second)for(size_t l=0;l<current.size();++l){
+            leading[l][id]=step[l][id];
+            rest[l][id]=current[l][id];
+        }
+        const auto first=estimate(leading);
+        if(first.profiled&&first.seconds<.9*forecast.seconds&&leading!=current){
+            const auto other=estimate(rest);
+            if(other.profiled&&first.seconds+other.seconds<=1.35*fullSeconds){
+                selected.swap(leading);active=1;forecast=first;latencySplit=true;
+                partitionOverhead=std::max(0.,(first.seconds+other.seconds)/fullSeconds-1);
+                preservedSharing=false;
+            }
+        }
+    }
     Budgets packingStep=step;
     bool boundedPrefixStep=false;size_t prefixStepForecasts=0,sharingForecasts=0,sharingCohorts=0;
     size_t batchForecasts=0,batchCohorts=0;
@@ -614,6 +635,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
     }
     e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v24\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
+        +",\"leading_cohort_split\":"+((accepted&&latencySplit)?"true":"false")
+        +",\"within_forecast_budget\":"+((accepted?forecast.profiled:original.profiled)?((accepted?forecast.seconds:original.seconds)<=budget?"true":"false"):"null")
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
         +",\"repacked_base_stencil_rows\":"+Number(repackedBaseRows)

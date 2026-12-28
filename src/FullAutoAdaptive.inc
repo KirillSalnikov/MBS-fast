@@ -786,24 +786,77 @@ bool IndependentAudit(Engine& e,AdaptiveState& state,const std::vector<int>& dep
     e.independentPassed=pass;return pass;
 }
 
+struct DepthResidual {double upper=0,lower=0,mean=0,interval=0;};
+DepthResidual DepthDifference(const Samples& first,const Samples& second,bool go,size_t bins,bool ratios=true,const Matrix* requestedScale=nullptr,std::vector<DepthResidual>* perRow=nullptr,const std::vector<bool>* mask=nullptr);
 bool PhysicsAudit(Engine& e,const AdaptiveState& state,const std::vector<size_t>& evaluated,const Matrix& reference){
     if(!e.PhysicalAuditEnabled()){e.Record(e.root+"/physics_validation.json","{\"enabled\":false,\"passed\":false,\"requested_physics_retained\":true}");return true;}
     std::vector<size_t> selected;const size_t size=std::min(size_t(e.autoDepth?4097:65),evaluated.size());for(size_t r=0;r<size;++r)selected.push_back(evaluated[r*(evaluated.size()-1)/(size-1)]);
-    const auto x=Angles(e.theta,selected);Matrix scale;for(size_t id:selected)scale.push_back(reference[std::lower_bound(evaluated.begin(),evaluated.end(),id)-evaluated.begin()]);
+    auto x=Angles(e.theta,selected);Matrix scale;for(size_t id:selected)scale.push_back(reference[std::lower_bound(evaluated.begin(),evaluated.end(),id)-evaluated.begin()]);
     std::array<unsigned,8> seeds;for(int s=0;s<8;++s){seeds[s]=1500000000u+unsigned(state.round)*1024u+unsigned(s)*17u;Require(std::find(e.seeds.begin(),e.seeds.end(),seeds[s])==e.seeds.end(),"physics/production seed overlap");}
     int count=e.minimum;for(size_t l=1;l<state.counts.size();++l)for(size_t id:selected)count=std::max(count,state.counts[l][id]);
     const auto original=e.base;const auto savedCutoff=e.selectedCutoff;bool pass=false;double depthError=0,cutoffError=0;
+    // Keep every check angle in the first paired comparison. On later
+    // prefixes, only unresolved rows need another depth comparison. The
+    // optional cutoff audit still needs its original, common sampling grid.
+    const bool adaptive=e.autoDepth&&!e.physicsAudit&&e.local&&e.coherent&&size>2;
+    const auto grid=x;
+    std::vector<size_t> rows;
+    for(size_t i=0;i<size;++i)rows.push_back(i);
+    std::vector<int> used(size);
+    std::vector<DepthResidual> bounds(size);
+    bool depthLimited=false;
     for(int attempt=0;attempt<5;++attempt){
         std::vector<Job> target,deeper;
         if(e.depthSharing&&e.depthVerified&&e.AuditDepth()>e.target){const auto pair=e.SharedStage(count,seeds.data(),8,e.AuditDepth(),e.target,x);deeper=pair.first;target=pair.second;}
         else{target=e.PrefixStage(count,seeds.data(),8,e.target,x);deeper=e.PrefixStage(count,seeds.data(),8,e.AuditDepth(),x);}
-        depthError=PhysicalDepthBound(e.Data(target),e.Data(deeper),scale,false,e.theta.size(),e.ratios);
+        std::vector<DepthResidual> current;
+        depthError=DepthDifference(e.Data(target),e.Data(deeper),false,e.theta.size(),e.ratios,&scale,&current).upper;
+        if(adaptive){
+            std::vector<size_t> pending;
+            for(size_t i=0;i<rows.size();++i){
+                const size_t row=rows[i];
+                if(used[row] && bounds[row].upper<=e.depthBudget)continue; // padding
+                // A repeated, resolved depth bias cannot be certified by
+                // dropping the row. Stop with an explicit failed audit.
+                if(count>=65536 && used[row]>0 && bounds[row].lower>e.depthBudget &&
+                        current[i].lower>e.depthBudget && current[i].interval<.25*e.depthBudget)
+                    depthLimited=true;
+                bounds[row]=current[i];used[row]=count;
+                if(current[i].upper>e.depthBudget)pending.push_back(i);
+            }
+            depthError=0;
+            std::ostringstream report;
+            report<<"theta_deg,count_per_seed,lower95,upper95,passed\n";
+            for(size_t i=0;i<size;++i){
+                depthError=std::max(depthError,bounds[i].upper);
+                report<<Number(grid[i])<<','<<used[i]<<','<<Number(bounds[i].lower)<<','
+                      <<Number(bounds[i].upper)<<','<<(bounds[i].upper<=e.depthBudget)<<'\n';
+            }
+            Atomic(e.root+"/physics_depth_rows.csv",report.str());
+            e.Record(e.root+"/physics_depth_progress.json","{\"attempt\":"+Number(attempt+1)
+                +",\"count_per_seed\":"+Number(count)+",\"total_theta\":"+Number(size)
+                +",\"remaining_theta\":"+Number(pending.size())+",\"upper95\":"+Number(depthError)
+                +",\"persistent_depth_bias\":"+(depthLimited?"true":"false")+"}");
+            if(depthLimited)break;
+            if(!pending.empty()&&pending.size()<rows.size()){
+                // Native angular grids require at least two distinct rows.
+                // Keep one neighbour as padding, without testing it again.
+                if(pending.size()==1)pending.push_back(pending.front()==0?1:0);
+                std::sort(pending.begin(),pending.end());
+                Matrix nextScale;std::vector<size_t> nextRows;std::vector<double> nextGrid;
+                for(size_t i:pending){
+                    nextScale.push_back(scale[i]);nextGrid.push_back(x[i]);
+                    nextRows.push_back(rows[i]);
+                }
+                rows.swap(nextRows);x.swap(nextGrid);scale.swap(nextScale);
+            }
+        }
         if(e.physicsAudit){e.SetCutoff("off");
         try{const auto uncut=e.DirectStage(count,seeds.data(),8,e.target,x);e.base=original;e.selectedCutoff=savedCutoff;e.SetMirror(e.mirror);cutoffError=PhysicalDepthBound(e.Data(target),e.Data(uncut),scale,false,e.theta.size(),e.ratios);}
         catch(...){e.base=original;e.selectedCutoff=savedCutoff;e.SetMirror(e.mirror);throw;}}
         pass=depthError<=(e.autoDepth?e.depthBudget:e.eps)&&cutoffError<=e.eps;if(pass||count>=e.maxCount||attempt==4)break;count=std::min(e.maxCount,count>e.maxCount/2?e.maxCount:2*count);
     }
-    e.Record(e.root+"/physics_validation.json","{\"enabled\":true,\"passed\":"+std::string(pass?"true":"false")+",\"comparison_depth\":"+Number(e.AuditDepth())+(e.AuditDepth()==e.target+2?",\"depth_plus2_residual95_scaled_M11\":":",\"depth_comparison_residual95_scaled_M11\":")+Number(depthError)+",\"cutoffs_off_residual95_scaled_M11\":"+Number(cutoffError)+",\"depth_pass\":"+std::string(depthError<=(e.autoDepth?e.depthBudget:e.eps)?"true":"false")+",\"cutoff_pass\":"+std::string(cutoffError<=e.eps?"true":"false")+",\"cutoffs_checked\":"+std::string(e.physicsAudit?"true":"false")+",\"depth_budget\":"+Number(e.autoDepth?e.depthBudget:e.eps)+",\"count_per_seed\":"+Number(count)+",\"checked_theta\":"+Number(x.size())+",\"requested_physics_retained\":true,\"scope\":\"requested evaluated angles (up to 4097 in automatic depth); depth+2 and optional cutoff sensitivity estimates; no ADDA or infinite-depth guarantee\"}");return pass;
+    e.Record(e.root+"/physics_validation.json","{\"enabled\":true,\"passed\":"+std::string(pass?"true":"false")+",\"comparison_depth\":"+Number(e.AuditDepth())+(e.AuditDepth()==e.target+2?",\"depth_plus2_residual95_scaled_M11\":":",\"depth_comparison_residual95_scaled_M11\":")+Number(depthError)+",\"cutoffs_off_residual95_scaled_M11\":"+Number(cutoffError)+",\"depth_pass\":"+std::string(depthError<=(e.autoDepth?e.depthBudget:e.eps)?"true":"false")+",\"cutoff_pass\":"+std::string(cutoffError<=e.eps?"true":"false")+",\"cutoffs_checked\":"+std::string(e.physicsAudit?"true":"false")+",\"depth_budget\":"+Number(e.autoDepth?e.depthBudget:e.eps)+",\"count_per_seed\":"+Number(count)+",\"checked_theta\":"+Number(size)+",\"per_angle_depth_counts\":"+(adaptive?"true":"false")+",\"persistent_depth_bias\":"+(depthLimited?"true":"false")+",\"requested_physics_retained\":true,\"scope\":\"requested evaluated angles (up to 4097 in automatic depth); depth+2 and optional cutoff sensitivity estimates; no ADDA or infinite-depth guarantee\"}");return pass;
 }
 #include "FullAutoLevelStability.inc"
 #include "FullAutoResumeRound.inc"

@@ -7,8 +7,7 @@ void SaveSelectedDepth(Engine& e,int selected){
     e.target=selected;e.SetMirror(e.mirror);
     e.Log("physical_depth_selected","{\"target_depth\":"+Number(selected)+",\"start\":"+Number(e.depthStart)+",\"maximum\":"+Number(e.depthMaximum)+",\"budget\":"+Number(e.depthBudget)+"}");
 }
-struct DepthResidual {double upper=0,lower=0,mean=0,interval=0;};
-DepthResidual DepthDifference(const Samples& first,const Samples& second,bool go,size_t bins,bool ratios=true,const Matrix* requestedScale=nullptr,std::vector<DepthResidual>* perRow=nullptr,const std::vector<bool>* mask=nullptr){
+DepthResidual DepthDifference(const Samples& first,const Samples& second,bool go,size_t bins,bool ratios,const Matrix* requestedScale,std::vector<DepthResidual>* perRow,const std::vector<bool>* mask){
     const auto a=Mean(first),b=Mean(second);const auto& scale=requestedScale?*requestedScale:b;
     const auto delta=Subtract(second,first);const auto mean=Mean(delta),variance=Variance(delta);
     DepthResidual total;if(perRow)perRow->clear();
