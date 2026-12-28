@@ -61,6 +61,24 @@ separately. GPU utilization alone does not quantify useful throughput.
 
 ### Sharing a trace across angular refinement groups
 
+The default scheduler can reuse the same orientation packet across additional
+active rows for coherent, sampled CUDA PO on nonconvex particles (up to 512
+requested angles, excluding joined rosettes). It needs a local angular cache,
+a work queue, incremental evaluation, an active producer pipeline and a common
+reference grid when using analytic controls. It observes broad first-round
+packets with at least four different production seeds. The lower median
+of `rows * min(1, trace_time / diffraction_time)`, multiplied by 0.75
+and capped at 96, bounds the new packet width. Unmeasured cases keep
+the original requests. Explicit orientation block sizes take priority.
+
+Only active rows of similar demand on the very same Sobol interval can be
+added. The controller skips partially covered packets. It never counts an
+extra row as a passed convergence check or increases the statistical budget
+because it is cheap to obtain. The event `trace_row_reuse` records this work.
+Use `--fullauto-work-queue off` to disable queuing and this extension.
+
+### Optional scheduling for already requested groups
+
 For local coherent CUDA runs on nonconvex bodies, set
 `MBS_FULLAUTO_PRODUCTIVE_PADDING=1` before launch to reuse ray tracing
 across compatible rows. Use the same setting when resuming an existing run.

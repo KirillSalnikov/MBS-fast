@@ -519,6 +519,34 @@ void ScatteringNonConvex::AppendOutgoingBeam(std::vector<Beam> &beams, const Bea
         returnedSink->Append(beam);
     else
         beams.push_back(beam);
+    if (lowerTrace && beam.nActs < lowerTrace->depth)
+        lowerTrace->out.Append(beam);
+}
+
+bool ScatteringNonConvex::ScatterLightPair(std::vector<Beam>& upper, ReturnedBeams& lower,
+                                             int depth)
+{
+    if (depth <= 0 || depth >= m_nActs || returnedSink || lowerTrace)
+        throw std::invalid_argument("invalid lower-depth trace");
+#ifdef USE_CUDA
+    if (m_gpuTracePrefilter && GpuTraceRuntimeEnabled())
+        throw std::runtime_error("paired-depth cache unsupported for batched GPU ray tracing");
+#endif
+    // The order here is the CPU depth-first stack order. Copy the common
+    // shadow, then emit the common escaping rays and the lower terminal cuts.
+    lower.Clear();
+    for (const Beam& shadow : upper)
+        lower.Append(shadow);
+    LowerTrace state{depth, lower, {}};
+    struct Restore {
+        LowerTrace*& trace;
+        ~Restore() { trace = nullptr; }
+    } restore{lowerTrace};
+    lowerTrace = &state;
+    const bool ok = ScatterLight(0., 0., upper);
+    if (ok && !state.stops.empty())
+        throw std::logic_error("unconsumed lower-depth ray");
+    return ok;
 }
 
 bool ScatteringNonConvex::ScatterLightPacked(std::vector<Beam> &shadow, ReturnedBeams &destination)
@@ -551,7 +579,7 @@ bool ScatteringNonConvex::ScatterLight(double /*beta*/, double /*gamma*/,
     // Intersect uses these edges for this orientation only. Root helpers
     // copy them with the same rotated facets. Never retain a previous mesh
     // when an orientation falls back to general nonconvex tracing.
-    if (m_separatedArms && m_traceCpuProjectedPrefilter)
+    if ((m_separatedArms || m_haveOrderMasks) && m_traceCpuProjectedPrefilter)
         PrepareClippingEdges();
     else
         m_clippingEdges.clear();
@@ -872,14 +900,20 @@ struct ApertureFour {
 }
 #endif
 
-// Test on the unmodified incident aperture. Two hits require the usual
-// precedence graph. With zero or one, their relative order is already known.
+// The unordered pass tests the original aperture. Keep up to two hits and
+// the misses for that aperture only. As soon as an ordered cut takes place
+// all these answers expire, including the misses.
+struct ScatteringNonConvex::FacetProbe
+{
+    int first = -1, second = -1;
+    Polygon firstHit, secondHit;
+    std::uint32_t tested = 0;
+};
+
 bool ScatteringNonConvex::FindSoleIntersection(const Beam &beam,
                                                const IntArray &candidates,
-                                               int &soleFacet,
-                                               Polygon &intersection) const
+                                               FacetProbe &probe) const
 {
-    soleFacet = -1;
     // CheckRosetteSeparators proved that the bisector of the two base
     // centres separates every pair of arms, with their tips at the origin.
     // On the outgoing branch require both a strictly positive aperture
@@ -896,7 +930,8 @@ bool ScatteringNonConvex::FindSoleIntersection(const Beam &beam,
     bool diverging = false;
 #if defined(__AVX2__) && defined(__FMA__)
     ApertureFour groups[2];
-    const bool screen = m_separatedArms && beam.nVertices >= 3 && beam.nVertices <= 8;
+    const bool screen = (m_separatedArms || m_haveOrderMasks)
+        && beam.nVertices >= 3 && beam.nVertices <= 8;
     double margin = 0.;
     if (screen)
     {
@@ -913,6 +948,8 @@ bool ScatteringNonConvex::FindSoleIntersection(const Beam &beam,
     for (size_t i = 0; i < candidates.size; ++i)
     {
         const int facet = candidates.arr[i];
+        if (m_haveOrderMasks)
+            probe.tested |= std::uint32_t(1) << facet;
         if (origin)
         {
             const int arm = facet/facesPerArm;
@@ -960,10 +997,17 @@ bool ScatteringNonConvex::FindSoleIntersection(const Beam &beam,
         }
         if (hit.nVertices < MIN_VERTEX_NUM)
             continue;
-        if (soleFacet >= 0)
+        if (probe.first >= 0)
+        {
+            if (m_haveOrderMasks)
+            {
+                probe.second = facet;
+                probe.secondHit = hit;
+            }
             return false;
-        soleFacet = facet;
-        intersection = hit;
+        }
+        probe.first = facet;
+        probe.firstHit = hit;
     }
     return true;
 }
@@ -1189,7 +1233,8 @@ void ScatteringNonConvex::CutPolygonByFacets(const Polygon &pol,
 
 void ScatteringNonConvex::CutExternalBeam(const Beam &beam,
                                           std::vector<Beam> &scaterredBeams,
-                                          const IntArray *readyFacetIds)
+                                          const IntArray *readyFacetIds,
+                                          ReturnedBeams *terminal)
 {
     const Point3f &n1 = m_facets[beam.lastFacetId].ex_normal;
     const Point3f &n2 = m_facets[beam.lastFacetId].in_normal;
@@ -1227,7 +1272,10 @@ void ScatteringNonConvex::CutExternalBeam(const Beam &beam,
         tmp.SetPolygon(m_polygonResultBuffer.arr[i]);
         if (debugCut)
             cutArea += tmp.Area();
-        AppendOutgoingBeam(scaterredBeams, tmp);
+        if (terminal)
+            terminal->Append(tmp);
+        else
+            AppendOutgoingBeam(scaterredBeams, tmp);
     }
     if (debugCut)
     {
@@ -1350,6 +1398,34 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
     direction = direction/directionLength;
 
     const size_t count = facetIDs.size;
+    // For small concave bodies the fixed half-space certificates usually
+    // prove the entire order without projecting a single pair of polygons.
+    // Fall through to the complete graph if even one inversion is possible.
+    int maskSign = -1;
+    if (m_haveOrderMasks && m_traceCpuProjectedPrefilter)
+    {
+        std::uint32_t possible = 0;
+        const int sign = DotProduct(direction, m_facets[ordered[0].facetId].ex_normal) > 0;
+        const double facing = sign ? 1.0 : -1.0;
+        bool mayInvert = false;
+        size_t i = 0;
+        for (; i < count; ++i)
+        {
+            const int id = ordered[i].facetId;
+            if (!(facing * DotProduct(direction, m_facets[id].ex_normal) > 1.e-5))
+                break;
+            mayInvert |= (possible & (std::uint32_t(1) << id)) != 0;
+            possible |= m_orderMasks[sign][id];
+        }
+        if (i == count && !mayInvert)
+        {
+            for (i = 0; i < count; ++i)
+                facetIDs.arr[i] = ordered[i].facetId;
+            return;
+        }
+        if (i == count)
+            maskSign = sign;
+    }
     const int facetsPerPart = m_particle->HasConvexComponents() ? m_particle->nFacetsInPart : 0;
     int facingPart[MAX_FACET_NUM];
     if (facetsPerPart > 0)
@@ -1461,9 +1537,17 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
                     break;
                 if (facetsPerPart > 0 && facingPart[first] != 0 && facingPart[first] == facingPart[second])
                     continue;
-                if (probe && facingPart[first] != 0 && facingPart[second] != 0
+                if (separated && probe && facingPart[first] != 0 && facingPart[second] != 0
                     && orderKeys[first] + separationMargin < orderKeys[second])
                     continue;
+                if (maskSign >= 0)
+                {
+                    const int a = ordered[first].facetId;
+                    const std::uint32_t bit = std::uint32_t(1) << ordered[second].facetId;
+                    if ((m_disjointMasks[a] & bit)
+                        || (probe && !(m_orderMasks[maskSign][a] & bit)))
+                        continue;
+                }
                 Point2f overlapPoint;
                 if (!ProjectedOverlapPoint(projection(first), projection(second),
                                            areaTolerance, overlapPoint))
@@ -1510,7 +1594,7 @@ void ScatteringNonConvex::SortFacets_faster(const Point3f &beamDir,
 
         return needsReordering;
     };
-    const bool needsReordering = (!separated || scan(true)) && scan(false);
+    const bool needsReordering = ((!separated && maskSign < 0) || scan(true)) && scan(false);
 
     // With only forward edges, the stable topological pass emits the input
     // order: once indices below i are emitted, i has no remaining predecessor.
@@ -1773,8 +1857,7 @@ bool ScatteringNonConvex::SplitBeams(std::vector<Beam> &scaterredBeams)
             IntArray localFacetIds;
             const IntArray *facetIds = readyFacetIds;
             IntArray soleCandidate;
-            Polygon soleIntersection;
-            int soleFacet = -1;
+            FacetProbe probe;
             const bool plainCpuTrace = !readyFacetIds && !mayIntersect && !gpuPrefiltered
 #ifdef USE_CUDA
                 && !exactHit
@@ -1784,10 +1867,10 @@ bool ScatteringNonConvex::SplitBeams(std::vector<Beam> &scaterredBeams)
             {
                 FindVisibleFacets(beam, localFacetIds);
                 if (localFacetIds.size > 2 &&
-                    FindSoleIntersection(beam, localFacetIds, soleFacet, soleIntersection))
+                    FindSoleIntersection(beam, localFacetIds, probe))
                 {
-                    if (soleFacet >= 0)
-                        soleCandidate.Add(soleFacet);
+                    if (probe.first >= 0)
+                        soleCandidate.Add(probe.first);
                     facetIds = &soleCandidate;
                 }
                 else
@@ -1983,7 +2066,19 @@ bool ScatteringNonConvex::SplitBeams(std::vector<Beam> &scaterredBeams)
                     continue;
                 }
                 int facetId = facetIds->arr[i];
-                if (m_traceCpuProjectedPrefilter && !gpuPrefiltered && facetIds != &soleCandidate)
+                const Polygon *known = nullptr;
+                if (facetIds == &soleCandidate)
+                    known = &probe.firstHit;
+                else if (probe.second >= 0 && (probe.tested & (std::uint32_t(1) << facetId)))
+                {
+                    if (facetId == probe.first)
+                        known = &probe.firstHit;
+                    else if (facetId == probe.second)
+                        known = &probe.secondHit;
+                    else
+                        continue;
+                }
+                if (!known && m_traceCpuProjectedPrefilter && !gpuPrefiltered)
                 {
                     bool mayIntersectProjected;
                     if (m_tracePrefilterStats)
@@ -2019,8 +2114,8 @@ bool ScatteringNonConvex::SplitBeams(std::vector<Beam> &scaterredBeams)
                 Polygon intersection;
                 if (m_tracePrefilterStats)
                     ++traceIntersectCalls;
-                if (facetIds == &soleCandidate)
-                    intersection = soleIntersection;
+                if (known)
+                    intersection = *known;
                 else if (m_tracePrefilterStats
                     && traceTimingSample(traceIntersectTimingCalls,
                                          traceIntersectTimingSamples))
@@ -2036,6 +2131,7 @@ bool ScatteringNonConvex::SplitBeams(std::vector<Beam> &scaterredBeams)
 
                 if (intersection.nVertices >= MIN_VERTEX_NUM)
                 {
+                    probe.second = -1;
                     if (m_tracePrefilterStats
                         && traceTimingSample(traceSplitTimingCalls,
                                              traceSplitTimingSamples))
@@ -2066,7 +2162,7 @@ bool ScatteringNonConvex::SplitBeams(std::vector<Beam> &scaterredBeams)
                         SortVisibleFacets(beam, localFacetIds);
                         facetIds = &localFacetIds;
                         i = std::find(localFacetIds.arr, localFacetIds.arr + localFacetIds.size,
-                                      soleFacet) - localFacetIds.arr;
+                                      probe.first) - localFacetIds.arr;
                     }
                 }
             }
@@ -2773,6 +2869,13 @@ bool ScatteringNonConvex::SplitBeams(std::vector<Beam> &scaterredBeams)
         Beam beam = m_beamTree.back();
         m_beamTree.pop_back();
         m_treeSize = (int)m_beamTree.size();
+        if (lowerTrace && !lowerTrace->stops.empty()
+                && lowerTrace->stops.back() == m_beamTree.size()) {
+            if (beam.nActs != lowerTrace->depth || beam.location != Location::Out)
+                throw std::logic_error("invalid lower-depth ray");
+            lowerTrace->stops.pop_back();
+            CutExternalBeam(beam, scaterredBeams, nullptr, &lowerTrace->out);
+        }
 #ifdef _DEBUG // DEB
 //        logfile << count << " " << m_treeSize << " " << beam.id << std::endl;
 //        logfile.flush();
@@ -3129,9 +3232,81 @@ bool ScatteringNonConvex::MayBeamIntersectFacetProjected(const Beam &beam, int f
              bMaxV < bounds[2] - margin || bounds[3] < bMinV - margin);
 }
 
+void ScatteringNonConvex::BuildFacetOrderMasks()
+{
+    const int count = m_particle->nFacets;
+    m_haveOrderMasks = !m_particle->isAggregated && count > 0 && count <= orderMaskFaces
+        && m_geometryScale > 0. && std::isfinite(m_geometryScale);
+    if (!m_haveOrderMasks)
+        return;
+    for (int i = 0; i < count; ++i)
+    {
+        const Facet& face = m_facets[i];
+        if (face.nVertices < 3 || !(std::abs(DotProduct(face.ex_normal, face.ex_normal)-1.) < 1.e-10))
+            m_haveOrderMasks = false;
+        for (int v = 1; v < face.nVertices; ++v)
+            if (!(std::abs(DotProduct(face.arr[v]-face.arr[0], face.ex_normal))
+                    <= geometry_length_tolerance(m_geometryScale)))
+                m_haveOrderMasks = false;
+        if (!m_haveOrderMasks)
+            return;
+    }
+
+    // The classification survives rigid rotations, just like visibility.
+    // Only shared vertices may lie on the plane. An uncertain side or a
+    // straddling face supplies no certificate. The guard affects no cut.
+    const double guard = 1.e-7*m_geometryScale;
+    const auto side = [guard](const Facet& a, const Facet& b) {
+        int sign = 0;
+        for (int v = 0; v < b.nVertices; ++v)
+        {
+            const Point3f& p = b.arr[v];
+            const double level = DotProduct(p-a.arr[0], a.ex_normal);
+            if (!(std::fabs(level) > guard))
+            {
+                int k = 0;
+                for (; k < a.nVertices; ++k)
+                    if (p.cx == a.arr[k].cx && p.cy == a.arr[k].cy && p.cz == a.arr[k].cz)
+                        break;
+                if (k == a.nVertices)
+                    return 0;
+                continue;
+            }
+            const int value = level > 0. ? 1 : -1;
+            if (sign && sign != value)
+                return 0;
+            sign = value;
+        }
+        return sign;
+    };
+    // For x in A and y in B on the same ray, y-x = t*d. If both normals
+    // face d, B in front of A or A behind B proves t >= 0. Reverse both
+    // inequalities for the other sign. A backward edge requires neither.
+    for (int i = 0; i < count; ++i)
+    {
+        m_disjointMasks[i] = m_orderMasks[0][i] = m_orderMasks[1][i] = 0;
+        for (int j = 0; j < count; ++j)
+        {
+            if (i == j)
+                continue;
+            const int ab = side(m_facets[i], m_facets[j]);
+            const int ba = side(m_facets[j], m_facets[i]);
+            // Equal nonzero signs force t >= 0 and t <= 0 together.
+            // Only a shared edge or vertex can project to both faces.
+            if (ab && ab == ba)
+                m_disjointMasks[i] |= std::uint32_t(1) << j;
+            if (ab <= 0 && ba >= 0)
+                m_orderMasks[1][i] |= std::uint32_t(1) << j;
+            if (ab >= 0 && ba <= 0)
+                m_orderMasks[0][i] |= std::uint32_t(1) << j;
+        }
+    }
+}
+
 void ScatteringNonConvex::BuildFacetVisibilityCache()
 {
     m_visibilityCacheOwner = nullptr;
+    BuildFacetOrderMasks();
     for (int locInt = 0; locInt < 2; ++locInt)
     {
         Location loc = locInt == 0 ? Location::In : Location::Out;
@@ -3289,6 +3464,9 @@ void ScatteringNonConvex::CopyVisibilityCacheFrom(const ScatteringNonConvex &sou
     const ScatteringNonConvex &cache = source.m_visibilityCacheOwner
                                      ? *source.m_visibilityCacheOwner
                                      : source;
+    m_haveOrderMasks = cache.m_haveOrderMasks;
+    std::memcpy(m_orderMasks, cache.m_orderMasks, sizeof(m_orderMasks));
+    std::memcpy(m_disjointMasks, cache.m_disjointMasks, sizeof(m_disjointMasks));
     std::memcpy(m_visibleFacetCache, cache.m_visibleFacetCache,
                 sizeof(m_visibleFacetCache));
     std::memcpy(m_visibleFacetCacheSize, cache.m_visibleFacetCacheSize,
@@ -3365,7 +3543,13 @@ bool ScatteringNonConvex::PushBeamToTree(Beam &beam, const Beam &oldBeam,
     if (beam.id == 66557)
         int fff = 0;
 #endif
-    return Scattering::PushBeamToTree(beam, facetId, oldBeam.nActs+1, loc);
+    if (!Scattering::PushBeamToTree(beam, facetId, oldBeam.nActs+1, loc))
+        return false;
+    // Only *new* rays reach the lower-depth boundary. PushBeamPartsToTree
+    // goes straight to the base class when requeueing an aperture fragment.
+    if (lowerTrace && loc == Location::Out && beam.nActs == lowerTrace->depth)
+        lowerTrace->stops.push_back(m_beamTree.size()-1);
+    return true;
 }
 
 bool ScatteringNonConvex::SplitBeamByFacet(const Polygon &intersection,

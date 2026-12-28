@@ -69,13 +69,19 @@ one of three optional ways to handle the laboratory azimuth.
 |---|---|---|
 | Fast FullAuto on CPU or CUDA | `--fullauto-phi-cost rows` | Select a sampled azimuth rule by the predicted work across scattering angles. Keep the final worst-angle and polarization tests. |
 | Continuous azimuth mean on CPU | `--phi-fourier` | Integrate the coherent polygon fields with Fourier–Bessel coefficients and Parseval. |
-| Dense azimuth accuracy on CUDA | `--phi-bandlimit` | Size a periodic quadrature for each angular band using the aperture diameter and the Bessel tail. |
+| Dense azimuth accuracy on CUDA | `--phi-bandlimit` | Size a periodic quadrature for each scattering angle using the aperture diameter and the Bessel tail. |
 
 The last two options integrate one rotation. FullAuto still samples the
 other two. They work with `--fullauto`, `--so3-rule`, or
 `--sobol-seed N SEED --haar-alpha`. Omit `--phi-points` or use 1 for the output slot. Use
 `--theta-grid-file` to prescribe scattering angles independently of the
 azimuth. [Derivation, examples and validation](docs/AZIMUTH_FOURIER_RU.md).
+
+For a **hollow column** (`--particle 10`), FullAuto tests the oriented faces
+and their visibility before using rotational symmetry. CUDA workers keep
+short ray trees on the CPU and use the GPU for diffraction. For a comparison
+of two reflection depths on identical orientations, use
+[`--paired-depth`](docs/FULLAUTO.md#depth-and-cutoff-differences).
 
 For a **reusable T-matrix** of a homogeneous faceted particle, put
 `--tmatrix` first. The default SciIce column has height/vertex diameter

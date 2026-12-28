@@ -6,16 +6,26 @@ struct PackedPhi {
     int parent=0;
     std::string rules;
     bool started=false,active=false;
+    bool compact=false;
+    size_t ruleCount=0;
 };
 
 PackedPhi PlanPackedPhi(const std::vector<int>& rules,int depth,size_t rows,bool startup)const{
     PackedPhi plan;
+    // Keep joined rosettes on their separate cache/checkpoint policy.
+    // For ordinary nonconvex particles price a shared trace even when the
+    // physics pilot fits in memory and needs only a fraction of a second.
+    const bool joined=args.IsCatched("rosette_joined");
+    plan.compact=!joined&&nonconvexGeometry&&QueueEnabled()&&kernel.pipeline;
+    if(joined){
+        if(checkpointInterval<=0||rows>65||depth<6)return plan;
+    }else if(!plan.compact||rows>FullAutoThetaPilotPlan::compactRows||depth<4||rules.size()<5)return plan;
     if(!startup||!config.useGpu||!incremental||!angularCache||go||!coherent||fixedPhi
-       ||!args.IsCatched("rosette_joined")||!controls||!sharedMeans||!memoryMode
-       ||checkpointInterval<=0||workerPolicy!="persistent"||WorkerGpus().size()!=1
+       ||!controls||!sharedMeans||!memoryMode
+       ||(joined?workerPolicy!="persistent":!PersistentEnabled())||WorkerGpus().size()!=1
        ||args.IsCatched("trace_cache_mb")||args.IsCatched("chunk")||workerChunk
        ||config.adaptive.loadedFromFile||args.IsCatched("fullauto_pilot")||pilot!=512
-       ||rules.size()<3||rules.back()>64||rows<2||rows>65||depth<6
+       ||rules.size()<3||rules.back()>64||rows<2
        ||!kernelTrialNonce.empty()||measuringPhiMemory||shortPacketVerifying||phiCutoffPilot
        ||collecting||correctionExecuting||!angleBatchPilotRecipe.empty())return plan;
     const auto off=std::find(base.begin(),base.end(),"--cutoff-profile");
@@ -31,6 +41,7 @@ PackedPhi PlanPackedPhi(const std::vector<int>& rules,int depth,size_t rows,bool
         if(rules[i]<1||(rules[i]&(rules[i]-1))||(i&&rules[i]!=2*rules[i-1]))return plan;
     for(size_t i=0;i+1<rules.size();++i)plan.rules+=(i?",":"")+Number(rules[i]);
     plan.parent=rules.back();
+    plan.ruleCount=rules.size();
     return plan;
 }
 
@@ -120,7 +131,10 @@ void StartPackedPhi(PackedPhi& plan,int depth,const std::vector<double>& x){
             }
             wait+=j.preparedWaitSeconds;processing+=j.processingSeconds;
         }
-        if(wait<.5*processing||seconds<1.){
+        // Even when the GPU does not wait for beams, a parent can save
+        // the repeated analytic controls. Price it directly for small
+        // nonconvex jobs, retaining the rosette wait-time guard.
+        if(plan.compact?seconds<.02:(wait<.5*processing||seconds<1.)){
             skip("short or diffraction-bound pilot");plan.parent=0;return;
         }
     }
@@ -132,7 +146,11 @@ void StartPackedPhi(PackedPhi& plan,int depth,const std::vector<double>& x){
     const double diff=PackedPhiDifference(cold[0],PhiPilotView(ref,0));
     const double hot=std::max(1.e-6,parent.seconds-parent.controlSetup);
     const double tolerance=std::min(eps/100.,1.e-5);
-    plan.active=diff<=tolerance&&(plan.started||hot<=1.7*seconds);
+    // A cold pilot solves 16 seeds per rule. Sharing solves 15 parents
+    // once plus two independent timed seeds per rule. Use only half the
+    // nominal rule count as the price ceiling to leave ample headroom.
+    const double limit=plan.compact?.5*plan.ruleCount:1.7;
+    plan.active=diff<=tolerance&&(plan.started||hot<=limit*seconds);
     Log("phi_shared_gate",std::string("{\"phi\":")+Number(phi)+",\"parent_phi\":"+Number(plan.parent)
         +",\"count_per_seed\":"+Number(pilot)+",\"depth\":"+Number(depth)+",\"theta_rows\":"+Number(x.size())
         +",\"standalone_seconds\":"+Number(seconds)+",\"parent_seconds\":"+Number(hot)

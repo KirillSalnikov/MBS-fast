@@ -727,7 +727,14 @@ void Scattering::Difference(const Polygon &subject, const Vector3f &subjNormal,
         return;
     }
 
-    if (overlap && m_rosetteWholeAperture && subject.nVertices == forwardClip->nVertices) {
+    // For small non-aggregate concave particles the same geometric
+    // certificate applies as for a joined rosette. Prepared edges are
+    // cleared by --no-trace-prefilter, which leaves an independent
+    // polygon clipping path for comparison.
+    const bool testWhole = m_rosetteWholeAperture ||
+        (!m_clippingEdges.empty() && !m_particle->isAggregated &&
+         !m_particle->IsJoinedBulletRosette());
+    if (overlap && testWhole && subject.nVertices == forwardClip->nVertices) {
         const auto *a = subject.arr;
         const int n = subject.nVertices;
         if ((n == 3 && wholeAperture<3>(a, clipProjection, clipNormal, m_geometryScale))
@@ -955,9 +962,8 @@ void Scattering::Intersect(int facetID, const Beam &beam, Polygon &intersection)
             {
                 if (!isInsideS)
                 {
-                    const Point3f x = edge?edge->Intersect(startPoint,endPoint,isIntersected):intersect_i(startPoint, endPoint,
-                                                  p1, p2, normalToFacet,
-                                                  isIntersected);
+                    const Point3f x = edge ? edge->Intersect<true>(startPoint, endPoint, isIntersected)
+                        : intersect_i<true>(startPoint, endPoint, p1, p2, normalToFacet, isIntersected);
                     if (isIntersected)
                     {
                         if (outputSize >= MAX_VERTEX_NUM)
@@ -974,9 +980,8 @@ void Scattering::Intersect(int facetID, const Beam &beam, Polygon &intersection)
             }
             else if (isInsideS)
             {
-                const Point3f x = edge?edge->Intersect(startPoint,endPoint,isIntersected):intersect_i(startPoint, endPoint,
-                                              p1, p2, normalToFacet,
-                                              isIntersected);
+                const Point3f x = edge ? edge->Intersect<true>(startPoint, endPoint, isIntersected)
+                    : intersect_i<true>(startPoint, endPoint, p1, p2, normalToFacet, isIntersected);
                 if (isIntersected)
                 {
                     if (outputSize >= MAX_VERTEX_NUM)

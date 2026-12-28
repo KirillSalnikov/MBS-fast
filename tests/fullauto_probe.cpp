@@ -74,6 +74,17 @@ int main(int argc,char** argv) {
     faces.push_back(top);faces.push_back(bottom);
     for(int i=0;i<6;++i){const int j=(i+1)%6;faces.push_back({{{top[i][0],top[i][1],-1}},{{top[j][0],top[j][1],-1}},top[j],top[i]});}
     if(RotationSymmetry::Detect(faces)!=std::array<int,2>{{2,6}})throw std::runtime_error("hexagonal rotation detection failed");
+    // Occlusion is compatible with a rotation only if the two visibility
+    // bits follow the face permutation, including interchange of the ends.
+    std::vector<unsigned char> flags(faces.size(),2);
+    flags[0]=flags[1]=1;
+    if(RotationSymmetry::Detect(faces,flags)!=std::array<int,2>{{2,6}})throw std::runtime_error("equivalent visibility rejected");
+    flags[0]=2;
+    if(RotationSymmetry::Detect(faces,flags)!=std::array<int,2>{{1,6}})throw std::runtime_error("different end visibility ignored");
+    flags[2]=1;
+    if(RotationSymmetry::Detect(faces,flags)!=std::array<int,2>{{1,1}})throw std::runtime_error("different side visibility ignored");
+    flags.pop_back();
+    if(RotationSymmetry::Detect(faces,flags)!=std::array<int,2>{{1,1}})throw std::runtime_error("incomplete visibility accepted");
     faces[0][0][0]+=.01;
     if(RotationSymmetry::Detect(faces)!=std::array<int,2>{{1,1}})throw std::runtime_error("asymmetric geometry was reduced");
     std::cout<<"oriented-facet rotation tests passed\n";

@@ -4,6 +4,30 @@
 
 // Use a cheap real prism worker for the matrix, checkpoint and side-product
 // tests. Admission of the expensive GPU rosette is tested separately.
+static void CompactPilot(const std::string& root,const std::string& worker){
+    ArgPP args;RegisterCliOptions(args);
+    const char* argv[]={"probe"};
+    args.Parse(1,argv);
+    RunConfig config;
+    Engine e(args,config);
+    SetupMemory(e,root,worker,true);
+    e.pilot=512;e.workerPolicy="auto";e.checkpointInterval=0;e.memoryMode=true;
+    e.kernel.pipeline=true;e.nonconvexGeometry=true;config.useGpu=true;
+    const std::vector<int> rules={1,2,4,8,16,32,64};
+    auto plan=e.PlanPackedPhi(rules,4,181,true);
+    Require(plan.compact&&plan.parent==64&&plan.rules=="1,2,4,8,16,32"&&plan.ruleCount==7,
+            "nonconvex azimuth pilot was not admitted");
+    Require(e.PlanPackedPhi(rules,4,295,true).parent&&
+            e.PlanPackedPhi(rules,4,512,true).parent&&
+            !e.PlanPackedPhi(rules,4,513,true).parent&&
+            !e.PlanPackedPhi(rules,3,181,true).parent&&
+            !e.PlanPackedPhi({1,2,4,8},4,181,true).parent,"unpriced short pilot");
+    e.workQueuePolicy="off";
+    Require(!e.PlanPackedPhi(rules,4,181,true).parent,"disabled work queue");
+    e.workQueuePolicy="auto";e.nonconvexGeometry=false;
+    Require(!e.PlanPackedPhi(rules,4,181,true).parent,"convex pilot modified");
+}
+
 static void PackedRecovery(const std::string& root,const std::string& worker){
     ArgPP args;RegisterCliOptions(args);
     const char* argv[]={"probe","--rosette-joined"};
@@ -124,6 +148,7 @@ static void PackedRecovery(const std::string& root,const std::string& worker){
 int main(int argc,char** argv){
     try{
         Require(argc==3&&!Exists(argv[1]),"fresh output and native worker required");
+        CompactPilot(std::string(argv[1])+"_compact",argv[2]);
         PackedRecovery(argv[1],argv[2]);
         std::cout<<"PASS shared azimuth cells, timing isolation, dyadic samples and checkpoint replay\n";
         return 0;

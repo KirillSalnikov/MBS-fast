@@ -425,6 +425,11 @@ public:
                                       double scale = 1.0,
                                       double waveIndex = 0.0,
                                       unsigned long long cacheToken = 0);
+#ifdef USE_CUDA
+    // Transient direct CUDA handler for a flattened periodic quadrature.
+    // One output cell per (theta,phi) pair, with no rectangular padding.
+    void SetAzimuthQuadrature(std::vector<double> theta, std::vector<double> phi);
+#endif
     bool HandleOrientationsToLocalGpuCached(
                                       const std::vector<PreparedOrientation> &prepared,
                                       int start,
@@ -571,6 +576,9 @@ public:
     bool m_gpuEnabled = false;
     bool m_fftEnabled = false;
     int m_fftPhiFactor = 0;
+#ifdef USE_CUDA
+    std::vector<double> m_quadraturePhi;
+#endif
     double m_fftTolerance = 0.0;
     bool m_fullOnly = true;
     std::string m_cutoffProfileName = "legacy-default";

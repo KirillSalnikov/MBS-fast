@@ -16,6 +16,7 @@
 #include "FullAutoKnotWork.h"
 #include "FullAutoAngularPilotCost.h"
 #include "FullAutoAngularCohort.h"
+#include "FullAutoAngleReuse.h"
 #include "FullAutoTraceEvidence.h"
 #include "ArgPP.h"
 #include "CliOptions.h"
@@ -1247,7 +1248,12 @@ struct Engine {
     int PhiForTheta(size_t id)const{const auto p=thetaPhi.find(id);return p==thetaPhi.end()?phi:p->second;}
     bool depthSharing=true,depthVerified=false,nonconvexGeometry=false;
     bool DepthSharingRequested(){
-        return !go&&!nonconvexGeometry&&!UsesIntegratedPhi(args)&&On("fullauto_depth_share");
+        if (go || UsesIntegratedPhi(args)) return false;
+        if (!nonconvexGeometry) return On("fullauto_depth_share");
+        // A shared tree can still repeat a lower solution already cached
+        // from the previous level. Keep this explicit on hollow particles.
+        return args.IsCatched("p") && args.GetIntValue("p",0)==10 &&
+            !args.IsCatched("gpu_trace") && On("fullauto_depth_share",false);
     }
     bool completedCheckpoint=false;
     bool automaticJoinedRosette=false;
@@ -1565,6 +1571,13 @@ struct Engine {
             }
             if(args.IsCatched("grid")){unsigned count=args.GetArgNumber("grid");lo=count==3?180-args.GetDoubleValue("grid"):args.GetDoubleValue("grid");hi=count==3?180:args.GetDoubleValue("grid",1);intervals=args.GetIntValue("grid",count-1);}
             Require(hi>lo&&intervals>0,"fullauto needs a nonzero theta range");for(int i=0;i<=intervals;++i)theta.push_back(lo+(hi-lo)*i/intervals);}
+        if (coherent && config.useGpu && nonconvexGeometry && !args.IsCatched("rosette_joined")
+                && (args.IsCatched("grid") || args.IsCatched("tgrid"))
+                && !config.adaptive.loadedFromFile && !UsesIntegratedPhi(args)
+                && !args.IsCatched("fullauto_theta_start") && !args.IsCatched("fullauto_theta_audit")
+                && !refinementWindow && theta.size()<=size_t(maxTheta)
+                && FullAutoThetaPilotPlan::PreferDirect(theta,startTheta,maximumDiameter,config.wavelengthUm))
+            startTheta=int(theta.size());
         if(!args.IsCatched("fullauto_initial")&&!config.adaptive.loadedFromFile){
             Require(maximumEdge>0,"cannot determine geometric sampling estimate; supply fullauto-initial");
             Require(maxCount>=512,"automatic initial count needs max-orientations >=512 or an explicit fullauto-initial");
@@ -2545,7 +2558,42 @@ struct Engine {
         }
         return result;
     }
-    void Prefetch(const std::vector<WorkRequest>& requests,const unsigned* seedSet,size_t angleCap=0){
+    using AnglePlans=std::map<int,FullAutoAngleReuse::Plan>;
+    AnglePlans TraceRowPlans(const std::vector<int>& depths,const std::vector<std::vector<int>>& counts,
+                            const unsigned* population,const std::vector<size_t>& ids) const {
+        AnglePlans plans;
+        if (!QueueEnabled() || !config.useGpu || !nonconvexGeometry || go || !coherent
+            || !local || !kernel.pipeline || !incremental || !thetaPhi.empty()
+            || depthSharing || (controls&&!sharedMeans) || UsesIntegratedPhi(args)
+            || args.IsCatched("rosette_joined") || ids.size()<8 || theta.size()>FullAutoThetaPilotPlan::compactRows
+            || executionPhase!="evaluating" || executionRound<=0
+            || population!=seeds.data() || seeds.size()!=8 || depths.size()!=counts.size())
+            return plans;
+        for (size_t l=0;l<depths.size();++l) {
+            if (counts[l].size()!=theta.size() ||
+                (l+1<depths.size() && counts[l+1].size()!=theta.size())) return {};
+            const auto at=traceRowRates.find({depths[l],phi});
+            if (at==traceRowRates.end()) continue;
+            const size_t width=at->second.width();
+            if (width<=2) continue;
+            auto& plan=plans[depths[l]];
+            plan.width=std::min(size_t(maxTheta),width);
+            // Only the active stencil is eligible. Rows outside it may
+            // still be subject to interpolation or an independent audit.
+            plan.demand.assign(theta.size(),0);
+            // An unpaired correction requests the same depth again as its
+            // lower term. Both use the same physical sampling identity.
+            for (size_t i:ids) {
+                if (i>=theta.size()) return {};
+                plan.demand[i]=counts[l][i];
+                if (l+1<depths.size())
+                    plan.demand[i]=std::max(plan.demand[i],counts[l+1][i]);
+            }
+        }
+        return plans;
+    }
+    void Prefetch(const std::vector<WorkRequest>& requests,const unsigned* seedSet,size_t angleCap=0,
+                  const AnglePlans& plans={}){
         if(!QueueEnabled()||requests.empty())return;
         int maximum=0;for(const auto& request:requests)maximum=std::max(maximum,request.count);
         const int block=incremental?orientationBlock:maximum;
@@ -2601,6 +2649,14 @@ struct Engine {
                 if(request.pairedDepth&&job.pairedDepth!=request.pairedDepth)continue;
                 covered[seed].insert(job.inputAngles.begin(),job.inputAngles.end());}
             std::vector<double> missing;for(double angle:x){bool complete=true;for(const auto& rows:covered)complete=complete&&rows.count(angle);if(!complete)missing.push_back(angle);}
+            if(!missing.empty()&&!plans.empty()&&!request.pairedDepth&&!angleCap){
+                const auto plan=plans.find(request.depth);
+                const size_t extra=plan==plans.end()?0:plan->second.extend(theta,request.count,request.offset,covered,missing);
+                if(extra)Log("trace_row_reuse","{\"round\":"+Number(executionRound)+",\"depth\":"+Number(request.depth)
+                    +",\"count\":"+Number(request.count)+",\"offset\":"+Number(request.offset)
+                    +",\"requested_rows\":"+Number(missing.size()-extra)+",\"extra_rows\":"+Number(extra)
+                    +",\"requested_prefixes_unchanged\":true}");
+            }
             if(missing.size()==1){
                 const double target=missing.front(),fallback=x.front()==target?x.back():x.front();
                 const double padding=PrefixPadding(request,covered,target,fallback,seedSet);
@@ -3387,7 +3443,7 @@ struct Engine {
             if(prior!=phiCandidates.end())std::rotate(phiCandidates.begin(),prior,prior+1);
         }
         if(phiCandidates.empty())phiCandidates.push_back(std::max(1,minPhi));
-        if(fixedPhi)phiCandidates={fixedPhi};
+        if(fixedPhi)phiCandidates.assign(1,fixedPhi);
         std::ostringstream candidatesJson;candidatesJson<<'[';bool first=true;
         const int depth=working?target:std::max(1,target-4);
         // With no control coefficients to fit and a single allowed phi, the

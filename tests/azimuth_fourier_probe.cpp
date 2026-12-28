@@ -26,6 +26,22 @@ int main() {
     using namespace FullAutoPhiCost;
     using namespace FullAuto;
     using AzimuthFourier::ProductNodes;
+    using AzimuthFourier::HarmonicOrder;
+    assert(HarmonicOrder(0.)==0);
+    int last=0;
+    for (int j=1;j<=8192;++j) {
+        const double x=double(j)/8;
+        const int n=HarmonicOrder(std::nextafter(x,0.));
+        assert(n>=last && n>x && std::sqrt((n-x)*(n+x))-n*std::acosh(n/x)<=-53.);
+        assert(HarmonicOrder(x)>=n);
+        last=n;
+    }
+    for (double x:{1.e-10,1.e-4,9.,1024.,1024.1,100000.}) {
+        const int n=HarmonicOrder(x);
+        assert(n>x && std::sqrt((n-x)*(n+x))-n*std::acosh(n/x)<=-53.);
+    }
+    invalid([]{HarmonicOrder(-1.);});
+    invalid([]{HarmonicOrder(NAN);});
     for (double x:{0.,1.e-9,.001,.1,1.,2.,11.25,99.,217.,711.,2500.}) {
         int n=ProductNodes(x,1.e-10);
         assert(n>x+4 && ProductNodes(x,1.e-17)>=n);

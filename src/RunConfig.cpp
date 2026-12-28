@@ -1331,7 +1331,8 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
             Fail("verified rotation conflicts with an explicit symmetry override.","keep one symmetry selection.");
         if(args.IsCatched("haar_rotation_audit")){
             const std::string axis=args.GetStringValue("haar_rotation_audit");
-            if(axis!="beta"&&axis!="gamma")Fail("rotation audit expects beta or gamma.","choose beta or gamma.");
+            if(axis!="beta"&&axis!="gamma"&&axis!="beta-partner"&&axis!="gamma-partner")
+                Fail("rotation audit expects a supported axis.","choose beta, gamma, beta-partner or gamma-partner.");
             if(args.IsCatched("mirror_gamma")||args.IsCatched("haar_mirror_audit")||IntValue(args,"sobol_seed")>2147483647/2)
                 Fail("rotation audit requires an undoubled non-mirror sample.","remove mirror options and reduce N.");
         }
@@ -1370,6 +1371,9 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
     }
     if(args.IsCatched("paired_depth")){
         RequirePositiveInt(args,"paired_depth");
+        if(args.IsCatched("p") && IntValue(args,"p",0)==10 && args.IsCatched("gpu_trace"))
+            Fail("Hollow paired depths require depth-first CPU clipping.",
+                 "remove --gpu-trace-prefilter. CUDA diffraction remains available.");
         if(!args.IsCatched("sobol_seed")||!args.IsCatched("haar_alpha")||config.method!=RunMethod::PhysicalOptics||IntValue(args,"paired_depth")>=config.maxReflections)
             Fail("--paired-depth requires PO seeded Haar Sobol and LOWER < --max-reflections.","set a smaller positive LOWER or remove the modifier.");
     }

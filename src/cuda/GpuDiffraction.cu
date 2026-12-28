@@ -1964,30 +1964,15 @@ __device__ inline bool compute_beam_jones_gpu(const GpuBeam &b,
         d00r, d00i, d01r, d01i, d10r, d10i, d11r, d11i);
 }
 
-__device__ inline void beam_vertex_sincos_gpu(const GpuBeam &b,
-                                              int v,
-                                              GpuReal sin_t,
-                                              GpuReal cos_t,
-                                              GpuReal waveIndex,
-                                              GpuReal a_sin,
-                                              GpuReal a_cos,
-                                              GpuReal a0,
-                                              GpuReal b_sin,
-                                              GpuReal b_cos,
-                                              GpuReal b0,
-                                              GpuReal *vs,
-                                              GpuReal *vc)
+// Native grids use separate sine/cosine tables indexed by p. A packed
+// periodic quadrature has a different phi for each cell. Its angles are
+// interleaved in the second table and the first pointer is null. The
+// branch is uniform over the entire launch, including the warp kernels.
+__device__ __forceinline__ void read_grid_phi_gpu(const GpuReal *s, const GpuReal *c,
+                                                   int grid, int p, GpuReal &sp, GpuReal &cp)
 {
-    const GpuVertexPhaseReal x = (GpuVertexPhaseReal)b.x[v];
-    const GpuVertexPhaseReal y = (GpuVertexPhaseReal)b.y[v];
-    const GpuVertexPhaseReal psin = (GpuVertexPhaseReal)waveIndex
-        * ((GpuVertexPhaseReal)a_sin * x + (GpuVertexPhaseReal)b_sin * y);
-    const GpuVertexPhaseReal pcos = (GpuVertexPhaseReal)waveIndex
-        * ((GpuVertexPhaseReal)a_cos * x + (GpuVertexPhaseReal)b_cos * y);
-    const GpuVertexPhaseReal p0 = (GpuVertexPhaseReal)waveIndex
-        * ((GpuVertexPhaseReal)a0 * x + (GpuVertexPhaseReal)b0 * y);
-    gpu_sincos_phase((GpuVertexPhaseReal)sin_t * psin
-        + (GpuVertexPhaseReal)cos_t * pcos + p0, vs, vc);
+    if (s) { sp=s[p]; cp=c[p]; }
+    else { sp=c[2*grid]; cp=c[2*grid+1]; }
 }
 
 __device__ inline bool compute_beam_jones_nocache_gpu(const GpuBeam &b,
@@ -2017,7 +2002,8 @@ __device__ inline bool compute_beam_jones_nocache_gpu(const GpuBeam &b,
 
     int p = grid / (nZen + 1);
     int t = grid - p * (nZen + 1);
-    GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     GpuReal dx = sin_t * cp;
     GpuReal dy = sin_t * sp;
@@ -2048,98 +2034,38 @@ __device__ inline bool compute_beam_jones_nocache_gpu(const GpuBeam &b,
     }
     else
     {
-        GpuReal sr = 0.0, si = 0.0;
-        if (absB > absA)
+        // MBS_GPU_NO_VERTEX_CACHE is an independent low-storage diagnostic.
+        // Integrate each edge at its midpoint:
+        // exp(i*q1)-exp(i*q0) = i*(q1-q0)*exp(i*mid)*sinc((q1-q0)/2).
+        // The edge slope cancels. In particular there is no subtraction
+        // of rounded vertex phasors near grazing incidence. Keep the
+        // closed-contour sum in double even with FP32 beam storage.
+        const bool alongX=absB>absA;
+        const double inv=double(waveIndex)/(alongX ? double(B) : -double(A));
+        double sr=0.,si=0.;
+        for (int e=0;e<nv;++e)
         {
-            const int nEdge = b.nEdgeX;
-            int cachedVertex = -1;
-            GpuReal cachedS = 0.0, cachedC = 0.0;
-            for (int ii = 0; ii < nEdge; ++ii)
-            {
-                const int e = b.edge_valid_x[ii];
-                int en = (e + 1 < nv) ? e + 1 : 0;
-                GpuReal vce, vse, vcn, vsn;
-                if (e == cachedVertex)
-                {
-                    vse = cachedS;
-                    vce = cachedC;
-                }
-                else
-                {
-                    beam_vertex_sincos_gpu(b, e, sin_t, cos_t, waveIndex,
-                                           a_sin, a_cos, a0, b_sin, b_cos, b0,
-                                           &vse, &vce);
-                }
-                beam_vertex_sincos_gpu(b, en, sin_t, cos_t, waveIndex,
-                                       a_sin, a_cos, a0, b_sin, b_cos, b0,
-                                       &vsn, &vcn);
-                cachedVertex = en;
-                cachedS = vsn;
-                cachedC = vcn;
-                GpuReal Ci = A + b.slope_yx[e] * B;
-                GpuReal absCi = fabs(Ci);
-                GpuReal inv = (absCi > eps1) ? (1.0 / Ci) : 0.0;
-                sr += (vcn - vce) * inv;
-                si += (vsn - vse) * inv;
-                if (absCi <= eps1)
-                {
-                    add_stable_edge_quotient_gpu(
-                        vce, vse, b.x[en]-b.x[e], Ci, waveIndex, sr, si);
-                }
-            }
-            sr /= B; si /= B;
+            const int next=e+1<nv ? e+1 : 0;
+            const double x0=b.x[e], y0=b.y[e], x1=b.x[next], y1=b.y[next];
+            const double delta=alongX ? x1-x0 : y1-y0;
+            if (delta==0.) continue;
+            const double half=.5*double(waveIndex)*(A*(x1-x0)+B*(y1-y0));
+            const double mid=.5*double(waveIndex)*(A*(x1+x0)+B*(y1+y0));
+            const double weight=delta*(half==0. ? 1. : sin(half)/half);
+            double s,c;
+            sincos(mid,&s,&c);
+            sr-=weight*s;
+            si+=weight*c;
         }
-        else
-        {
-            const int nEdge = b.nEdgeY;
-            int cachedVertex = -1;
-            GpuReal cachedS = 0.0, cachedC = 0.0;
-            for (int ii = 0; ii < nEdge; ++ii)
-            {
-                const int e = b.edge_valid_y[ii];
-                int en = (e + 1 < nv) ? e + 1 : 0;
-                GpuReal vce, vse, vcn, vsn;
-                if (e == cachedVertex)
-                {
-                    vse = cachedS;
-                    vce = cachedC;
-                }
-                else
-                {
-                    beam_vertex_sincos_gpu(b, e, sin_t, cos_t, waveIndex,
-                                           a_sin, a_cos, a0, b_sin, b_cos, b0,
-                                           &vse, &vce);
-                }
-                beam_vertex_sincos_gpu(b, en, sin_t, cos_t, waveIndex,
-                                       a_sin, a_cos, a0, b_sin, b_cos, b0,
-                                       &vsn, &vcn);
-                cachedVertex = en;
-                cachedS = vsn;
-                cachedC = vcn;
-                GpuReal Ei = A * b.slope_xy[e] + B;
-                GpuReal absEi = fabs(Ei);
-                GpuReal inv = (absEi > eps1) ? (1.0 / Ei) : 0.0;
-                sr += (vcn - vce) * inv;
-                si += (vsn - vse) * inv;
-                if (absEi <= eps1)
-                {
-                    add_stable_edge_quotient_gpu(
-                        vce, vse, b.y[en]-b.y[e], Ei, waveIndex, sr, si);
-                }
-            }
-            GpuReal inv_nA = -1.0 / A;
-            sr *= inv_nA; si *= inv_nA;
-        }
-        cmul(complWaveR, complWaveI, sr, si, fr, fi);
+        cmul(complWaveR,complWaveI,GpuReal(sr*inv),GpuReal(si*inv),fr,fi);
     }
     if (isnan(fr)) return false;
 
-    GpuReal dpr = 1.0, dpi = 0.0;
-    {
-        GpuReal dp_sin = cp * b.cenx + sp * b.ceny;
-        GpuReal dp_cos = -b.cenz;
-        gpu_sincos(-waveIndex * (sin_t * dp_sin + cos_t * dp_cos), &dpi, &dpr);
-    }
+    const double dp=double(waveIndex)*(double(cos_t)*b.cenz
+        - double(sin_t)*(double(cp)*b.cenx+double(sp)*b.ceny));
+    double s,c;
+    sincos(dp,&s,&c);
+    const GpuReal dpr=c, dpi=s;
 
     GpuReal vfx = vf[(grid * 3) + 0];
     GpuReal vfy = vf[(grid * 3) + 1];
@@ -2391,7 +2317,8 @@ __global__ void diffraction_kernel(const GpuBeam *__restrict__ beams, int nBeams
     int nv = b.nVertices;
     if (nv <= 0) return;
 
-    GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     GpuReal dx = sin_t * cp;
     GpuReal dy = sin_t * sp;
@@ -2615,7 +2542,8 @@ __global__ void diffraction_grid_kernel(const GpuBeam *__restrict__ beams,
     int end = beamOffsets[orient + 1];
     int p = grid / (nZen + 1);
     int t = grid - p * (nZen + 1);
-    GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     GpuReal dx = sin_t * cp;
     GpuReal dy = sin_t * sp;
@@ -2824,7 +2752,8 @@ __global__ void diffraction_grid_mueller_kernel(const GpuBeam *__restrict__ beam
     const int end = residentCounts ? begin + residentCounts[orient] : beamOffsets[orient + 1];
     const int p = grid / (nZen + 1);
     const int t = grid - p * (nZen + 1);
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -2935,7 +2864,8 @@ __global__ void diffraction_grid_mueller_incoherent_kernel(
     const int end = beamOffsets[orient + 1];
     const int p = grid / (nZen + 1);
     const int t = grid - p * (nZen + 1);
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -3013,7 +2943,8 @@ __global__ void diffraction_grid_mueller_full_kernel(const GpuBeam *__restrict__
     const int end = beamOffsets[orient + 1];
     const int p = grid / (nZen + 1);
     const int t = grid - p * (nZen + 1);
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -3105,7 +3036,8 @@ __global__ void diffraction_grid_mueller_multik_kernel(const GpuBeam *__restrict
     const int end = beamOffsets[orient + 1];
     const int p = grid / (nZen + 1);
     const int t = grid - p * (nZen + 1);
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -3197,7 +3129,8 @@ __global__ void diffraction_grid_mueller_full8_kernel(const GpuBeam8 *__restrict
     }
     const int begin = beamOffsets[orient];
     const int end = beamOffsets[orient + 1];
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -3382,7 +3315,8 @@ __global__ void diffraction_grid_mueller_incoherent_compact_kernel(
         t = grid - p * (nZen + 1);
     }
 
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -3514,7 +3448,7 @@ __global__ void diffraction_grid_mueller_incoherent_warp_kernel(
     GpuReal vtx = 0.0, vty = 0.0, vtz = 0.0;
     if (lane == 0)
     {
-        cp = cosPhi[p]; sp = sinPhi[p];
+        read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
         sin_t = sinTheta[t]; cos_t = cosTheta[t];
         const GpuReal dx = sin_t * cp;
         const GpuReal dy = sin_t * sp;
@@ -3649,7 +3583,8 @@ __global__ void diffraction_grid_mueller_full48_kernel(
         p = grid / (nZen + 1);
         t = grid - p * (nZen + 1);
     }
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -3764,7 +3699,7 @@ __global__ void diffraction_grid_mueller_full8_warp_kernel(
     GpuReal vtx = 0.0, vty = 0.0, vtz = 0.0;
     if (lane == 0)
     {
-        cp = cosPhi[p]; sp = sinPhi[p];
+        read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
         sin_t = sinTheta[t]; cos_t = cosTheta[t];
         dx = sin_t * cp;
         dy = sin_t * sp;
@@ -3882,7 +3817,7 @@ __global__ void diffraction_grid_mueller_full8_warp_stage_kernel(
     GpuReal vtx = 0.0, vty = 0.0, vtz = 0.0;
     if (lane == 0)
     {
-        cp = cosPhi[p]; sp = sinPhi[p];
+        read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
         sin_t = sinTheta[t]; cos_t = cosTheta[t];
         dx = sin_t * cp;
         dy = sin_t * sp;
@@ -4007,7 +3942,8 @@ __global__ void diffraction_grid_mueller_mixed8_kernel(const GpuBeam4 *__restric
         p = grid / (nZen + 1);
         t = grid - p * (nZen + 1);
     }
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -4287,7 +4223,8 @@ __global__ void diffraction_grid_mueller_paired_kernel(const GpuBeam4 *__restric
         p = grid / (nZen + 1);
         t = grid - p * (nZen + 1);
     }
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -4399,7 +4336,7 @@ __global__ void diffraction_grid_mueller_mixed8_warp_kernel(
     GpuReal vtx = 0.0, vty = 0.0, vtz = 0.0;
     if (lane == 0)
     {
-        cp = cosPhi[p]; sp = sinPhi[p];
+        read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
         sin_t = sinTheta[t]; cos_t = cosTheta[t];
         dx = sin_t * cp;
         dy = sin_t * sp;
@@ -4513,7 +4450,8 @@ __global__ void diffraction_grid_mueller_orient_kernel(const GpuBeam *__restrict
     const int end = beamOffsets[orient + 1];
     const int p = grid / (nZen + 1);
     const int t = grid - p * (nZen + 1);
-    const GpuReal cp = cosPhi[p], sp = sinPhi[p];
+    GpuReal cp, sp;
+    read_grid_phi_gpu(sinPhi,cosPhi,grid,p,sp,cp);
     const GpuReal sin_t = sinTheta[t], cos_t = cosTheta[t];
     const GpuReal dx = sin_t * cp;
     const GpuReal dy = sin_t * sp;
@@ -4888,6 +4826,19 @@ bool HandlerPO::HandleBeamsToLocalGpu(const PreparedOrientation &prepared,
     return true;
 }
 
+void HandlerPO::SetAzimuthQuadrature(std::vector<double> theta, std::vector<double> phi)
+{
+    if (theta.empty() || theta.size()!=phi.size() || theta.size()>1048576 ||
+        !IsGpuEnabled() || !isCoh || ComputeNoShadow() || IsFftEnabled())
+        throw std::invalid_argument("Invalid direct CUDA azimuth quadrature");
+    m_sphere=ScatteringRange(theta.front(),theta.back(),1,int(theta.size())-1);
+    m_sphere.isNonUniform=true;
+    m_sphere.thetaValues.swap(theta);
+    m_quadraturePhi.swap(phi);
+    M=Arr2D(1,m_sphere.nZenith+1,4,4);
+    M.ClearArr();
+}
+
 int HandlerPO::SelectGpuOrientationBatchSize(const std::vector<PreparedOrientation> &prepared,
                                              int start,
                                              int maxCount) const
@@ -4931,7 +4882,7 @@ int HandlerPO::SelectGpuOrientationBatchSize(const std::vector<PreparedOrientati
         grow_bytes((size_t)nZen + 1, ws.sinThetaCap, sizeof(GpuReal)) +
         grow_bytes((size_t)nZen + 1, ws.cosThetaCap, sizeof(GpuReal)) +
         grow_bytes((size_t)nAz, ws.sinPhiCap, sizeof(GpuReal)) +
-        grow_bytes((size_t)nAz, ws.cosPhiCap, sizeof(GpuReal)) +
+        grow_bytes(m_quadraturePhi.empty() ? (size_t)nAz : gridCount*2, ws.cosPhiCap, sizeof(GpuReal)) +
         grow_bytes(gridCount * 3, ws.vfCap, sizeof(GpuReal)) +
         grow_bytes(gridCount * 16, ws.mCap, sizeof(GpuReal)) +
         (computeNoShadow
@@ -6290,6 +6241,9 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     const int gridCount = nAz * (nZen + 1);
     if (nOrient == 0 || gridCount == 0)
         return true;
+    const bool quadrature=!m_quadraturePhi.empty();
+    if (quadrature && (nAz!=1 || int(m_quadraturePhi.size())!=gridCount || paired))
+        return failDirect("invalid-azimuth-quadrature");
     const bool computeNoShadow = ComputeNoShadow();
 
     if (!paired && !g_gpuMultiWorker && !g_gpuFftLowDirect)
@@ -6451,6 +6405,10 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                     // is not reached in a paired call; decline it untouched.
                     if (paired)
                         return true;
+                    // The quadrature caller checks every aperture before
+                    // submission. The rectangular CPU fallback needs a full
+                    // scattering sphere and cannot consume flattened rows.
+                    if (quadrature) return failDirect("invalid-quadrature-aperture");
                     // The fixed-size CUDA aperture representation cannot cover
                     // every clipped polygon. Keep the ENTIRE orientation on
                     // CPU: adding a single beam's Mueller matrix would lose its
@@ -7013,7 +6971,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     if (!ensure_device_capacity(ws.sinTheta, ws.sinThetaCap, (size_t)nZen + 1)) return failDirect("alloc-sintheta");
     if (!ensure_device_capacity(ws.cosTheta, ws.cosThetaCap, (size_t)nZen + 1)) return failDirect("alloc-costheta");
     if (!ensure_device_capacity(ws.sinPhi, ws.sinPhiCap, (size_t)nAz)) return failDirect("alloc-sinphi");
-    if (!ensure_device_capacity(ws.cosPhi, ws.cosPhiCap, (size_t)nAz)) return failDirect("alloc-cosphi");
+    if (!ensure_device_capacity(ws.cosPhi, ws.cosPhiCap, quadrature ? (size_t)gridCount*2 : (size_t)nAz)) return failDirect("alloc-cosphi");
     if (!ensure_device_capacity(ws.vf, ws.vfCap, (size_t)gridCount * 3)) return failDirect("alloc-vf");
     if (!fusedMueller && !ensure_device_capacity(ws.j, ws.jCap, jCount)) return failDirect("alloc-jones");
     if (!fusedMueller && computeNoShadow && !ensure_device_capacity(ws.jNoShadow, ws.jNoShadowCap, jCount)) return failDirect("alloc-jones-ns");
@@ -7025,8 +6983,8 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     if (timing) tEnsure = gpu_now_ms() - t0;
 
     t0 = timing ? gpu_now_ms() : 0.0;
-    const double gridSignature = gpu_grid_signature(m_sphere, nZen);
-    if (ws.gridNAz != nAz || ws.gridNZen != nZen || fabs(ws.gridSignature - gridSignature) > 1e-12)
+    const double gridSignature = quadrature ? 0. : gpu_grid_signature(m_sphere, nZen);
+    if (quadrature || ws.gridNAz != nAz || ws.gridNZen != nZen || fabs(ws.gridSignature - gridSignature) > 1e-12)
     {
         std::vector<GpuReal> hSinTheta(nZen + 1), hCosTheta(nZen + 1);
         for (int t = 0; t <= nZen; ++t)
@@ -7037,33 +6995,57 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             hSinTheta[t] = (GpuReal)sin(theta);
             hCosTheta[t] = (GpuReal)cos(theta);
         }
-        std::vector<GpuReal> hSinPhi(nAz), hCosPhi(nAz);
-        for (int p = 0; p < nAz; ++p)
-        {
-            const GpuGridRadians phi = p * m_sphere.azinuthStep;
-            hSinPhi[p] = (GpuReal)sin(phi);
-            hCosPhi[p] = (GpuReal)cos(phi);
-        }
+        std::vector<GpuReal> hSinPhi(nAz), hCosPhi(quadrature ? 2*gridCount : nAz);
         std::vector<GpuReal> hVf(gridCount * 3);
-        for (int p = 0; p < nAz; ++p)
-            for (int t = 0; t <= nZen; ++t)
+        if (quadrature)
+        {
+            // Match ScatteringRange::ComputeSphereDirections at both
+            // coordinate singularities. The incident basis is not a
+            // direction-dependent azimuth basis at the poles.
+            for (int t=0;t<gridCount;++t)
             {
-                int grid = p * (nZen + 1) + t;
-                Point3d &v = m_sphere.vf[p][t];
-                hVf[grid * 3 + 0] = v.x;
-                hVf[grid * 3 + 1] = v.y;
-                hVf[grid * 3 + 2] = v.z;
+                const double phi=m_quadraturePhi[t], theta=m_sphere.GetZenith(t);
+                const double s=sin(phi), c=cos(phi);
+                const GpuGridRadians angle=phi;
+                hCosPhi[2*t]=(GpuReal)sin(angle);
+                hCosPhi[2*t+1]=(GpuReal)cos(angle);
+                const Point3d v=PoleMueller::IsForward(theta) ? m_incidentLight->polarizationBasis :
+                    (PoleMueller::IsBackward(theta) ? -m_incidentLight->polarizationBasis : Point3d(-s,c,0));
+                hVf[3*t]=v.x;
+                hVf[3*t+1]=v.y;
+                hVf[3*t+2]=v.z;
             }
+        }
+        else
+        {
+            for (int p = 0; p < nAz; ++p)
+            {
+                const GpuGridRadians phi = p * m_sphere.azinuthStep;
+                hSinPhi[p] = (GpuReal)sin(phi);
+                hCosPhi[p] = (GpuReal)cos(phi);
+            }
+            for (int p = 0; p < nAz; ++p)
+                for (int t = 0; t <= nZen; ++t)
+                {
+                    int grid = p * (nZen + 1) + t;
+                    Point3d &v = m_sphere.vf[p][t];
+                    hVf[grid * 3 + 0] = v.x;
+                    hVf[grid * 3 + 1] = v.y;
+                    hVf[grid * 3 + 2] = v.z;
+                }
+        }
 
         if (cudaMemcpy(ws.sinTheta, hSinTheta.data(), hSinTheta.size() * sizeof(GpuReal), cudaMemcpyHostToDevice) != cudaSuccess) return false;
         if (cudaMemcpy(ws.cosTheta, hCosTheta.data(), hCosTheta.size() * sizeof(GpuReal), cudaMemcpyHostToDevice) != cudaSuccess) return false;
         if (cudaMemcpy(ws.sinPhi, hSinPhi.data(), hSinPhi.size() * sizeof(GpuReal), cudaMemcpyHostToDevice) != cudaSuccess) return false;
         if (cudaMemcpy(ws.cosPhi, hCosPhi.data(), hCosPhi.size() * sizeof(GpuReal), cudaMemcpyHostToDevice) != cudaSuccess) return false;
         if (cudaMemcpy(ws.vf, hVf.data(), hVf.size() * sizeof(GpuReal), cudaMemcpyHostToDevice) != cudaSuccess) return false;
-        ws.gridNAz = nAz;
+        // A quadrature grid must never hit the rectangular cache.
+        ws.gridNAz = quadrature ? -1 : nAz;
         ws.gridNZen = nZen;
         ws.gridSignature = gridSignature;
     }
+    const GpuReal *gridSinPhi=quadrature ? nullptr : ws.sinPhi;
     if (timing) tGrid = gpu_now_ms() - t0;
 
     t0 = timing ? gpu_now_ms() : 0.0;
@@ -7246,7 +7228,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             ws.beams4, ws.beamOffsets4, offsetsQuad,
             ws.beams8, ws.beamOffsets8,
             ws.beams, offsetsLarge, ws.pairedSplit,
-            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
             ws.vf, ws.weights, nAz, nZen, nOrient,
             diffractionWaveIndex, diffractionWi2,
             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7261,7 +7243,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             diffraction_grid_mueller_mixed8_kernel<true,true,false,true><<<segmentedGrid,block>>>(
                 ws.beams4,ws.beamOffsets4,ws.beamOffsets4Quad,ws.beams8,ws.beamOffsets8,
                 ws.beams, useMixedBeam8 ? ws.beamOffsets : nullptr,
-                ws.sinTheta,ws.cosTheta,ws.sinPhi,ws.cosPhi,ws.vf,ws.weights,
+                ws.sinTheta,ws.cosTheta,gridSinPhi,ws.cosPhi,ws.vf,ws.weights,
                 nAz,nZen,nOrient,diffractionWaveIndex,diffractionWi2,gpu_effective_eps1(m_eps1),m_eps2,
                 real(m_complWave),imag(m_complWave),real(m_invComplWave),imag(m_invComplWave),
                 m_legacySign ? 1 : 0,ws.j);
@@ -7280,7 +7262,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                         diffraction_grid_mueller_incoherent_warp_kernel<true, false, true><<<incoherentWarpGrid, block>>>(
                             ws.beams4, ws.beamOffsets4, ws.beamOffsets4Quad,
                             ws.beams8, ws.beamOffsets8, nullptr, nullptr,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, useWarpGrid3D ? 1 : 0,
                             nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
@@ -7292,7 +7274,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                         diffraction_grid_mueller_incoherent_warp_kernel<true, false, false><<<incoherentWarpGrid, block>>>(
                             ws.beams4, ws.beamOffsets4, nullptr,
                             ws.beams8, ws.beamOffsets8, nullptr, nullptr,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, useWarpGrid3D ? 1 : 0,
                             nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
@@ -7304,7 +7286,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                         diffraction_grid_mueller_incoherent_warp_kernel<false, false, false><<<incoherentWarpGrid, block>>>(
                             nullptr, nullptr, nullptr,
                             ws.beams8, ws.beamOffsets, nullptr, nullptr,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, useWarpGrid3D ? 1 : 0,
                             nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
@@ -7317,7 +7299,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                     diffraction_grid_mueller_incoherent_warp_kernel<true, true, true><<<incoherentWarpGrid, block>>>(
                         ws.beams4, ws.beamOffsets4, ws.beamOffsets4Quad,
                         ws.beams8, ws.beamOffsets8, ws.beams, ws.beamOffsets,
-                        ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, useWarpGrid3D ? 1 : 0,
                         nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
@@ -7329,7 +7311,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                     diffraction_grid_mueller_incoherent_warp_kernel<true, true, false><<<incoherentWarpGrid, block>>>(
                         ws.beams4, ws.beamOffsets4, nullptr,
                         ws.beams8, ws.beamOffsets8, ws.beams, ws.beamOffsets,
-                        ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, useWarpGrid3D ? 1 : 0,
                         nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
@@ -7341,7 +7323,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                     diffraction_grid_mueller_incoherent_warp_kernel<false, true, false><<<incoherentWarpGrid, block>>>(
                         nullptr, nullptr, nullptr,
                         ws.beams8, ws.beamOffsets8, ws.beams, ws.beamOffsets,
-                        ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, useWarpGrid3D ? 1 : 0,
                         nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
@@ -7360,7 +7342,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                             incoherentCompactBlock>>>(
                             ws.beams4, ws.beamOffsets4, ws.beamOffsets4Quad,
                             ws.beams8, ws.beamOffsets8, nullptr, nullptr,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7373,7 +7355,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                             incoherentCompactBlock>>>(
                             ws.beams4, ws.beamOffsets4, nullptr,
                             ws.beams8, ws.beamOffsets8, nullptr, nullptr,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7387,7 +7369,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                         incoherentCompactBlock>>>(
                         nullptr, nullptr, nullptr,
                         ws.beams8, ws.beamOffsets, nullptr, nullptr,
-                        ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
                         gpu_effective_eps1(m_eps1), m_eps2,
@@ -7403,7 +7385,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                         incoherentCompactBlock>>>(
                         ws.beams4, ws.beamOffsets4, ws.beamOffsets4Quad,
                         ws.beams8, ws.beamOffsets8, ws.beams, ws.beamOffsets,
-                        ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
                         gpu_effective_eps1(m_eps1), m_eps2,
@@ -7416,7 +7398,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                         incoherentCompactBlock>>>(
                         ws.beams4, ws.beamOffsets4, nullptr,
                         ws.beams8, ws.beamOffsets8, ws.beams, ws.beamOffsets,
-                        ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
                         gpu_effective_eps1(m_eps1), m_eps2,
@@ -7429,7 +7411,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                         incoherentCompactBlock>>>(
                         nullptr, nullptr, nullptr,
                         ws.beams8, ws.beamOffsets8, ws.beams, ws.beamOffsets,
-                        ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
                         gpu_effective_eps1(m_eps1), m_eps2,
@@ -7441,7 +7423,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             {
                 diffraction_grid_mueller_incoherent_kernel<true><<<diffractionGrid, block>>>(
                     ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta,
-                    ws.sinPhi, ws.cosPhi, ws.vf, ws.weights,
+                    gridSinPhi, ws.cosPhi, ws.vf, ws.weights,
                     nAz, nZen, nOrient,
                     diffractionWaveIndex, diffractionWi2,
                     gpu_effective_eps1(m_eps1), m_eps2,
@@ -7453,7 +7435,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             {
                 diffraction_grid_mueller_incoherent_kernel<false><<<diffractionGrid, block>>>(
                     ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta,
-                    ws.sinPhi, ws.cosPhi, ws.vf, ws.weights,
+                    gridSinPhi, ws.cosPhi, ws.vf, ws.weights,
                     nAz, nZen, nOrient,
                     diffractionWaveIndex, diffractionWi2,
                     gpu_effective_eps1(m_eps1), m_eps2,
@@ -7465,7 +7447,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         else if (computeNoShadow)
         {
             diffraction_grid_mueller_kernel<<<diffractionGrid, block>>>(
-                ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                 ws.vf, ws.weights, nAz, nZen, nOrient,
                 diffractionWaveIndex, diffractionWi2,
                 gpu_effective_eps1(m_eps1), m_eps2, real(m_complWave), imag(m_complWave),
@@ -7482,7 +7464,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                     {
                         diffraction_grid_mueller_full8_warp_stage_kernel<true><<<warpGrid3D, block>>>(
                             ws.beams8, ws.beamOffsets,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7498,7 +7480,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                             (int)((warpThreads + block - 1) / block);
                         diffraction_grid_mueller_full8_warp_stage_kernel<false><<<warpGrid, block>>>(
                             ws.beams8, ws.beamOffsets,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7511,7 +7493,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                 {
                     diffraction_grid_mueller_orient_kernel<<<diffractionGrid, block>>>(
                         ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta,
-                        ws.sinPhi, ws.cosPhi, ws.vf, ws.weights,
+                        gridSinPhi, ws.cosPhi, ws.vf, ws.weights,
                         nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
                         gpu_effective_eps1(m_eps1), m_eps2,
@@ -7534,7 +7516,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                     {
                         diffraction_grid_mueller_full8_warp_kernel<true><<<warpGrid3D, block>>>(
                             ws.beams8, ws.beamOffsets,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7550,7 +7532,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                             (int)((warpThreads + block - 1) / block);
                         diffraction_grid_mueller_full8_warp_kernel<false><<<warpGrid, block>>>(
                             ws.beams8, ws.beamOffsets,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7569,7 +7551,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                                 diffraction_grid_mueller_full48_kernel<true, true><<<threadGrid3D, threadBlock3D>>>(
                                     ws.beams4, ws.beamOffsets4, ws.beamOffsets4Quad,
                                     ws.beams8, ws.beamOffsets8,
-                                    ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                    ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                     ws.vf, ws.weights, nAz, nZen, nOrient,
                                     diffractionWaveIndex, diffractionWi2,
                                     gpu_effective_eps1(m_eps1), m_eps2,
@@ -7580,7 +7562,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                                 diffraction_grid_mueller_full48_kernel<true, false><<<threadGrid3D, threadBlock3D>>>(
                                     ws.beams4, ws.beamOffsets4, nullptr,
                                     ws.beams8, ws.beamOffsets8,
-                                    ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                    ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                     ws.vf, ws.weights, nAz, nZen, nOrient,
                                     diffractionWaveIndex, diffractionWi2,
                                     gpu_effective_eps1(m_eps1), m_eps2,
@@ -7591,7 +7573,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                         else
                             diffraction_grid_mueller_full8_kernel<true><<<threadGrid3D, threadBlock3D>>>(
                                 ws.beams8, ws.beamOffsets,
-                                ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                 ws.vf, ws.weights, nAz, nZen, nOrient,
                                 diffractionWaveIndex, diffractionWi2,
                                 gpu_effective_eps1(m_eps1), m_eps2,
@@ -7607,7 +7589,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                                 diffraction_grid_mueller_full48_kernel<false, true><<<diffractionGrid, block>>>(
                                     ws.beams4, ws.beamOffsets4, ws.beamOffsets4Quad,
                                     ws.beams8, ws.beamOffsets8,
-                                    ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                    ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                     ws.vf, ws.weights, nAz, nZen, nOrient,
                                     diffractionWaveIndex, diffractionWi2,
                                     gpu_effective_eps1(m_eps1), m_eps2,
@@ -7618,7 +7600,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                                 diffraction_grid_mueller_full48_kernel<false, false><<<diffractionGrid, block>>>(
                                     ws.beams4, ws.beamOffsets4, nullptr,
                                     ws.beams8, ws.beamOffsets8,
-                                    ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                    ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                     ws.vf, ws.weights, nAz, nZen, nOrient,
                                     diffractionWaveIndex, diffractionWi2,
                                     gpu_effective_eps1(m_eps1), m_eps2,
@@ -7629,7 +7611,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                         else
                             diffraction_grid_mueller_full8_kernel<false><<<diffractionGrid, block>>>(
                                 ws.beams8, ws.beamOffsets,
-                                ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                 ws.vf, ws.weights, nAz, nZen, nOrient,
                                 diffractionWaveIndex, diffractionWi2,
                                 gpu_effective_eps1(m_eps1), m_eps2,
@@ -7647,7 +7629,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                     {
                         diffraction_grid_mueller_mixed8_warp_kernel<true><<<warpGrid3D, block>>>(
                             ws.beams8, ws.beamOffsets8, ws.beams, ws.beamOffsets,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7663,7 +7645,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                             (int)((warpThreads + block - 1) / block);
                         diffraction_grid_mueller_mixed8_warp_kernel<false><<<warpGrid, block>>>(
                             ws.beams8, ws.beamOffsets8, ws.beams, ws.beamOffsets,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7683,7 +7665,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                                 ws.beams4, ws.beamOffsets4, ws.beamOffsets4Quad,
                                 ws.beams8, ws.beamOffsets8,
                                 ws.beams, ws.beamOffsets,
-                                ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                 ws.vf, ws.weights, nAz, nZen, nOrient,
                                 diffractionWaveIndex, diffractionWi2,
                                 gpu_effective_eps1(m_eps1), m_eps2,
@@ -7695,7 +7677,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                                 ws.beams4, ws.beamOffsets4, ws.beamOffsets4Quad,
                                 ws.beams8, ws.beamOffsets8,
                                 ws.beams, ws.beamOffsets,
-                                ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                 ws.vf, ws.weights, nAz, nZen, nOrient,
                                 diffractionWaveIndex, diffractionWi2,
                                 gpu_effective_eps1(m_eps1), m_eps2,
@@ -7710,7 +7692,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                                 ws.beams4, ws.beamOffsets4, nullptr,
                                 ws.beams8, ws.beamOffsets8,
                                 ws.beams, ws.beamOffsets,
-                                ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                 ws.vf, ws.weights, nAz, nZen, nOrient,
                                 diffractionWaveIndex, diffractionWi2,
                                 gpu_effective_eps1(m_eps1), m_eps2,
@@ -7722,7 +7704,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                                 ws.beams4, ws.beamOffsets4, nullptr,
                                 ws.beams8, ws.beamOffsets8,
                                 ws.beams, ws.beamOffsets,
-                                ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                                ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                                 ws.vf, ws.weights, nAz, nZen, nOrient,
                                 diffractionWaveIndex, diffractionWi2,
                                 gpu_effective_eps1(m_eps1), m_eps2,
@@ -7738,7 +7720,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                             nullptr, nullptr, nullptr,
                             ws.beams8, ws.beamOffsets8,
                             ws.beams, ws.beamOffsets,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7750,7 +7732,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                             nullptr, nullptr, nullptr,
                             ws.beams8, ws.beamOffsets8,
                             ws.beams, ws.beamOffsets,
-                            ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                            ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                             ws.vf, ws.weights, nAz, nZen, nOrient,
                             diffractionWaveIndex, diffractionWi2,
                             gpu_effective_eps1(m_eps1), m_eps2,
@@ -7763,7 +7745,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
             else if (noVertexCache)
             {
                 diffraction_grid_mueller_full_nocache_kernel<<<diffractionGrid, block>>>(
-                    ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                    ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                     ws.vf, ws.weights, nAz, nZen, nOrient,
                     diffractionWaveIndex, diffractionWi2,
                     gpu_effective_eps1(m_eps1), m_eps2, real(m_complWave), imag(m_complWave),
@@ -7775,7 +7757,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                 if (maxBeamVertices <= 4)
                 {
                     diffraction_grid_mueller_full_kernel<4><<<diffractionGrid, block>>>(
-                        ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
                         gpu_effective_eps1(m_eps1), m_eps2, real(m_complWave), imag(m_complWave),
@@ -7785,7 +7767,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                 else if (maxBeamVertices <= 8)
                 {
                     diffraction_grid_mueller_full_kernel<8><<<diffractionGrid, block>>>(
-                        ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
                         gpu_effective_eps1(m_eps1), m_eps2, real(m_complWave), imag(m_complWave),
@@ -7795,7 +7777,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                 else
                 {
                     diffraction_grid_mueller_full_kernel<32><<<diffractionGrid, block>>>(
-                        ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi,
+                        ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi,
                         ws.vf, ws.weights, nAz, nZen, nOrient,
                         diffractionWaveIndex, diffractionWi2,
                         gpu_effective_eps1(m_eps1), m_eps2, real(m_complWave), imag(m_complWave),
@@ -7808,7 +7790,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     else if (noAtomics)
     {
         diffraction_grid_kernel<<<diffractionGrid, block>>>(
-            ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi, ws.vf,
+            ws.beams, ws.beamOffsets, ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi, ws.vf,
             nAz, nZen, nOrient, diffractionWaveIndex, diffractionWi2,
             gpu_effective_eps1(m_eps1), m_eps2,
             real(m_complWave), imag(m_complWave),
@@ -7818,7 +7800,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     else
     {
         diffraction_kernel<<<diffractionGrid, block>>>(
-            ws.beams, (int)hBeams.size(), ws.sinTheta, ws.cosTheta, ws.sinPhi, ws.cosPhi, ws.vf,
+            ws.beams, (int)hBeams.size(), ws.sinTheta, ws.cosTheta, gridSinPhi, ws.cosPhi, ws.vf,
             nAz, nZen, diffractionWaveIndex, diffractionWi2,
             gpu_effective_eps1(m_eps1), m_eps2,
             real(m_complWave), imag(m_complWave),

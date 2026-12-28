@@ -1443,7 +1443,12 @@ projected filtering on CUDA in batches; exact polygon intersections and beam
 splitting remain CPU-side. Unsupported candidate counts and polygons use the
 exact CPU path.
 
-The profile is enabled automatically for PO with the CUDA backend. The
+For seeded Haar orientations of a hollow column (type 10), the automatic
+profile runs the short facet lists on CPU and leaves diffraction on CUDA.
+The [paired depth option](FULLAUTO.md#depth-and-cutoff-differences) needs
+the CPU stack to preserve both terminal cuts.
+
+For ordinary CUDA PO the facet prefilter is enabled automatically. The
 explicit `--gpu-trace-prefilter` flag requests the same mode, while
 `--no-gpu-trace-prefilter` disables it for an A/B reference. The validated
 automatic settings are full topological sorting, sort-result caching,
@@ -1761,7 +1766,7 @@ Production-use variables:
 | `MBS_GPU_NO_ATOMICS` | Select no-atomic (`1`) or atomic (`0`) GPU accumulation path when possible. |
 | `MBS_GPU_FUSED_MUELLER` | Select fused diffraction-to-Mueller kernels when no-atomic mode is active. |
 | `MBS_GPU_STAGE_MUELLER` | Enable staged per-orientation Mueller reduction when supported. |
-| `MBS_GPU_NO_VERTEX_CACHE` | Disable cached/packed vertex path for debugging. |
+| `MBS_GPU_NO_VERTEX_CACHE` | Debug the uncached contour path. It evaluates a midpoint phase and a sinc factor per edge to avoid loss of precision near coincident endpoint phases. |
 | `MBS_GPU_COMPACT_BEAMS=0` | Disable compact packing for beams with at most 8 vertices. |
 | `MBS_GPU_COMPACT_BEAM4_SPLIT=0` | Disable automatic four-vertex records for triangles/quadrilaterals. |
 | `MBS_GPU_WARP_BEAMS=0/1` | Override the automatic reduction: one thread per output (`0`) or one warp per output (`1`); incoherent automatic mode also accounts for output-grid size and beams per orientation. |

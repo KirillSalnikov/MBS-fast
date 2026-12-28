@@ -6,6 +6,9 @@ task_binary="${2:?Pass a native CPU worker binary}"
 test ! -e "$task_output" || { echo "Use a new output directory" >&2; exit 1; }
 mkdir -p "$task_output/bin"
 task_output="$(cd "$task_output" && pwd)"
+"${CXX:-g++}" -std=c++11 -O2 -I"$task_root/src" \
+  "$task_root/tests/test_fullauto_angle_reuse.cpp" -o "$task_output/bin/angle_reuse"
+"$task_output/bin/angle_reuse"
 mapfile -t task_objects < <(rg --files --no-ignore "$task_root/cpu/build/obj" -g '*.o' | rg -v '/(main|FullAuto)\.o$')
 build_probe() {
   "${MPI_CXX:-/usr/bin/mpicxx}" -std=c++11 -O1 -fopenmp -DUSE_MPI -ffunction-sections -fdata-sections \

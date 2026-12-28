@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <memory>
+#include <new>
 #include <exception>
 #ifdef _OPENMP
 #include <omp.h>
@@ -34,41 +37,6 @@ namespace {
 #define MBS_FOURIER_LANES 1
 #endif
 #endif
-constexpr int lanes=MBS_FOURIER_LANES;
-struct V {
-    double value[lanes];
-    V() = default;
-    V(double v) { for (int j=0;j<lanes;++j) value[j]=v; }
-    double operator[](int i) const { return value[i]; }
-    double &operator[](int i) {return value[i];}
-};
-inline V operator+(const V &a,const V &b) {V v;for(int j=0;j<lanes;++j) v[j]=a[j]+b[j];return v;}
-inline V operator-(const V &a,const V &b) {V v;for(int j=0;j<lanes;++j) v[j]=a[j]-b[j];return v;}
-inline V operator*(const V &a,const V &b) {V v;for(int j=0;j<lanes;++j) v[j]=a[j]*b[j];return v;}
-inline V operator-(const V &a) {V v;for(int j=0;j<lanes;++j) v[j]=-a[j];return v;}
-struct Z {
-    V re,im;
-    Z() : re(0.),im(0.) {}
-    Z(const V &x,const V &y):re(x),im(y){}
-};
-inline Z operator+(const Z &a,const Z &b) {return Z(a.re+b.re,a.im+b.im);}
-inline Z operator-(const Z &a,const Z &b) {return Z(a.re-b.re,a.im-b.im);}
-inline Z operator*(const Z &a,const Z &b) {
-    return Z(a.re*b.re-a.im*b.im,a.re*b.im+a.im*b.re);
-}
-inline Z operator*(const Z &a,const V &b) {return Z(a.re*b,a.im*b);}
-inline Z &operator+=(Z &a,const Z &b) { a=a+b;return a; }
-inline Z &operator-=(Z &a,const Z &b) { a=a-b;return a; }
-using Jones=std::array<Z,4>;
-using Mueller=std::array<double,16>;
-
-struct First {
-    V a,x,y;
-    V radius2() const {return x*x+y*y;}
-    V size2() const {return a*a+radius2();}
-};
-
-
 struct Spot {
     double x, y, radius;
 };
@@ -110,411 +78,517 @@ Spot extent(const PreparedOrientation &pose, double k, std::vector<double> *radi
     return {originX,originY,std::sqrt(rr)};
 }
 
-// Generating function bound for integer n > x:
-// |J_n(x)| <= exp(sqrt(n*n-x*x)-n*acosh(n/x)). The extra orders
-// protect the two divisions by first harmonics at removable zeros.
-int cutoff(double x) {
-    if (x==0.) return 0;
-    int n=int(std::ceil(x+15.*std::cbrt(x+1.)+5.));
-    while (std::sqrt((n-x)*(n+x))-n*std::acosh(n/x)>-53.) ++n;
-    return n;
-}
+// The Miller recurrences hold one SIMD vector of adjacent theta rows.
+// These vectors need a matching alignment on both the stack and heap.
+// In C++11 the default allocator only guarantees max_align_t.
+#if defined(__linux__) && defined(__GNUC__) && !defined(__clang__) && \
+    (MBS_FOURIER_LANES==2 || MBS_FOURIER_LANES==4 || MBS_FOURIER_LANES==8)
+#define MBS_FOURIER_VECTOR
+#define MBS_FOURIER_INLINE __attribute__((always_inline))
+template<int N> struct LaneVector;
+template<> struct LaneVector<2> {typedef double type __attribute__((vector_size(16)));};
+template<> struct LaneVector<4> {typedef double type __attribute__((vector_size(32)));};
+template<> struct LaneVector<8> {typedef double type __attribute__((vector_size(64)));};
 
-// Coefficients of exp(i(a+x cos(phi)+y sin(phi))). Downward Miller
-// recurrence, normalized by J_0+2 sum_{k>0} J_{2k}=1. Work about m=0.
-void phase(const First &p, int n, Z *out, V *j) {
-    Z centre,u;
-    V inv, cut;
-    int top=0;
-    double minimum=1.e300;
-    for (int l=0;l<lanes;++l) {
-        const double r=std::sqrt(p.x[l]*p.x[l]+p.y[l]*p.y[l]);
-        minimum=std::min(minimum,r);
-        centre.re[l]=std::cos(p.a[l]);
-        centre.im[l]=std::sin(p.a[l]);
-        inv[l]=r>1.e-14?2./r:0.;
-        u.re[l]=p.y[l]*(.5*inv[l]);
-        u.im[l]=p.x[l]*(.5*inv[l]);
-        const int hi=r<=1.e-14?0:(r<1.e-4?6:int(std::ceil(r+15.*std::cbrt(r+1.)+5.)));
-        cut[l]=std::min(n,hi);
-        top=std::max(top,int(cut[l]));
+template<class T>
+struct LaneAllocator : std::allocator<T> {
+    template<class U> struct rebind {using other=LaneAllocator<U>;};
+    template<class U> LaneAllocator(const LaneAllocator<U>&) noexcept {}
+    LaneAllocator() noexcept = default;
+    T *allocate(size_t n) {
+        if (n>size_t(-1)/sizeof(T)) throw std::bad_alloc();
+        void *storage=nullptr;
+        if (posix_memalign(&storage,alignof(T),sizeof(T)*n)!=0)
+            throw std::bad_alloc();
+        return static_cast<T *>(storage);
     }
-    if (top<n) {
-        std::fill(out-n,out-top,Z());
-        std::fill(out+top+1,out+n+1,Z());
-    }
-    V a(1.e-100),b(0.),scale(0.);
-    // Most packets have comparable radii. All lanes can safely start
-    // at the longest order if the smallest argument is not too small.
-    // The other packets start each Miller recurrence independently.
-    if(top<=512 && minimum*4.>=top) {
-        for(int m=top;m>0;--m) {
-            j[m]=a;
-            if (!(m&1)) scale=scale+a;
-            V next=double(m)*inv*a-b;
-            b=a; a=next;
+    void deallocate(T *p,size_t) noexcept {std::free(p);}
+};
+template<class T> using Buffer=std::vector<T,LaneAllocator<T>>;
+#else
+#define MBS_FOURIER_INLINE
+template<class T> using Buffer=std::vector<T>;
+#endif
+
+// Adapt the vector width for one- and two-row FullAuto packets. The
+// Miller recurrences and the coherent sum use the same code at each width.
+template<int lanes>
+struct Harmonics {
+#ifdef MBS_FOURIER_VECTOR
+    struct V {
+        using Data=typename LaneVector<lanes>::type;
+        Data value;
+        V()=default;
+        V(const Data &d):value(d){}
+        V(double x) {for(int j=0;j<lanes;++j)value[j]=x;}
+        double operator[](int i) const {return value[i];}
+        double& operator[](int i){return value[i];}
+        MBS_FOURIER_INLINE friend V operator+(const V& a,const V& b){return V(a.value+b.value);}
+        MBS_FOURIER_INLINE friend V operator-(const V& a,const V& b){return V(a.value-b.value);}
+        MBS_FOURIER_INLINE friend V operator*(const V& a,const V& b){return V(a.value*b.value);}
+        MBS_FOURIER_INLINE friend V operator-(const V& a){return V(-a.value);}
+    };
+#else
+    struct V {
+        double value[lanes];
+        V() = default;
+        V(double v) { for (int j=0;j<lanes;++j) value[j]=v; }
+        double operator[](int i) const { return value[i]; }
+        double &operator[](int i) {return value[i];}
+        MBS_FOURIER_INLINE friend V operator+(const V &a,const V &b) {V v;for(int j=0;j<lanes;++j) v[j]=a[j]+b[j];return v;}
+        MBS_FOURIER_INLINE friend V operator-(const V &a,const V &b) {V v;for(int j=0;j<lanes;++j) v[j]=a[j]-b[j];return v;}
+        MBS_FOURIER_INLINE friend V operator*(const V &a,const V &b) {V v;for(int j=0;j<lanes;++j) v[j]=a[j]*b[j];return v;}
+        MBS_FOURIER_INLINE friend V operator-(const V &a) {V v;for(int j=0;j<lanes;++j) v[j]=-a[j];return v;}
+    };
+#endif
+    struct Z {
+        V re,im;
+        Z() : re(0.),im(0.) {}
+        Z(const V &x,const V &y):re(x),im(y){}
+        MBS_FOURIER_INLINE friend Z operator+(const Z &a,const Z &b) {return Z(a.re+b.re,a.im+b.im);}
+        MBS_FOURIER_INLINE friend Z operator-(const Z &a,const Z &b) {return Z(a.re-b.re,a.im-b.im);}
+        MBS_FOURIER_INLINE friend Z operator*(const Z &a,const Z &b) {
+            return Z(a.re*b.re-a.im*b.im,a.re*b.im+a.im*b.re);
         }
-    } else {
-        for (int m=top;m>0;--m) {
-            V next=double(m)*inv*a-b;
-            V raw=a;
-            for(int l=0;l<lanes;++l) {
-                if (m>cut[l]) {raw[l]=0.;next[l]=1.e-100;}
+        MBS_FOURIER_INLINE friend Z operator*(const Z &a,const V &b) {return Z(a.re*b,a.im*b);}
+        MBS_FOURIER_INLINE friend Z &operator+=(Z &a,const Z &b) { a=a+b;return a; }
+        MBS_FOURIER_INLINE friend Z &operator-=(Z &a,const Z &b) { a=a-b;return a; }
+    };
+    using Jones=std::array<Z,4>;
+    using Mueller=std::array<double,16>;
+
+    struct First {
+        V a,x,y;
+        V radius2() const {return x*x+y*y;}
+        V size2() const {return a*a+radius2();}
+    };
+
+
+    // Coefficients of exp(i(a+x cos(phi)+y sin(phi))). Downward Miller
+    // recurrence, normalized by J_0+2 sum_{k>0} J_{2k}=1. Work about m=0.
+    MBS_FOURIER_INLINE static inline void phase(const First &p, int n, Z *out, V *j) {
+        Z centre,u;
+        V inv, cut;
+        int top=0;
+        double minimum=1.e300;
+        for (int l=0;l<lanes;++l) {
+            const double r=std::sqrt(p.x[l]*p.x[l]+p.y[l]*p.y[l]);
+            minimum=std::min(minimum,r);
+            centre.re[l]=std::cos(p.a[l]);
+            centre.im[l]=std::sin(p.a[l]);
+            inv[l]=r>1.e-14?2./r:0.;
+            u.re[l]=p.y[l]*(.5*inv[l]);
+            u.im[l]=p.x[l]*(.5*inv[l]);
+            // For tiny arguments a high starting order can overflow
+            // Miller's recurrence. At r=1e-4 even (r/2)^6 / 6! < 3e-29.
+            const int hi=r<=1.e-14?0:(r<1.e-4?6:HarmonicOrder(r));
+            cut[l]=std::min(n,hi);
+            top=std::max(top,int(cut[l]));
+        }
+        if (top<n) {
+            std::fill(out-n,out-top,Z());
+            std::fill(out+top+1,out+n+1,Z());
+        }
+        V a(1.e-100),b(0.),scale(0.);
+        // Most packets have comparable radii. All lanes can safely start
+        // at the longest order if the smallest argument is not too small.
+        // The other packets start each Miller recurrence independently.
+        if(top<=512 && minimum*4.>=top) {
+            for(int m=top;m>0;--m) {
+                j[m]=a;
+                if (!(m&1)) scale=scale+a;
+                V next=double(m)*inv*a-b;
+                b=a; a=next;
             }
-            j[m]=raw;
-            if (!(m&1)) scale=scale+raw;
-            b=raw; a=next;
+        } else {
+            for (int m=top;m>0;--m) {
+                V next=double(m)*inv*a-b;
+                V raw=a;
+                for(int l=0;l<lanes;++l) {
+                    if (m>cut[l]) {raw[l]=0.;next[l]=1.e-100;}
+                }
+                j[m]=raw;
+                if (!(m&1)) scale=scale+raw;
+                b=raw; a=next;
+            }
+        }
+        for (int l=0;l<lanes;++l) scale[l]=1./(a[l]+2.*scale[l]);
+        out[0]=centre*(a*scale);
+        Z z(1.,0.);
+        for(int m=1;m<=top;++m) {
+            z=z*u;
+            const Z v=z*(j[m]*scale);
+            out[m]=centre*v;
+            out[-m]=centre*Z((m&1)?-v.re:v.re,(m&1)?v.im:-v.im);
         }
     }
-    for (int l=0;l<lanes;++l) scale[l]=1./(a[l]+2.*scale[l]);
-    out[0]=centre*(a*scale);
-    Z z(1.,0.);
-    for(int m=1;m<=top;++m) {
-        z=z*u;
-        const Z v=z*(j[m]*scale);
-        out[m]=centre*v;
-        out[-m]=centre*Z((m&1)?-v.re:v.re,(m&1)?v.im:-v.im);
-    }
-}
 
-// Solve p(phi) g(phi) = f(phi) for a regular quotient. Factor
-// p=D(1-u exp(i phi))(1-v exp(-i phi)), with |u|,|v|<=1.
-// Both one-sided recurrences start in the discarded Bessel tail.
-// No evaluation at a pole and no dense tridiagonal matrix are needed.
-void divide(const First &p, int n, Z *f, Z *scratch) {
-    Z inv, gain;
-    bool regular=true;
-    for (int l=0;l<lanes;++l) {
-        const double gap=p.a[l]*p.a[l]-(p.x[l]*p.x[l]+p.y[l]*p.y[l]);
-        const double a=.5*(p.a[l]+std::copysign(std::sqrt(std::max(0.,gap)),p.a[l]));
-        const double b=.5*std::sqrt(std::max(0.,-gap));
-        const double d=1./(a*a+b*b);
-        inv.re[l]=a*d;inv.im[l]=-b*d;
-        if (std::abs(gap)<=1.e-6*(a*a+b*b))regular=false;
-        else if(gap>0.) gain.re[l]=std::copysign(1./std::sqrt(gap),p.a[l]);
-        else gain.im[l]=-1./std::sqrt(-gap);
-    }
-    const Z u=Z(-.5*p.x,.5*p.y)*inv,v=Z(-.5*p.x,-.5*p.y)*inv;
-    if (regular) {
-        // 1/p = gain * (1/(1-u z) + 1/(1-v/z) - 1), gain=1/(2D-p.a).
-        // Partial fractions allow the two causal filters to run together.
-        // Near a repeated root use the sequential factorization below.
-        Z left,right;
-        for(int m=-n;m<0;++m) {
-            left=f[m]+left*u;
-            right=f[-m]+right*v;
-            scratch[m]=left;
-            scratch[-m]=right;
+    // Solve p(phi) g(phi) = f(phi) for a regular quotient. Factor
+    // p=D(1-u exp(i phi))(1-v exp(-i phi)), with |u|,|v|<=1.
+    // Both one-sided recurrences start in the discarded Bessel tail.
+    // No evaluation at a pole and no dense tridiagonal matrix are needed.
+    template<class Input, class Output>
+    MBS_FOURIER_INLINE static inline void divide(const First &p, int n, Z *scratch, const Input& read, const Output& save) {
+        Z inv, gain;
+        bool regular=true;
+        for (int l=0;l<lanes;++l) {
+            const double gap=p.a[l]*p.a[l]-(p.x[l]*p.x[l]+p.y[l]*p.y[l]);
+            const double a=.5*(p.a[l]+std::copysign(std::sqrt(std::max(0.,gap)),p.a[l]));
+            const double b=.5*std::sqrt(std::max(0.,-gap));
+            const double d=1./(a*a+b*b);
+            inv.re[l]=a*d;inv.im[l]=-b*d;
+            if (std::abs(gap)<=1.e-6*(a*a+b*b))regular=false;
+            else if(gap>0.) gain.re[l]=std::copysign(1./std::sqrt(gap),p.a[l]);
+            else gain.im[l]=-1./std::sqrt(-gap);
         }
-        left=f[0]+left*u;
-        right=f[0]+right*v;
-        f[0]=(left+right-f[0])*gain;
-        for(int m=1;m<=n;++m) {
-            left=f[m]+left*u;
-            right=f[-m]+right*v;
-            f[m]=(left+scratch[m]-f[m])*gain;
-            f[-m]=(right+scratch[-m]-f[-m])*gain;
+        const Z u=Z(-.5*p.x,.5*p.y)*inv,v=Z(-.5*p.x,-.5*p.y)*inv;
+        if (regular) {
+            // 1/p = gain * (1/(1-u z) + 1/(1-v/z) - 1), gain=1/(2D-p.a).
+            // Partial fractions allow the two causal filters to run together.
+            // Near a repeated root use the sequential factorization below.
+            Z left,right;
+            for(int m=-n;m<0;++m) {
+                left=read(m)+left*u;
+                right=read(-m)+right*v;
+                scratch[m]=left;
+                scratch[-m]=right;
+            }
+            const Z middle=read(0);
+            left=middle+left*u;
+            right=middle+right*v;
+            save(0,(left+right-middle)*gain);
+            for(int m=1;m<=n;++m) {
+                const Z l=read(m),r=read(-m);
+                // The input at m occurs in both sums and is subtracted
+                // once. Retain the propagated term before adding the input.
+                const Z p=left*u,q=right*v;
+                left=l+p;right=r+q;
+                save(m,(p+scratch[m])*gain);
+                save(-m,(q+scratch[-m])*gain);
+            }
+            return;
         }
-        return;
+        Z z;
+        for(int m=-n;m<=n;++m) {
+            z=read(m)+z*u;
+            scratch[m]=z;
+        }
+        z=Z();
+        for(int m=n;m>=-n;--m) {
+            z=scratch[m]+z*v;
+            save(m,z*inv);
+        }
     }
-    Z z;
-    for(int m=-n;m<=n;++m) {
-        z=f[m]+z*u;
-        f[m]=z;
-    }
-    z=Z();
-    for(int m=n;m>=-n;--m) {
-        z=f[m]+z*v;
-        f[m]=z*inv;
-    }
-}
 
-struct Workspace {
-    int capacity = -1;
-    std::vector<Z> initial, step, next, quotient, aperture;
-    std::vector<Jones> field;
-    std::vector<V> bessel;
-    void reset(int n) {
-        if (n>capacity) {
-            const int size=2*n+1;
-            for (auto v:{&initial,&step,&next,&quotient,&aperture}) v->resize(size);
-            bessel.resize(n+1);
-            field.resize(size+4);
-            capacity=n;
+    struct Workspace {
+        int capacity = -1;
+        Buffer<Z> initial, step, next, quotient, aperture;
+        Buffer<Jones> field;
+        Buffer<V> bessel;
+        void reset(int n) {
+            if (n>capacity) {
+                const int size=2*n+1;
+                for (auto v:{&initial,&step,&next,&quotient,&aperture}) v->resize(size);
+                bessel.resize(n+1);
+                field.resize(size+4);
+                capacity=n;
+            }
+            std::fill(field.begin(),field.begin()+2*n+5,Jones{});
         }
-        std::fill(field.begin(),field.begin()+2*n+5,Jones{});
+    };
+
+    // If the whole aperture is almost in phase on this cone, computing two
+    // divided differences would amplify roundoff. Integrate the same quadratic
+    // Taylor polynomial as the native PO kernel. On a triangle (0,a,b), the
+    // average of exp(i p) is 1+i(p_a+p_b)/3-(p_a^2+p_a*p_b+p_b^2)/12+O(p^3).
+    static void smallPhase(const PreparedBeam &beam, const First &A, const First &B,
+                    const First &centre, double wavelength, int n, Workspace &w, const V &use) {
+        const auto &e=beam.edgeData;
+        Z vertex[BeamEdgeData::MAX_EDGES][3];
+        for(int j=0;j<e.nVertices;++j) {
+            const V a=e.x[j]*A.a+e.y[j]*B.a;
+            const V x=e.x[j]*A.x+e.y[j]*B.x;
+            const V y=e.x[j]*A.y+e.y[j]*B.y;
+            vertex[j][0]=Z(.5*x,.5*y);
+            vertex[j][1]=Z(a,0.);
+            vertex[j][2]=Z(.5*x,-.5*y);
+        }
+        Z moment[5];
+        double area=0.,scale=0.;
+        for (int i=0;i<e.nVertices;++i) {
+            const int j=i+1==e.nVertices?0:i+1;
+            const double weight=e.x[i]*e.y[j]-e.y[i]*e.x[j];
+            area+=weight;
+            scale+=std::abs(weight);
+            const Z *a=vertex[i],*b=vertex[j];
+            for (int l=0;l<3;++l) {
+                moment[l+1]+=(a[l]+b[l])*Z(0.,weight/3.);
+                for (int r=0;r<3;++r)
+                    moment[l+r]-=(a[l]*a[r]+a[l]*b[r]+b[l]*b[r])*V(weight/12.);
+            }
+        }
+        const double inv=std::abs(area)>1.e-12*scale?1./area:0.;
+        for (auto &v:moment) v=v*V(inv);
+        moment[2]+=Z(1.,0.);
+        Z *base=w.initial.data()+n;
+        phase(centre,n,base,w.bessel.data());
+        for (int m=-n;m<=n;++m) {
+            Z sum;
+            for (int j=std::max(-2,m-n);j<=std::min(2,m+n);++j)
+                sum+=moment[2+j]*base[m-j];
+            const Z amp=sum*Z(0.,-beam.beam_area/wavelength);
+            for (int l=0;l<lanes;++l) if (use[l]) {
+                w.aperture[n+m].re[l]=amp.re[l];
+                w.aperture[n+m].im[l]=amp.im[l];
+            }
+        }
+    }
+
+    // All edge phases, including the phase from the beam centre, use
+    // exactly the same origin. q_x and q_y are the projections of
+    // k*(outgoing beam direction - observation direction) onto the spot.
+    static void aperture(const PreparedBeam &beam, const Spot &o, double k, double wavelength,
+                  V st, V ct, int n, Workspace &w) {
+        const auto &e=beam.edgeData;
+        const auto component=[&](double x,double y,double z) -> First {
+            return {k*(beam.bdx*x+beam.bdy*y+(beam.bdz+ct)*z),-k*st*x,-k*st*y};
+        };
+        const First A=component(beam.horAx,beam.horAy,beam.horAz);
+        const First B=component(beam.verAx,beam.verAy,beam.verAz);
+        const First centre={k*ct*beam.cenz,-st*(k*beam.cenx-o.x),-st*(k*beam.ceny-o.y)};
+        const auto vertex=[&](int i) -> First {
+            const double x=e.x[i],y=e.y[i];
+            return {centre.a+A.a*x+B.a*y,centre.x+A.x*x+B.x*y,centre.y+A.y*x+B.y*y};
+        };
+        Z *F=w.aperture.data()+n;
+        const V normA=A.size2(),normB=B.size2();
+        V useX,small(1.);
+        for(int l=0;l<lanes;++l) useX[l]=double(normA[l]>normB[l]);
+        bool anySmall=true;
+        for(int i=0;i<e.nVertices && anySmall;++i) {
+            anySmall=false;
+            const V a=e.x[i]*A.a+e.y[i]*B.a;
+            const V x=e.x[i]*A.x+e.y[i]*B.x;
+            const V y=e.x[i]*A.y+e.y[i]*B.y;
+            const V r2=x*x+y*y;
+            for(int l=0;l<lanes;++l) {
+                if (std::abs(a[l])+std::sqrt(r2[l])>1.e-3) small[l]=0.;
+                anySmall|=small[l]!=0.;
+            }
+        }
+        std::fill(F-n,F+n+1,Z());
+        Z *a=w.initial.data()+n,*b=w.next.data()+n,*scratch=w.step.data()+n;
+        Z *edge=w.quotient.data()+n;
+        phase(vertex(0),n,a,w.bessel.data());
+        for (int i=0;i<e.nVertices;++i) {
+            const int j=i+1<e.nVertices ? i+1 : 0;
+            if (j) phase(vertex(j),n,b,w.bessel.data());
+            else b=w.initial.data()+n;
+            const double dx=e.x[j]-e.x[i],dy=e.y[j]-e.y[i];
+            V weight;
+            First q={A.a*dx+B.a*dy,A.x*dx+B.x*dy,A.y*dx+B.y*dy};
+            const V norm=q.size2();
+            bool coincident=false;
+            for (int l=0;l<lanes;++l) {
+                weight[l]=useX[l]?dy:-dx;
+                if(norm[l]<1.e-15) {
+                    coincident=true;
+                    q.a[l]=1.; q.x[l]=q.y[l]=0.;
+                }
+            }
+            // Form the edge spectrum on demand and accumulate into the
+            // aperture immediately. Keep both endpoint spectra live until
+            // the reverse recurrence has consumed them.
+            auto save=[&](int m,const Z& z){F[m]+=z*weight;};
+            auto read=[&](int m){const Z z=b[m]-a[m];return Z(z.im,-z.re);};
+            if (!coincident) divide(q,n,edge,read,save);
+            else divide(q,n,edge,[&](int m){
+                Z z=read(m);
+                for(int l=0;l<lanes;++l)if(norm[l]<1.e-15){
+                    z.re[l]=.5*(a[m].re[l]+b[m].re[l]);
+                    z.im[l]=.5*(a[m].im[l]+b[m].im[l]);
+                }
+                return z;
+            },save);
+            a=b;
+            std::swap(b,scratch);
+        }
+        First axis;
+        for(int l=0;l<lanes;++l) {
+            const First &p=useX[l]?A:B;
+            axis.a[l]=small[l]?1.:p.a[l];
+            axis.x[l]=small[l]?0.:p.x[l];
+            axis.y[l]=small[l]?0.:p.y[l];
+        }
+        const V norm(-1./wavelength);
+        divide(axis,n,w.next.data()+n,[&](int m){return F[m];},[&](int m,const Z& z){F[m]=z*norm;});
+        if(anySmall) smallPhase(beam,A,B,centre,wavelength,n,w,small);
+    }
+
+    // In the laboratory frame the two outgoing transverse basis vectors are
+    // f=(-sin(phi), cos(phi), 0) and t=(-ct cos(phi), -ct sin(phi), -st).
+    // RotateJones therefore contains only orders 0,+1,-1. Multiply with the
+    // aperture series and *coherently* add all beams before forming powers.
+    static void accumulate(const PreparedBeam &b, V st, V ct, int n, int offset, Workspace &w) {
+        const First rot[4]={
+            {-.5*st*b.pnxDTz, -.5*(ct*b.pnxDTx+b.pNTy), .5*(-ct*b.pnxDTy+b.pNTx)},
+            {-.5*st*b.pnxDPz, -.5*(ct*b.pnxDPx+b.pNPy), .5*(-ct*b.pnxDPy+b.pNPx)},
+            {-.5*st*b.pNTz, .5*(b.pnxDTy-ct*b.pNTx), -.5*(b.pnxDTx+ct*b.pNTy)},
+            {-.5*st*b.pNPz, .5*(b.pnxDPy-ct*b.pNPx), -.5*(b.pnxDPx+ct*b.pNPy)}
+        };
+        const Z j[]={Z(b.jp00r,b.jp00i),Z(b.jp01r,b.jp01i),
+                     Z(b.jp10r,b.jp10i),Z(b.jp11r,b.jp11i)};
+        Jones d0,dm,dp;
+        for (int a=0;a<4;a++) {
+            const auto &r=rot[a&2],&s=rot[(a&2)+1];
+            const Z x=j[a&1],y=j[(a&1)+2];
+            d0[a]=x*r.a+y*s.a;
+            dp[a]=(x*Z(r.x,-r.y)+y*Z(s.x,-s.y))*V(.5);
+            dm[a]=(x*Z(r.x,r.y)+y*Z(s.x,s.y))*V(.5);
+        }
+        const Z *q=w.aperture.data();
+        Jones *field=w.field.data()+2+offset;
+        // Sweep each output order once. Its three terms arrive in order
+        // from the preceding, current and following aperture harmonics.
+        Z before,last;
+        for(int m=0;m<=2*n;++m) {
+            const Z next=q[m];
+            for(int a=0;a<4;++a) {
+                field[m-1][a]+=before*dp[a];
+                field[m-1][a]+=last*d0[a];
+                field[m-1][a]+=next*dm[a];
+            }
+            before=last;last=next;
+        }
+        for(int a=0;a<4;++a) {
+            field[2*n][a]+=before*dp[a];
+            field[2*n][a]+=last*d0[a];
+            field[2*n+1][a]+=last*dp[a];
+        }
+    }
+
+    static void sumPower(const Workspace &w, int n, int lane, bool pole, double weight, Mueller &out) {
+        const Jones *field=w.field.data()+n+2;
+        const auto get=[&](int m,int a) { return ::complex(field[m][a].re[lane],field[m][a].im[lane]); };
+        if (pole) {
+            ::complex j[4];
+            for(int m=-n-1;m<=n+1;++m) for (int a=0;a<4;++a) j[a]+=get(m,a);
+            AddMuellerFromJones(out.data(),j[0],j[1],j[2],j[3],weight);
+            return;
+        }
+        // Right rotation of the incident Jones basis by [[c,s],[-s,c]]
+        // implements the native Stokes correction L(-phi).
+        for(int m=-n-2;m<=n+2;++m) {
+            ::complex j[4];
+            for (int a=0;a<4;a+=2) {
+                const ::complex p=m>-n-2?get(m-1,a) : ::complex();
+                const ::complex q=m< n+2?get(m+1,a) : ::complex();
+                const ::complex r=m>-n-2?get(m-1,a+1) : ::complex();
+                const ::complex s=m< n+2?get(m+1,a+1) : ::complex();
+                j[a]=(p+q+::complex(0.,1.)*(r-s))*.5;
+                j[a+1]=(r+s-::complex(0.,1.)*(p-q))*.5;
+            }
+            AddMuellerFromJones(out.data(),j[0],j[1],j[2],j[3],weight);
+        }
+    }
+
+    static int evaluate(const std::vector<PreparedOrientation> &poses, const ScatteringRange &grid,
+            double wavelength, Arr2D &output) {
+        if (grid.nAzimuth!=1 || !(wavelength>0.))
+            throw std::invalid_argument("Fourier azimuth requires one output cell and positive wavelength");
+        const double k=2.*M_PI/wavelength;
+        std::vector<Spot> bounds;
+        bounds.reserve(poses.size());
+        std::vector<std::vector<double>> radii(poses.size());
+        for(size_t i=0;i<poses.size();++i) bounds.push_back(extent(poses[i],k,&radii[i]));
+        const int count=grid.nZenith+1;
+        std::vector<int> order(count);
+        for(int t=0;t<count;++t) order[t]=t;
+        const auto sine=[&](int t) {
+            const double a=grid.GetZenith(t);
+            return (PoleMueller::IsForward(a)||PoleMueller::IsBackward(a))?0.:std::sin(a);
+        };
+        // Balance work across threads. Start from the longest harmonic series.
+        std::sort(order.begin(),order.end(),[&](int a,int b){return sine(a)>sine(b);});
+        const int groups=(count+lanes-1)/lanes;
+        // A small number of requested rows must not serialize a whole batch.
+        // Reduction order is fixed for each thread count, independent of timing.
+#ifdef _OPENMP
+        const int threads=omp_get_max_threads();
+#else
+        const int threads=1;
+#endif
+        const int tiles=std::min<int>(poses.size(),(4*threads+groups-1)/groups);
+        std::vector<Mueller> partial(size_t(tiles)*count);
+        int maxOrder=0;
+        std::exception_ptr failure;
+#pragma omp parallel reduction(max:maxOrder)
+        {
+            Workspace w;
+    #pragma omp for schedule(dynamic,1)
+            for (int task=0;task<groups*tiles;++task) {
+                const int tile=task%tiles;
+                const int base=task/tiles*lanes;
+                try {
+                    const int num=std::min(lanes,count-base);
+                    V st,ct;
+                    for(int l=0;l<lanes;++l){
+                        int t=order[base+std::min(l,num-1)];
+                        st[l]=sine(t);
+                        ct[l]=std::cos(grid.GetZenith(t));
+                    }
+                    Mueller M[lanes]={};
+                    for(size_t i=tile;i<poses.size();i+=tiles) {
+                        const auto &pose=poses[i];
+                        if(pose.beams.empty()) continue;
+                        const int n=HarmonicOrder(st[0]*bounds[i].radius);
+                        maxOrder=std::max(maxOrder,n+2);
+                        w.reset(n);
+                        // Preserve a common origin and index zero for interference.
+                        // A small spot near the axis needs fewer modes than the
+                        // largest radius of this orientation.
+                        for (size_t j=0;j<pose.beams.size();++j) {
+                            const auto &beam=pose.beams[j];
+                            const int nb=std::min(n,HarmonicOrder(st[0]*radii[i][j]));
+                            aperture(beam,bounds[i],k,wavelength,st,ct,nb,w);
+                            accumulate(beam,st,ct,nb,n-nb,w);
+                        }
+                        for(int l=0;l<num;++l)
+                            sumPower(w,n,l,st[l]==0.,pose.sinZenith,M[l]);
+                    }
+                    for(int l=0;l<num;++l){
+                        double *row=partial[size_t(tile)*count+order[base+l]].data();
+                        for(int a=0;a<16;++a) {
+                            if(!std::isfinite(M[l][a])) throw std::runtime_error("Non-finite Fourier azimuth");
+                            row[a]+=M[l][a];
+                        }
+                    }
+                } catch (...) {
+            #pragma omp critical(po_fourier_error)
+                    { if(!failure) failure=std::current_exception(); }
+                }
+            }
+        }
+
+        if (failure) std::rethrow_exception(failure);
+        for (int t=0;t<count;++t) {
+            double *row=output.RawCell(0,t);
+            for(int b=0;b<tiles;++b)for(int a=0;a<16;++a)row[a]+=partial[size_t(b)*count+t][a];
+        }
+        return maxOrder;
     }
 };
-
-// If the whole aperture is almost in phase on this cone, computing two
-// divided differences would amplify roundoff. Integrate the same quadratic
-// Taylor polynomial as the native PO kernel. On a triangle (0,a,b), the
-// average of exp(i p) is 1+i(p_a+p_b)/3-(p_a^2+p_a*p_b+p_b^2)/12+O(p^3).
-void smallPhase(const PreparedBeam &beam, const First &A, const First &B,
-                const First &centre, double wavelength, int n, Workspace &w, const V &use) {
-    const auto &e=beam.edgeData;
-    Z vertex[BeamEdgeData::MAX_EDGES][3];
-    for(int j=0;j<e.nVertices;++j) {
-        const V a=e.x[j]*A.a+e.y[j]*B.a;
-        const V x=e.x[j]*A.x+e.y[j]*B.x;
-        const V y=e.x[j]*A.y+e.y[j]*B.y;
-        vertex[j][0]=Z(.5*x,.5*y);
-        vertex[j][1]=Z(a,0.);
-        vertex[j][2]=Z(.5*x,-.5*y);
-    }
-    Z moment[5];
-    double area=0.,scale=0.;
-    for (int i=0;i<e.nVertices;++i) {
-        const int j=i+1==e.nVertices?0:i+1;
-        const double weight=e.x[i]*e.y[j]-e.y[i]*e.x[j];
-        area+=weight;
-        scale+=std::abs(weight);
-        const Z *a=vertex[i],*b=vertex[j];
-        for (int l=0;l<3;++l) {
-            moment[l+1]+=(a[l]+b[l])*Z(0.,weight/3.);
-            for (int r=0;r<3;++r)
-                moment[l+r]-=(a[l]*a[r]+a[l]*b[r]+b[l]*b[r])*V(weight/12.);
-        }
-    }
-    const double inv=std::abs(area)>1.e-12*scale?1./area:0.;
-    for (auto &v:moment) v=v*V(inv);
-    moment[2]+=Z(1.,0.);
-    Z *base=w.initial.data()+n;
-    phase(centre,n,base,w.bessel.data());
-    for (int m=-n;m<=n;++m) {
-        Z sum;
-        for (int j=std::max(-2,m-n);j<=std::min(2,m+n);++j)
-            sum+=moment[2+j]*base[m-j];
-        const Z amp=sum*Z(0.,-beam.beam_area/wavelength);
-        for (int l=0;l<lanes;++l) if (use[l]) {
-            w.aperture[n+m].re[l]=amp.re[l];
-            w.aperture[n+m].im[l]=amp.im[l];
-        }
-    }
-}
-
-// All edge phases, including the phase from the beam centre, use
-// exactly the same origin. q_x and q_y are the projections of
-// k*(outgoing beam direction - observation direction) onto the spot.
-void aperture(const PreparedBeam &beam, const Spot &o, double k, double wavelength,
-              V st, V ct, int n, Workspace &w) {
-    const auto &e=beam.edgeData;
-    const auto component=[&](double x,double y,double z) -> First {
-        return {k*(beam.bdx*x+beam.bdy*y+(beam.bdz+ct)*z),-k*st*x,-k*st*y};
-    };
-    const First A=component(beam.horAx,beam.horAy,beam.horAz);
-    const First B=component(beam.verAx,beam.verAy,beam.verAz);
-    const First centre={k*ct*beam.cenz,-st*(k*beam.cenx-o.x),-st*(k*beam.ceny-o.y)};
-    const auto vertex=[&](int i) -> First {
-        const double x=e.x[i],y=e.y[i];
-        return {centre.a+A.a*x+B.a*y,centre.x+A.x*x+B.x*y,centre.y+A.y*x+B.y*y};
-    };
-    Z *F=w.aperture.data()+n;
-    const V normA=A.size2(),normB=B.size2();
-    V useX,small(1.);
-    for(int l=0;l<lanes;++l) useX[l]=double(normA[l]>normB[l]);
-    bool anySmall=true;
-    for(int i=0;i<e.nVertices && anySmall;++i) {
-        anySmall=false;
-        const V a=e.x[i]*A.a+e.y[i]*B.a;
-        const V x=e.x[i]*A.x+e.y[i]*B.x;
-        const V y=e.x[i]*A.y+e.y[i]*B.y;
-        const V r2=x*x+y*y;
-        for(int l=0;l<lanes;++l) {
-            if (std::abs(a[l])+std::sqrt(r2[l])>1.e-3) small[l]=0.;
-            anySmall|=small[l]!=0.;
-        }
-    }
-    std::fill(F-n,F+n+1,Z());
-    Z *a=w.initial.data()+n,*b=w.next.data()+n,*scratch=w.step.data()+n;
-    Z *edge=w.quotient.data()+n;
-    phase(vertex(0),n,a,w.bessel.data());
-    for (int i=0;i<e.nVertices;++i) {
-        const int j=i+1<e.nVertices ? i+1 : 0;
-        if (j) phase(vertex(j),n,b,w.bessel.data());
-        else b=w.initial.data()+n;
-        const double dx=e.x[j]-e.x[i],dy=e.y[j]-e.y[i];
-        V weight;
-        First q={A.a*dx+B.a*dy,A.x*dx+B.x*dy,A.y*dx+B.y*dy};
-        const V norm=q.size2();
-        bool coincident=false;
-        for (int l=0;l<lanes;++l) {
-            weight[l]=useX[l]?dy:-dx;
-            if(norm[l]<1.e-15) {
-                coincident=true;
-                q.a[l]=1.; q.x[l]=q.y[l]=0.;
-            }
-        }
-        for(int m=-n;m<=n;++m) {
-            const Z v=b[m]-a[m];
-            edge[m]=Z(v.im,-v.re);
-        }
-        if(coincident) {
-            for(int m=-n;m<=n;++m) for(int l=0;l<lanes;++l) if(norm[l]<1.e-15) {
-                edge[m].re[l]=.5*(a[m].re[l]+b[m].re[l]);
-                edge[m].im[l]=.5*(a[m].im[l]+b[m].im[l]);
-            }
-        }
-        divide(q,n,edge,scratch);
-        for(int m=-n;m<=n;++m) F[m]+=edge[m]*weight;
-        a=b;
-        std::swap(b,scratch);
-    }
-    First axis;
-    for(int l=0;l<lanes;++l) {
-        const First &p=useX[l]?A:B;
-        axis.a[l]=small[l]?1.:p.a[l];
-        axis.x[l]=small[l]?0.:p.x[l];
-        axis.y[l]=small[l]?0.:p.y[l];
-    }
-    divide(axis,n,F,w.next.data()+n);
-    for(int m=-n;m<=n;++m) F[m]=F[m]*V(-1./wavelength);
-    if(anySmall) smallPhase(beam,A,B,centre,wavelength,n,w,small);
-}
-
-// In the laboratory frame the two outgoing transverse basis vectors are
-// f=(-sin(phi), cos(phi), 0) and t=(-ct cos(phi), -ct sin(phi), -st).
-// RotateJones therefore contains only orders 0,+1,-1. Multiply with the
-// aperture series and *coherently* add all beams before forming powers.
-void accumulate(const PreparedBeam &b, V st, V ct, int n, int offset, Workspace &w) {
-    const First rot[4]={
-        {-.5*st*b.pnxDTz, -.5*(ct*b.pnxDTx+b.pNTy), .5*(-ct*b.pnxDTy+b.pNTx)},
-        {-.5*st*b.pnxDPz, -.5*(ct*b.pnxDPx+b.pNPy), .5*(-ct*b.pnxDPy+b.pNPx)},
-        {-.5*st*b.pNTz, .5*(b.pnxDTy-ct*b.pNTx), -.5*(b.pnxDTx+ct*b.pNTy)},
-        {-.5*st*b.pNPz, .5*(b.pnxDPy-ct*b.pNPx), -.5*(b.pnxDPx+ct*b.pNPy)}
-    };
-    const Z j[]={Z(b.jp00r,b.jp00i),Z(b.jp01r,b.jp01i),
-                 Z(b.jp10r,b.jp10i),Z(b.jp11r,b.jp11i)};
-    Jones d0,dm,dp;
-    for (int a=0;a<4;a++) {
-        const auto &r=rot[a&2],&s=rot[(a&2)+1];
-        const Z x=j[a&1],y=j[(a&1)+2];
-        d0[a]=x*r.a+y*s.a;
-        dp[a]=(x*Z(r.x,-r.y)+y*Z(s.x,-s.y))*V(.5);
-        dm[a]=(x*Z(r.x,r.y)+y*Z(s.x,s.y))*V(.5);
-    }
-    const Z *q=w.aperture.data();
-    Jones *field=w.field.data()+2+offset;
-    for(int m=0;m<=2*n;++m) {
-        for(int a=0;a<4;++a) {
-            field[m-1][a]+=q[m]*dm[a];
-            field[m][a]+=q[m]*d0[a];
-            field[m+1][a]+=q[m]*dp[a];
-        }
-    }
-}
-
-void sumPower(const Workspace &w, int n, int lane, bool pole, double weight, Mueller &out) {
-    const Jones *field=w.field.data()+n+2;
-    const auto get=[&](int m,int a) { return ::complex(field[m][a].re[lane],field[m][a].im[lane]); };
-    if (pole) {
-        ::complex j[4];
-        for(int m=-n-1;m<=n+1;++m) for (int a=0;a<4;++a) j[a]+=get(m,a);
-        AddMuellerFromJones(out.data(),j[0],j[1],j[2],j[3],weight);
-        return;
-    }
-    // Right rotation of the incident Jones basis by [[c,s],[-s,c]]
-    // implements the native Stokes correction L(-phi).
-    for(int m=-n-2;m<=n+2;++m) {
-        ::complex j[4];
-        for (int a=0;a<4;a+=2) {
-            const ::complex p=m>-n-2?get(m-1,a) : ::complex();
-            const ::complex q=m< n+2?get(m+1,a) : ::complex();
-            const ::complex r=m>-n-2?get(m-1,a+1) : ::complex();
-            const ::complex s=m< n+2?get(m+1,a+1) : ::complex();
-            j[a]=(p+q+::complex(0.,1.)*(r-s))*.5;
-            j[a+1]=(r+s-::complex(0.,1.)*(p-q))*.5;
-        }
-        AddMuellerFromJones(out.data(),j[0],j[1],j[2],j[3],weight);
-    }
-}
-
+#undef MBS_FOURIER_INLINE
+#undef MBS_FOURIER_VECTOR
 } // namespace
 
 int Add(const std::vector<PreparedOrientation> &poses, const ScatteringRange &grid,
         double wavelength, Arr2D &output) {
-    if (grid.nAzimuth!=1 || !(wavelength>0.))
-        throw std::invalid_argument("Fourier azimuth requires one output cell and positive wavelength");
-    const double k=2.*M_PI/wavelength;
-    std::vector<Spot> bounds;
-    bounds.reserve(poses.size());
-    std::vector<std::vector<double>> radii(poses.size());
-    for(size_t i=0;i<poses.size();++i) bounds.push_back(extent(poses[i],k,&radii[i]));
-    const int count=grid.nZenith+1;
-    std::vector<int> order(count);
-    for(int t=0;t<count;++t) order[t]=t;
-    const auto sine=[&](int t) {
-        const double a=grid.GetZenith(t);
-        return (PoleMueller::IsForward(a)||PoleMueller::IsBackward(a))?0.:std::sin(a);
-    };
-    // Balance work across threads. Start from the longest harmonic series.
-    std::sort(order.begin(),order.end(),[&](int a,int b){return sine(a)>sine(b);});
-    const int groups=(count+lanes-1)/lanes;
-    // A small number of requested rows must not serialize a whole batch.
-    // Reduction order is fixed for each thread count, independent of timing.
-#ifdef _OPENMP
-    const int threads=omp_get_max_threads();
-#else
-    const int threads=1;
+#if MBS_FOURIER_LANES > 2
+    if (grid.nZenith < 2)
+        return Harmonics<2>::evaluate(poses,grid,wavelength,output);
 #endif
-    const int tiles=std::min<int>(poses.size(),(4*threads+groups-1)/groups);
-    std::vector<Mueller> partial(size_t(tiles)*count);
-    int maxOrder=0;
-    std::exception_ptr failure;
-    #pragma omp parallel reduction(max:maxOrder)
-    {
-        Workspace w;
-        #pragma omp for schedule(dynamic,1)
-        for (int task=0;task<groups*tiles;++task) {
-            const int tile=task%tiles;
-            const int base=task/tiles*lanes;
-            try {
-                const int num=std::min(lanes,count-base);
-                V st,ct;
-                for(int l=0;l<lanes;++l){
-                    int t=order[base+std::min(l,num-1)];
-                    st[l]=sine(t);
-                    ct[l]=std::cos(grid.GetZenith(t));
-                }
-                Mueller M[lanes]={};
-                for(size_t i=tile;i<poses.size();i+=tiles) {
-                    const auto &pose=poses[i];
-                    if(pose.beams.empty()) continue;
-                    const int n=cutoff(st[0]*bounds[i].radius);
-                    maxOrder=std::max(maxOrder,n+2);
-                    w.reset(n);
-                    // Preserve a common origin and index zero for interference.
-                    // A small spot near the axis needs fewer modes than the
-                    // largest radius of this orientation.
-                    for (size_t j=0;j<pose.beams.size();++j) {
-                        const auto &beam=pose.beams[j];
-                        const int nb=std::min(n,cutoff(st[0]*radii[i][j]));
-                        aperture(beam,bounds[i],k,wavelength,st,ct,nb,w);
-                        accumulate(beam,st,ct,nb,n-nb,w);
-                    }
-                    for(int l=0;l<num;++l)
-                        sumPower(w,n,l,st[l]==0.,pose.sinZenith,M[l]);
-                }
-                for(int l=0;l<num;++l){
-                    double *row=partial[size_t(tile)*count+order[base+l]].data();
-                    for(int a=0;a<16;++a) {
-                        if(!std::isfinite(M[l][a])) throw std::runtime_error("Non-finite Fourier azimuth");
-                        row[a]+=M[l][a];
-                    }
-                }
-            } catch (...) {
-                #pragma omp critical(po_fourier_error)
-                { if(!failure) failure=std::current_exception(); }
-            }
-        }
-    }
-
-    if (failure) std::rethrow_exception(failure);
-    for (int t=0;t<count;++t) {
-        double *row=output.RawCell(0,t);
-        for(int b=0;b<tiles;++b)for(int a=0;a<16;++a)row[a]+=partial[size_t(b)*count+t][a];
-    }
-    return maxOrder;
+    return Harmonics<MBS_FOURIER_LANES>::evaluate(poses,grid,wavelength,output);
 }
 
 #ifdef USE_CUDA
@@ -544,25 +618,31 @@ void AddGrid(const std::vector<PreparedOrientation>& poses, const HandlerPO& sou
         const int nodes=pole?1:ProductNodes(diameter*std::abs(std::sin(angle)),tolerance);
         rows.push_back({t,nodes});
     }
-    // Price one rectangular native CUDA grid per band. Only round UP.
-    // The limit on the cell count also bounds the temporary host matrices.
-    std::sort(rows.begin(),rows.end(),[](const Row &a,const Row &b){return a.nodes>b.nodes;});
+    // Pack the actual quadrature cells into one direct CUDA launch per
+    // tile. A short polar row no longer inherits the largest order in its
+    // band. Maintain the native polarization basis at both poles.
+    HandlerPO handler(particle,light,source.nTheta,wavelength);
+    handler.ConfigureForThreadLocalPrepare(source,scattering);
+    handler.isCoh=true;
+    handler.SetFullOnly(true);
     for(size_t begin=0;begin<rows.size();) {
-        const int p=rows[begin].nodes;
-        size_t end=begin+1;
-        const int minimum=p>64?std::max(16,2*p/3):1;
-        while(end<rows.size() && rows[end].nodes>=minimum && (end+1-begin)*p<=131072) ++end;
-        std::sort(rows.begin()+begin,rows.begin()+end,[](const Row &a,const Row &b){return a.index<b.index;});
-        const int count=end-begin;
-        ScatteringRange band(grid.GetZenith(rows[begin].index),grid.GetZenith(rows[end-1].index),p,count-1);
-        band.isNonUniform=true;
-        for(size_t r=begin;r<end;++r) band.thetaValues.push_back(grid.GetZenith(rows[r].index));
-        HandlerPO handler(particle,light,source.nTheta,wavelength);
-        handler.ConfigureForThreadLocalPrepare(source,scattering);
-        handler.isCoh=true;
-        handler.SetFullOnly(true);
-        handler.SetScatteringSphere(band);
-        handler.M.ClearArr();
+        size_t end=begin, cells=0;
+        while(end<rows.size() && (end==begin || cells+rows[end].nodes<=131072)) {
+            cells+=rows[end].nodes;
+            ++end;
+        }
+        std::vector<double> theta,phi;
+        theta.reserve(cells);
+        phi.reserve(cells);
+        for(size_t r=begin;r<end;++r) {
+            const double angle=grid.GetZenith(rows[r].index);
+            const double step=M_2PI/rows[r].nodes;
+            for(int j=0;j<rows[r].nodes;++j) {
+                theta.push_back(angle);
+                phi.push_back(j*step);
+            }
+        }
+        handler.SetAzimuthQuadrature(std::move(theta),std::move(phi));
         const int total=poses.size();
         for(int i=0;i<total;) {
             const int batch=std::min(total-i,handler.SelectGpuOrientationBatchSize(poses,i,total-i));
@@ -573,25 +653,25 @@ void AddGrid(const std::vector<PreparedOrientation>& poses, const HandlerPO& sou
         }
         // Same M(phi) L(-phi) as the native output writer. The final pole
         // projector is applied by the writer after all chunks have merged.
-        for(int j=0;j<p;++j) {
-            const double c=std::cos(2.*j*band.azinuthStep),s=std::sin(2.*j*band.azinuthStep);
-            for(int t=0;t<count;++t) {
-                const int target=rows[begin+t].index;
-                const double angle=grid.GetZenith(target);
-                const bool pole=PoleMueller::IsForward(angle)||PoleMueller::IsBackward(angle);
-                const double *a=handler.M.RawCell(j,t);
-                double *b=output.RawCell(0,target);
+        int cell=0;
+        for(size_t row=begin;row<end;++row) {
+            const int p=rows[row].nodes;
+            const double step=M_2PI/p;
+            double *b=output.RawCell(0,rows[row].index);
+            for(int j=0;j<p;++j) {
+                const double c=std::cos(2.*j*step),s=std::sin(2.*j*step);
+                const double *a=handler.M.RawCell(0,cell++);
                 for(int r=0;r<16;r+=4) {
                     b[r]+=a[r]/p;
-                    b[r+1]+=(pole?a[r+1]:a[r+1]*c+a[r+2]*s)/p;
-                    b[r+2]+=(pole?a[r+2]:a[r+2]*c-a[r+1]*s)/p;
+                    b[r+1]+=(a[r+1]*c+a[r+2]*s)/p;
+                    b[r+2]+=(a[r+2]*c-a[r+1]*s)/p;
                     b[r+3]+=a[r+3]/p;
                 }
             }
+            stats.maxNodes=std::max(stats.maxNodes,p);
         }
-        stats.maxNodes=std::max(stats.maxNodes,p);
-        stats.cells+=poses.size()*count*p;
-        stats.rows+=poses.size()*count;
+        stats.cells+=poses.size()*cells;
+        stats.rows+=poses.size()*(end-begin);
         begin=end;
     }
 }

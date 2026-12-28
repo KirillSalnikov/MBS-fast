@@ -1114,6 +1114,10 @@ void HandlerPO::ConfigureForThreadLocalPrepare(const HandlerPO &source,
     m_scattering = scattering;
     m_keepIntegralRayBudget = source.m_keepIntegralRayBudget;
     m_sphere = source.m_sphere;
+#ifdef USE_CUDA
+    // This worker only prepares beams. Discard any prior per-cell azimuth grid.
+    m_quadraturePhi.clear();
+#endif
     m_tracks = source.m_tracks;
     m_hasAbsorption = source.m_hasAbsorption;
     m_normIndex = source.m_normIndex;
@@ -1149,6 +1153,9 @@ void HandlerPO::ConfigureForThreadLocalPrepare(const HandlerPO &source,
 
 void HandlerPO::SetScatteringSphere(const ScatteringRange &grid)
 {
+#ifdef USE_CUDA
+    m_quadraturePhi.clear();
+#endif
     m_sphere = grid;
     M = Arr2D(m_sphere.nAzimuth+1, m_sphere.nZenith+1, 4, 4);
     M_noshadow = ComputeNoShadow()

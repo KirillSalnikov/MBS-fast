@@ -3,6 +3,7 @@
 #include "Bullet.h"
 #include "Droxtal.h"
 #include "BulletRosette.h"
+#include "ConcaveHexagonal.h"
 #include "ScatteringNonConvex.h"
 #include "PreparedReuse.h"
 #include "DevTimeline.h"
@@ -5664,7 +5665,9 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
             throw std::runtime_error("Haar mirror: geometry has no verified body xz reflection; use full gamma.");
         const int baseCount=nOrient;
         const bool rotationAudit=!m_haarRotationAudit.empty();
-        if(m_haarMirrorAudit||rotationAudit){
+        const bool partnerOnly=m_haarRotationAudit=="gamma-partner"||m_haarRotationAudit=="beta-partner";
+        const bool pairs=m_haarMirrorAudit||(rotationAudit&&!partnerOnly);
+        if(pairs){
             if(nOrient>std::numeric_limits<int>::max()/2)throw std::invalid_argument("Haar mirror audit count overflows");
             nOrient*=2;orientations.resize(nOrient);}
         const double sampledGamma=(m_haarMirrorAudit||m_mirrorGamma)?.5*gammaSym:gammaSym;
@@ -5673,17 +5676,23 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
         for (int i=0;i<baseCount;++i)
         {
             double u,v,w;haar.next(u,v,w);
-            const int index=(m_haarMirrorAudit||rotationAudit)?2*i:i;
+            const int index=pairs?2*i:i;
             orientations[index]=WeightedOrientation(std::acos(1-(1-cosBetaSym)*u),sampledGamma*v,1./nOrient);
             orientations[index].alpha=2*M_PI*w;
             if(m_haarMirrorAudit){orientations[index+1]=orientations[index];
                 orientations[index+1].gamma=gammaSym-orientations[index].gamma;
                 orientations[index+1].alpha=-orientations[index].alpha;}
-            if(rotationAudit){orientations[index+1]=orientations[index];
-                if(m_haarRotationAudit=="gamma")orientations[index+1].gamma+=gammaSym;
-                else{orientations[index+1].beta=M_PI-orientations[index].beta;
-                    orientations[index+1].gamma=-orientations[index].gamma;
-                    orientations[index+1].alpha+=M_PI;}}
+            if(rotationAudit){
+                auto& partner=orientations[partnerOnly?index:index+1];
+                if(!partnerOnly)partner=orientations[index];
+                if(m_haarRotationAudit=="gamma"||m_haarRotationAudit=="gamma-partner")
+                    partner.gamma+=gammaSym;
+                else{
+                    partner.beta=M_PI-partner.beta;
+                    partner.gamma=-partner.gamma;
+                    partner.alpha+=M_PI;
+                }
+            }
         }
         if(m_mpiRank==0)
             std::cout << "Full Haar alpha: third Owen-Sobol dimension, uniform alpha in [0,360) deg" << std::endl;
@@ -6110,7 +6119,9 @@ void TracerPOTotal::TraceWeightedOrientations(
             if(std::fabs(orientation.weight-1./nOrient)>1e-14/nOrient)
                 throw std::runtime_error("orientation prefix output requires equally weighted orientations");
     }
-    if(m_pairedDepth&&(m_particle->IsConcave()||m_particle->isAggregated||m_mpiSize!=1||computeNoShadow||m_analyticFacetSamples||m_analyticBackscatter||m_analyticAzimuthGaussian))
+    const bool pairedHollow = m_pairedDepth && dynamic_cast<const ConcaveHexagonal *>(m_particle)
+        && dynamic_cast<ScatteringNonConvex *>(m_scattering);
+    if(m_pairedDepth&&((m_particle->IsConcave()&&!pairedHollow)||m_particle->isAggregated||m_mpiSize!=1||computeNoShadow||m_analyticFacetSamples||m_analyticBackscatter||m_analyticAzimuthGaussian))
         throw std::runtime_error("paired-depth cache unsupported for this geometry/pruning/diagnostic mode; use independent traces");
     m_phiSubrulesWritten=false;
     if(!m_phiSubrules.empty()){
@@ -6697,9 +6708,10 @@ void TracerPOTotal::TraceWeightedOrientations(
             localHandler.ConfigureForThreadLocalPrepare(*handlerPO, localScatter);
             // The shared lower subset below takes its forward extinction from
             // the same pass that prepares the upper beams.
-            localHandler.m_pairedLowerDepth=m_pairedDepth;
-
+            localHandler.m_pairedLowerDepth=pairedHollow ? 0 : m_pairedDepth;
+            auto* hollow = pairedHollow ? dynamic_cast<ScatteringNonConvex *>(localScatter) : nullptr;
             std::vector<Beam> localBeams;
+            ReturnedBeams terminalBeams;
             ReturnedBeams packed;
             packed.profileRoots=profileOrientation;
             packed.traceLanes = traceLanes;
@@ -6828,6 +6840,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                     packedOutput = convex || nonconvex;
                     if (convex) ok = convex->ScatterLightPacked(localBeams, packed, deepFaceted);
                     else if (nonconvex) ok = nonconvex->ScatterLightPacked(localBeams, packed);
+                    else if (hollow) ok = hollow->ScatterLightPair(localBeams, terminalBeams, m_pairedDepth);
                     else ok = localScatter->ScatterLight(0, 0, localBeams);
                     if(profileOrientation && packed.TraceGroupCount()){
                         #pragma omp atomic update
@@ -6848,9 +6861,14 @@ void TracerPOTotal::TraceWeightedOrientations(
                     // Relative output thresholds depend on the beam set. If
                     // their maxima differ, prepare the lower raw subset on
                     // its own before upper preparation mutates polarization.
-                    const bool reusePrepared = !m_pairedDepth || !(packedOutput
+                    // A terminal cut can change the number and shape of
+                    // polygons. Apply attenuation and relative thresholds
+                    // to that set before preparing the deeper solution.
+                    if (hollow)
+                        localHandler.PrepareBeams(terminalBeams, weight, block.lower[i]);
+                    const bool reusePrepared = !m_pairedDepth || (!hollow && !(packedOutput
                         ? PrepareIndependentLowerIfNeeded(localHandler, packed, m_pairedDepth, weight, block.lower[i])
-                        : PrepareIndependentLowerIfNeeded(localHandler, localBeams, m_pairedDepth, weight, block.lower[i]));
+                        : PrepareIndependentLowerIfNeeded(localHandler, localBeams, m_pairedDepth, weight, block.lower[i])));
                     double beforeOutput = localHandler.m_outputEnergy;
                     if (packedOutput)
                     {

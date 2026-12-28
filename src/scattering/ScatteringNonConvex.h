@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Scattering.h"
+#include <cstdint>
 
 #ifdef USE_CUDA
 struct GpuTraceExactHit;
@@ -11,9 +12,18 @@ class ReturnedBeams;
 class ScatteringNonConvex : public Scattering
 {
     ReturnedBeams *returnedSink = nullptr;
+    // The lower trace stops on the original exterior aperture. Subsequent
+    // polygon fragments at that same depth belong only to the upper trace.
+    struct LowerTrace {
+        int depth;
+        ReturnedBeams &out;
+        std::vector<size_t> stops;
+    };
+    LowerTrace *lowerTrace = nullptr;
     bool TraceRootGroups();
     void AppendOutgoingBeam(std::vector<Beam> &beams, const Beam &beam);
 public:
+    bool ScatterLightPair(std::vector<Beam>& upper, ReturnedBeams& lower, int depth);
     bool ScatterLightPacked(std::vector<Beam> &shadow, ReturnedBeams &destination);
     ScatteringNonConvex(Particle *particle, Light *incidentLight,
                         bool isOpticalPath, int nActs);
@@ -36,14 +46,23 @@ private:
                         Polygon &reachedIntersection, PolygonArray &result);
 
     void CutExternalBeam(const Beam &beam, std::vector<Beam> &scaterredBeams,
-                         const IntArray *readyFacetIds = nullptr);
+                         const IntArray *readyFacetIds = nullptr,
+                         ReturnedBeams *terminal = nullptr);
 
     void FindVisibleFacets(const Beam &beam, IntArray &facetIds);
+    struct FacetProbe;
     bool FindSoleIntersection(const Beam &beam, const IntArray &candidates,
-                              int &soleFacet, Polygon &intersection) const;
+                              FacetProbe &probe) const;
     void FindVisibleFacetsForLight(IntArray &facetIDs);
     void BuildFacetVisibilityCache();
     void BuildFacetNormalCache();
+    void BuildFacetOrderMasks();
+    // Both signs of the ray's dot product with the outward normals.
+    // Set bits are the following faces that may require a backward edge.
+    static constexpr int orderMaskFaces = 32;
+    std::uint32_t m_orderMasks[2][orderMaskFaces] = {};
+    std::uint32_t m_disjointMasks[orderMaskFaces] = {};
+    bool m_haveOrderMasks = false;
     bool CheckRosetteSeparators() const;
     bool m_separatedArms = false;
     void BuildFacetProjectionCache();

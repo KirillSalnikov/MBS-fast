@@ -78,7 +78,7 @@ bool RestoreTuning(){
     Require(bool(header>>version>>digest)&&version==2&&Hash(text.substr(newline+1))==digest,"execution tuning changed");
     std::istringstream s(text.substr(newline+1));std::string id;std::getline(s,id);Require(id==signature,"execution tuning inputs changed");
     Require(bool(s>>workerThreads>>workerChunk>>orientationBlock>>rotationBeta>>rotationGamma>>rotationError>>selectedCutoff>>cutoffError>>tuneCutoffs>>depthSharing>>hostBudgetMb>>analyticMeanThreads),"invalid execution tuning");
-    if(nonconvexGeometry)depthSharing=false;
+    if(nonconvexGeometry && !DepthSharingRequested())depthSharing=false;
     size_t n;std::string line;s>>n;std::getline(s,line);gpus.clear();for(size_t i=0;i<n;++i){std::getline(s,line);
         Require(std::find(gpuCandidates.begin(),gpuCandidates.end(),line)!=gpuCandidates.end(),"tuned GPU outside allowed set");gpus.push_back(line);}
     s>>n;std::getline(s,line);base.clear();for(size_t i=0;i<n;++i){Require(bool(std::getline(s,line)),"truncated execution recipe");base.push_back(line);}
@@ -147,8 +147,15 @@ void TuneResources(const std::vector<double>& x){
     double overhead=0,perOrientation=0;bool processingMeasured=true;for(const auto& job:chosen){
         overhead+=job.OutsideProcessing();perOrientation+=job.NativeWall()/n;processingMeasured=processingMeasured&&job.processingSeconds>=0;}
     overhead/=2;perOrientation/=2;
+    // At N=512, 1024, 2048 a 4096 minimum re-traces the entire prefix at
+    // each doubling. Allow a smaller leaf only if the measured overhead,
+    // the local angular cache and the observation grid permit it.
+    const bool reusePrefix=nonconvexGeometry&&config.useGpu&&coherent&&!go&&local&&incremental&&
+        QueueEnabled()&&kernel.pipeline&&!args.IsCatched("rosette_joined")&&processingMeasured&&
+        !theta.empty()&&theta.size()<=FullAutoThetaPilotPlan::compactRows;
+    const int lower=std::min(reusePrefix?512:4096,maxCount);
     if(resourcePolicy=="auto"&&!args.IsCatched("fullauto_orientation_block")&&perOrientation>0){
-        const int lower=std::min(4096,maxCount),upper=std::min(1048576,maxCount);
+        const int upper=std::min(1048576,maxCount);
         int proposed=Power2(std::max(double(lower),overhead/(.05*perOrientation)));
         while(proposed>upper)proposed/=2;
         while(proposed>lower&&proposed*perOrientation>120)proposed/=2;
@@ -162,7 +169,8 @@ void TuneResources(const std::vector<double>& x){
         <<",\"explicit_threads_preserved\":"<<(args.IsCatched("threads")?"true":"false")<<",\"explicit_chunk_preserved\":"<<(args.IsCatched("chunk")?"true":"false")
         <<",\"outside_processing_seconds_per_worker\":"<<Number(overhead)<<",\"processing_seconds_per_orientation\":"<<Number(perOrientation)
         <<",\"processing_wall_measured\":"<<(processingMeasured?"true":"false")
-        <<",\"block_model\":\"worker wall minus processing wall (overlapping phases are not summed); aim <=5% outside-processing overhead and <=120s processing work, bounded by 4096..1048576 and max orientations\",\"baseline_threads\":"<<baselineThreads<<",\"baseline_chunk\":"<<baselineChunk<<"}";
+        <<",\"minimum_auto_block\":"<<lower
+        <<",\"block_model\":\"worker wall minus processing wall (overlapping phases are not summed); aim <=5% outside-processing overhead and <=120s processing work, bounded by minimum_auto_block, 1048576 and max orientations\",\"baseline_threads\":"<<baselineThreads<<",\"baseline_chunk\":"<<baselineChunk<<"}";
     Record(root+"/resource_calibration.json",report.str());
 }
 void TuneFinalResources(const std::vector<double>& angles){
@@ -190,9 +198,25 @@ void TuneRotations(const std::vector<double>& x){
     Require(pos!=std::string::npos,"missing verified rotation factors");std::istringstream factors(log.substr(pos+marker.size()));int beta,gamma;Require(bool(factors>>beta>>gamma),"invalid rotation factors");SetRotation(beta,gamma);
     const unsigned seeds[8]={8101,8111,8117,8123,8147,8161,8167,8171};std::ostringstream report;report<<"{\"geometry_beta_factor\":"<<beta<<",\"geometry_gamma_factor\":"<<gamma<<",\"checks\":[";bool first=true;
     for(const char* axis:{"gamma","beta"})if((std::string(axis)=="gamma"?rotationGamma:rotationBeta)>1){double worst=0;
-        std::set<int> depths={std::max(1,target-4),target};for(int depth:depths){auto reduced=DirectStage(std::min(pilot,128),seeds,8,depth,x,false);
-            base.push_back("--haar-rotation-audit");base.push_back(axis);auto paired=DirectStage(std::min(pilot,128),seeds,8,depth,x,false);RemoveOption("--haar-rotation-audit");
-            worst=std::max(worst,RotationEquivalenceBound(Data(reduced),Data(paired),ratios));}
+        // A paired average is half the sum of two equal-weight means.
+        // Cache the base traces across both axes. If the first axis fails,
+        // SetRotation changes the physical recipe and invalidates that reuse.
+        const int count=std::min(pilot,128);
+        const std::set<int> depths={std::max(1,target-4),target};
+        for(int depth:depths){
+            const Samples reduced=Data(DirectStage(count,seeds,8,depth,x,false));
+            base.push_back("--haar-rotation-audit");base.push_back(std::string(axis)+"-partner");
+            Samples paired=Data(DirectStage(count,seeds,8,depth,x,false));
+            RemoveOption("--haar-rotation-audit");
+            Require(paired.size()==reduced.size(),"incomplete rotation audit");
+            for(size_t s=0;s<paired.size();++s){
+                Require(paired[s].size()==reduced[s].size(),"inconsistent rotation audit angles");
+                for(size_t r=0;r<paired[s].size();++r)
+                    for(int j=0;j<16;++j)
+                        paired[s][r][j]=.5*(reduced[s][r][j]+paired[s][r][j]);
+            }
+            worst=std::max(worst,RotationEquivalenceBound(reduced,paired,ratios));
+        }
         const double bound=5*worst;report<<(first?"":",")<<"{\"axis\":"<<Quoted(axis)<<",\"paired_equivalence_bound\":"<<Number(bound)<<",\"safety_multiplier\":5}";first=false;
         if(bound>eps/512)SetRotation(std::string(axis)=="beta"?1:rotationBeta,std::string(axis)=="gamma"?1:rotationGamma);
         else rotationError+=bound;
@@ -236,7 +260,15 @@ void TuneTracing(const std::vector<double>& x){
     const double traceTolerance=std::min(1e-7,eps/1024);
 #endif
     const bool explicitEnvironment=getenv("MBS_GPU_TRACE_CONVEX_QUEUE")||getenv("MBS_GPU_TRACE_CONVEX_DIRECT")||getenv("MBS_GPU_TRACE_HYBRID");
-    if(tracePolicy!="auto"||explicitEnvironment||!config.useGpu||go||controls||config.refractiveImag!=0||config.geometry==GeometryClassification::Nonconvex)return;
+    if(tracePolicy!="auto"||explicitEnvironment||!config.useGpu||go||controls||config.refractiveImag!=0)return;
+    // The automatic geometry setting is still "auto" for built-in hollow
+    // particles. The constructed shape determines availability of the
+    // resident and hybrid convex queues. Avoid three identical CPU traces.
+    if(nonconvexGeometry||config.geometry==GeometryClassification::Nonconvex){
+        Record(root+"/trace_backend_calibration.json",
+               R"({"selected":"cpu","candidates":[],"reason":"nonconvex geometry","sampling_unchanged":true})");
+        return;
+    }
     if(std::find(base.begin(),base.end(),"--po-trace-backend")!=base.end())return;
     // A short startup orientation pilot says nothing about the cost of the
     // later adaptive prefixes, especially for incoherent PO. Compare actual
@@ -316,8 +348,14 @@ void PrepareTuning(const std::vector<double>& angles){
     if((resourcePolicy=="auto"||autoGpus)&&go)TuneResources(x);
     else if(resourcePolicy=="auto"||autoGpus)Record(root+"/resource_calibration.json","{\"policy\":"+Quoted(resourcePolicy)+",\"deferred_until_final_phi\":true}");
     else Record(root+"/resource_calibration.json","{\"policy\":\"off\"}");
+    // Test the same physical target that the estimator will integrate.
+    // The legacy worker's per-fragment cutoff is not invariant under
+    // splitting a polygon. Its residual can reject a valid body rotation
+    // even though the balanced estimator corrects to the unpruned target.
+    // Explicit user cutoffs are preserved by TuneCutoffs.
+    TuneCutoffs(x);
     TuneRotations(x);
-    TuneCutoffs(x);controls=oldControls;SetMirror(false);SaveTuning();
+    controls=oldControls;SetMirror(false);SaveTuning();
 }
 bool AuditAutomaticCutoffs(const std::vector<double>& angles,int n,int round){
     if(!tuneCutoffs||selectedCutoff=="off"||selectedCutoff=="requested")return true;

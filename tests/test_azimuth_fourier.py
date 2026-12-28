@@ -30,13 +30,15 @@ def compare(name, test, reference, tolerance=2e-6):
     print(f'PASS {name} max |dMij|/M11 = {worst[0]:.3g}')
 
 
-def run(name, flags, *, particle=SOLID, size=12, depth=4, imag=0, gpu=False):
+def run(name, flags, *, particle=SOLID, size=12, depth=4, imag=0, gpu=False, settings=None):
     folder = root/name
     args = [GPU if gpu else CPU,'--backend','cuda' if gpu else 'cpu','--method','po',
             '--particle',*particle,'--ri','1.3116',str(imag),'--wavelength-um','.532',
             '--k-eq',str(size),'--max-reflections',str(depth),'--threads','4',
             *flags,'--output',folder,'--close']
-    proc = subprocess.run(args,cwd=root,env=dict(os.environ,OMP_NUM_THREADS='4',OMP_WAIT_POLICY='PASSIVE'),
+    env = dict(os.environ, OMP_NUM_THREADS='4', OMP_WAIT_POLICY='PASSIVE')
+    env.update(settings or {})
+    proc = subprocess.run(args,cwd=root,env=env,
                           stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=180,text=True)
     assert proc.returncode==0, (args,proc.stdout[-1600:])
     if '--fullauto' in flags:
@@ -77,6 +79,20 @@ with tempfile.TemporaryDirectory() as tmp:
         ref=run('mixedref',plain,particle=HOLLOW,size=40,depth=8)
         got=run('mixedgpu',plain,particle=HOLLOW,size=40,depth=8,gpu=True)
         compare('mixed CUDA with generic apertures',got,ref,5.e-5)
+        # A long angular grid crosses the 131072-cell tile boundary. Check
+        # polarization at the poles and all rows against an independent
+        # double-precision Fourier series, without sharing CUDA tables.
+        dense = ['--so3-rule',single,'--scattering-grid','0','180','1','512',
+                 '--cutoff-profile','off']
+        ref=run('multitilecpu',dense+['--phi-fourier'],size=200,depth=3)
+        got=run('multitilegpu',dense+['--phi-bandlimit'],size=200,depth=3,gpu=True)
+        compare('multi-tile quadrature',got,ref,8.e-5)
+        # These launch paths all consume the per-cell azimuth table.
+        ref=run('quadratureref',fixed+['--phi-fourier'])
+        for variant in ('WARP_BEAMS','STAGE_MUELLER','NO_VERTEX_CACHE','FUSED_MUELLER'):
+            settings={'MBS_GPU_'+variant:'0' if variant=='FUSED_MUELLER' else '1'}
+            got=run('quadrature'+variant,fixed+['--phi-bandlimit'],gpu=True,settings=settings)
+            compare('quadrature '+variant,got,ref,5.e-5)
 
     repeated = root/'repeated.txt'
     repeated.write_text('23 35 0 .1\n80 27 19 .2\n23 35 72 .3\n80 27 131 .4\n')

@@ -207,6 +207,12 @@ inline bool is_layOnLine_i(const Point3f &x, const Point3f &a,
     return t >= -EPS_PROJECTION && t <= 1.0 + EPS_PROJECTION;
 }
 
+// During clipping the first line is an aperture segment. A tolerance can
+// classify one of two points on the same side as inside. The intersection
+// with the infinite line then lies beyond an endpoint and must not grow
+// the aperture. The clipping loop already emits the retained endpoint.
+// The line/line primitive also has callers which need extrapolation.
+template<bool segment = false>
 inline Point3f intersect_geometry_lines(const Point3f &a1,
                                         const Point3f &b1,
                                         const Point3f &va,
@@ -227,6 +233,11 @@ inline Point3f intersect_geometry_lines(const Point3f &a1,
     }
 
     const double t = DotProduct(a1 - b1, transverse) / denominator;
+    if (segment && (t > 0.0 || t < -1.0))
+    {
+        ok = false;
+        return Point3f();
+    }
     const Point3f result = a1 - va*t;
     if (!std::isfinite(result.cx) || !std::isfinite(result.cy)
         || !std::isfinite(result.cz))
@@ -239,11 +250,12 @@ inline Point3f intersect_geometry_lines(const Point3f &a1,
     return result;
 }
 
+template<bool segment = false>
 inline Point3f intersect_i(const Point3f &a1, const Point3f &a2,
                            const Point3f &b1, const Point3f &b2,
                            const Point3f &normal, bool &ok)
 {
-    return intersect_geometry_lines(a1, b1, a2 - a1, b2 - b1, normal, ok);
+    return intersect_geometry_lines<segment>(a1, b1, a2 - a1, b2 - b1, normal, ok);
 }
 
 // A rotated facet is fixed while its many incident apertures are clipped.
@@ -271,6 +283,7 @@ struct PreparedClippingEdge
         const double epsilonSquared=GEOMETRY_RELATIVE_EPSILON*GEOMETRY_RELATIVE_EPSILON;
         return side*side<=epsilonSquared*scaleSquared;
     }
+    template<bool segment = false>
     Point3f Intersect(const Point3f& a1,const Point3f& a2,bool& ok)const
     {
         const Point3f va=a2-a1;
@@ -280,6 +293,7 @@ struct PreparedClippingEdge
             ok=false;return Point3f();
         }
         const double t=DotProduct(a1-origin,transverse)/denominator;
+        if(segment&&(t>0.0||t< -1.0)){ok=false;return Point3f();}
         const Point3f result=a1-va*t;
         if(!std::isfinite(result.cx)||!std::isfinite(result.cy)||!std::isfinite(result.cz)){
             ok=false;return Point3f();

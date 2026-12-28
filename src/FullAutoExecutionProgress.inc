@@ -193,7 +193,16 @@ double MatchingTraceWait(int depth,int phi,size_t rows)const{
     }
     return blocks>=4&&independent&&total>=1.?wait/total:-1.;
 }
+std::map<std::pair<int,int>,FullAutoAngleReuse::Rates> traceRowRates;
 void NativeCommitted(const Job& job,double checkpointSeconds){
+    if(executionRound==0 && executionPhase=="evaluating" && config.useGpu && nonconvexGeometry
+       && job.pipeline && !job.assembled && !job.paired && !job.pairedDepth
+       && !args.IsCatched("rosette_joined") && theta.size()<=FullAutoThetaPilotPlan::compactRows
+       && job.inputAngles.size()>=std::min<size_t>(theta.size(),33)
+       && std::includes(theta.begin(),theta.end(),job.inputAngles.begin(),job.inputAngles.end())
+       && std::find(seeds.begin(),seeds.end(),job.seed)!=seeds.end())
+        traceRowRates[{job.depth,job.phi}].observe(job.seed,job.inputAngles.size(),
+                                                   job.traceSeconds,job.diffractionSeconds);
     ++nativeCommitted;ObserveTraceWait(job);nativeOrientations+=uint64_t(job.count);nativeWorkerSeconds+=job.seconds;
     if(job.processingSeconds>=0){ObserveWidth(job);++nativeProfiledBlocks;nativeTraceSeconds+=job.traceSeconds;
         nativeConsumerSeconds+=job.diffractionSeconds;nativeProcessingSeconds+=job.processingSeconds;

@@ -217,6 +217,30 @@ Mode `off` takes user-supplied symmetry and requires explicit `--symmetry`.
 A forced mirror with geometry checking rejects unsupported meshes. The decision
 is recorded in `mirror_verification.json`. Production accuracy is assessed separately.
 
+The rotational test is separate. A rotation must map every oriented face
+to a distinct face with the same visibility from inside and outside.
+Aggregates keep the full rotational domain. For a detected symmetry the
+controller computes both the original and the rotated Sobol samples on two
+depths (one if they coincide). The paired mean is their half-sum. When
+checking the next axis the controller can reuse the original observations
+only while the physical recipe is unchanged. For the balanced estimator,
+this comparison uses the unpruned target. Explicit cutoffs are preserved.
+See `rotation_verification.json` for the bounds and accepted factors.
+
+On a short explicit grid, CUDA FullAuto can start with all requested angles.
+This applies to coherent, sampled nonconvex PO, excluding joined rosettes.
+The limit of 512 rows fits the 16,777,216-cell planning budget for a pilot
+with 512 orientations and 64 azimuths. For a diameter bound $D$, the change in
+phase between two observation directions can reach
+$2kD\sin(\Delta\theta/2)$. If at least half the grid intervals admit a
+change of $\pi/2$ or more, interpolation on the initial coarse grid can
+require two or more additional passes. The controller schedules the direct
+rows when the grid exceeds the initial set of knots and midpoints.
+Explicit `--fullauto-theta-start`, a supplied adaptive configuration, and
+the theta audit take priority. This policy does not add directions between
+the requested samples. Check the grid spacing separately when computing
+angular integrals or resolving a narrow lobe.
+
 ## Depth and cutoff differences
 
 For depth levels $n_0<\cdots<n_L$,
@@ -236,6 +260,32 @@ all 16 entries and normalized ratios. The numerical allowance is
 `depth_sharing_verification.json` records the result; failed or unsupported
 sharing uses separate traces. Facet intensity controls are available independently
 of depth sharing, including incoherent PO.
+
+The built-in hollow column (type 10) also supports paired depths. The
+lower calculation stops on the **original aperture** of each outgoing ray
+when it first reaches the lower depth. It clips that aperture against
+the remaining visible faces. Further subdivisions of this ray in the
+deeper tree belong only to the upper solution. The two outputs apply
+their own attenuation and rejection thresholds. Truncating the final
+list of escaping rays by depth alone can change the result, particularly
+for absorption or incoherent addition.
+
+For example, the following command writes `pair.dat` and `pair_depth6.dat`
+under `results/pair/` with common Sobol directions.
+
+```bash
+bin/mbs_po --method po --backend cpu --threads 4 \
+  --particle 10 1 .7 48.81407483429036 --k-eq 40 \
+  --wavelength-um .532 --ri 1.3116 0 --cutoff-profile off \
+  --sobol-seed 128 11 --haar-alpha --max-reflections 8 --paired-depth 6 \
+  --scattering-grid 0 180 16 180 --output results/pair --close
+```
+
+In the CUDA executable use `--backend cuda`. The two terminal cuts require
+depth-first CPU tracing. Omit `--gpu-trace-prefilter` for this pair.
+In FullAuto use `--fullauto-depth-sharing on` to try this option on a hollow
+column. By default independent levels can reuse a lower result already
+in the angular cache. Integrated azimuth modes still use independent depths.
 
 Default PO pruning uses
 $\widehat M=\overline B_N+\overline{(O-B)}_m$, where $B$ is balanced and $O$ is

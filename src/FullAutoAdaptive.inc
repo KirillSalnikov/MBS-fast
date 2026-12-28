@@ -155,7 +155,7 @@ AdaptiveData EvaluateUniformBudget(Engine& e,const std::vector<int>& depths,cons
                 if(level&&!e.depthSharing)requests.push_back({group.first,0,depths[level-1],0,subset});}}
         if(!requests.empty()){
             e.AttachLookahead(requests,seeds);
-            e.Prefetch(requests,seeds);
+            e.Prefetch(requests,seeds,0,e.TraceRowPlans(depths,counts,seeds,ids));
         }
     }
     for(size_t pass=0;pass<depths.size();++pass){

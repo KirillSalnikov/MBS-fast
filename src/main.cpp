@@ -205,6 +205,17 @@ static bool UseGpuTracePrefilter(const ArgPP &args, bool useGpu,
 {
     if (!useGpu || args.IsCatched("no_gpu_trace")) return false;
     if (args.IsCatched("gpu_trace")) return true;
+    // The hollow column has only 18 facets. In a Haar worker, ordering
+    // each short branch on CUDA competes with the diffraction queue.
+    // The paired terminal cuts also require the CPU depth-first stack.
+    if (args.IsCatched("p") && args.GetIntValue("p",0)==10 && args.IsCatched("haar_alpha")) {
+        if (args.IsCatched("paired_depth")) return false;
+        if (!args.IsCatched("trace_prefilter_stats") && !args.IsCatched("no_trace_prefilter")) {
+            for (const auto& entry : environment.active)
+                if (entry.first.find("MBS_GPU_TRACE_")==0) return true;
+            return false;
+        }
+    }
     if (args.IsCatched("rosette_joined") && !args.IsCatched("incoh") &&
         args.IsCatched("po_trace_backend") && args.GetStringValue("po_trace_backend") == "cpu" &&
         !args.IsCatched("no_trace_prefilter") && !args.IsCatched("trace_prefilter_stats"))
@@ -2961,10 +2972,21 @@ int RunCalculation(int argc, const char* argv[])
             double betaSym = particle->GetSymmetry().beta;
             double gammaSym = particle->GetSymmetry().gamma;
             if(args.IsCatched("verified_rotation")){
-                Particle body=*particle;body.Rotate(0,0,0);std::vector<RotationSymmetry::Face> faces;bool eligible=!body.isAggregated;
-                for(int f=0;f<body.nFacets;++f){RotationSymmetry::Face face;eligible=eligible&&body.facets[f].isVisibleIn&&body.facets[f].isVisibleOut;
-                    for(int v=0;v<body.facets[f].nVertices;++v){const auto& p=body.facets[f].arr[v];face.push_back({{p.cx,p.cy,p.cz}});}faces.push_back(face);}
-                const auto factors=eligible?RotationSymmetry::Detect(faces):std::array<int,2>{{1,1}};betaSym=M_PI/factors[0];gammaSym=2*M_PI/factors[1];
+                Particle body=*particle;
+                body.Rotate(0,0,0);
+                std::vector<RotationSymmetry::Face> faces;
+                std::vector<unsigned char> flags;
+                for(int f=0;f<body.nFacets;++f){
+                    const auto& facet=body.facets[f];
+                    flags.push_back((facet.isVisibleIn?1:0)|(facet.isVisibleOut?2:0));
+                    faces.emplace_back();
+                    for(int v=0;v<facet.nVertices;++v){
+                        const auto& p=facet.arr[v];
+                        faces.back().push_back({{p.cx,p.cy,p.cz}});
+                    }
+                }
+                const auto factors=body.isAggregated?std::array<int,2>{{1,1}}:RotationSymmetry::Detect(faces,flags);
+                betaSym=M_PI/factors[0];gammaSym=2*M_PI/factors[1];
                 cout<<"Verified body rotation factors: "<<factors[0]<<" "<<factors[1]<<endl;
             }
 
