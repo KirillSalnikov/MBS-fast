@@ -149,11 +149,27 @@ void StartPackedPhi(PackedPhi& plan,int depth,const std::vector<double>& x){
     // A cold pilot solves 16 seeds per rule. Sharing solves 15 parents
     // once plus two independent timed seeds per rule. Use only half the
     // nominal rule count as the price ceiling to leave ample headroom.
-    const double limit=plan.compact?.5*plan.ruleCount:1.7;
-    plan.active=diff<=tolerance&&(plan.started||hot<=limit*seconds);
+    double ceiling=(plan.compact?.5*plan.ruleCount:1.7)*seconds;
+    double widestSeconds=0.;
+    if(!plan.started && automaticRowCost && plan.compact && diff<=tolerance
+            && hot>ceiling && phi<plan.parent){
+        // Pricing every standalone rule as P=1 can reject sharing even
+        // though P=64 alone costs almost as much as the entire parent.
+        // Time the largest rule with its two ordinary validation seeds.
+        // They are reused when its turn arrives, even if sharing is off.
+        struct RestoreRule {int& rule;int saved;~RestoreRule(){rule=saved;}} restore{phi,phi};
+        phi=plan.parent;
+        widestSeconds=PlainPhiSeconds(DirectStage(pilot,validation,2,depth,x,false))/8.;
+        const double standalone=(plan.ruleCount-1)*std::min(seconds,widestSeconds)+widestSeconds;
+        // Each rule saves 14 standalone jobs. The shared parent needs
+        // 14 jobs plus its independent comparison. Keep a 20% margin.
+        ceiling=std::max(ceiling,.8*(14./15.)*standalone);
+    }
+    plan.active=diff<=tolerance&&(plan.started||hot<=ceiling);
     Log("phi_shared_gate",std::string("{\"phi\":")+Number(phi)+",\"parent_phi\":"+Number(plan.parent)
         +",\"count_per_seed\":"+Number(pilot)+",\"depth\":"+Number(depth)+",\"theta_rows\":"+Number(x.size())
         +",\"standalone_seconds\":"+Number(seconds)+",\"parent_seconds\":"+Number(hot)
+        +",\"widest_standalone_seconds\":"+Number(widestSeconds)+",\"parent_price_ceiling_seconds\":"+Number(ceiling)
         +",\"max_difference\":"+Number(diff)+",\"limit\":"+Number(tolerance)
         +",\"shared\":"+(plan.active?"true":"false")+",\"production_accuracy_accepted\":false}");
     if(plan.active)plan.started=true;

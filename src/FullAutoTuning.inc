@@ -150,8 +150,12 @@ void TuneResources(const std::vector<double>& x){
     // At N=512, 1024, 2048 a 4096 minimum re-traces the entire prefix at
     // each doubling. Allow a smaller leaf only if the measured overhead,
     // the local angular cache and the observation grid permit it.
-    const bool reusePrefix=nonconvexGeometry&&config.useGpu&&coherent&&!go&&local&&incremental&&
-        QueueEnabled()&&kernel.pipeline&&!args.IsCatched("rosette_joined")&&processingMeasured&&
+    // CPU Fourier jobs also cache angular prefixes, even with one worker
+    // and no GPU prefetch queue. A Fourier cell integrates a full cone.
+    const bool reusableWorker=config.useGpu ? QueueEnabled()&&kernel.pipeline
+        : args.IsCatched("phi_fourier")&&angularCache;
+    const bool reusePrefix=nonconvexGeometry&&reusableWorker&&coherent&&!go&&local&&incremental&&
+        !args.IsCatched("rosette_joined")&&processingMeasured&&
         !theta.empty()&&theta.size()<=FullAutoThetaPilotPlan::compactRows;
     const int lower=std::min(reusePrefix?512:4096,maxCount);
     if(resourcePolicy=="auto"&&!args.IsCatched("fullauto_orientation_block")&&perOrientation>0){

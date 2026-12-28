@@ -2,6 +2,33 @@
 #include "fullauto_phi_prefix_probe.cpp"
 #undef MBS_TEST_IMPORT_PREFIX
 
+static void HollowRowCost(){
+    for (const char* policy:{"auto","peak","rows"}) {
+        ArgPP args;RegisterCliOptions(args);
+        const char* argv[]={"probe","--particle","10","1",".7","48.81407483429",
+                            "--fullauto-phi-cost",policy};
+        const bool automatic=std::string(policy)=="auto";
+        args.Parse(automatic?6:8,argv);
+        RunConfig config;config.useGpu=true;config.wavelengthUm=.532;
+        Engine e(args,config);
+        e.nonconvexGeometry=true;e.kernel.pipeline=true;e.maximumDiameter=54.;
+        for(int i=0;i<=180;++i)e.theta.push_back(i);
+        e.ConfigurePlanning(true);
+        Require(e.automaticRowCost==automatic && e.phiRowCost==(std::string(policy)!="peak"),
+                "wrong hollow-column scoring policy");
+        Require(!e.phiRowCost || !e.phiScoreFloor,"peak score floor used for row cost");
+        if(!automatic)continue;
+        const auto check=[&](){e.ConfigurePlanning(true);Require(!e.phiRowCost,"unsafe row cost default");};
+        e.compatibleHash="old";check();e.compatibleHash.clear();
+        e.local=false;check();e.local=true;
+        e.workQueuePolicy="off";check();e.workQueuePolicy="auto";
+        e.fixedPhi=16;check();e.fixedPhi=0;
+        config.useGpu=false;check();config.useGpu=true;
+        e.maximumDiameter=.1;check();e.maximumDiameter=54.;
+        e.theta.resize(17);check();
+    }
+}
+
 // Use a cheap real prism worker for the matrix, checkpoint and side-product
 // tests. Admission of the expensive GPU rosette is tested separately.
 static void CompactPilot(const std::string& root,const std::string& worker){
@@ -148,6 +175,7 @@ static void PackedRecovery(const std::string& root,const std::string& worker){
 int main(int argc,char** argv){
     try{
         Require(argc==3&&!Exists(argv[1]),"fresh output and native worker required");
+        HollowRowCost();
         CompactPilot(std::string(argv[1])+"_compact",argv[2]);
         PackedRecovery(argv[1],argv[2]);
         std::cout<<"PASS shared azimuth cells, timing isolation, dyadic samples and checkpoint replay\n";

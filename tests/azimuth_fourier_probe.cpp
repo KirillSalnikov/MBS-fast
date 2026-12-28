@@ -59,6 +59,10 @@ int main() {
     stats.ratioInterval[1][11]=.04;
     assert(std::abs(RowMultiplier(stats,false,.02,1.)-5.)<1.e-12);
     assert(std::abs(RowMultiplier(stats,true,.02,1.)-6.5)<1.e-12);
+    assert(PreferFewerSamples(10.1,9.9,2.94,4.69,66.56,66.56));
+    assert(!PreferFewerSamples(10.6,9.9,2.94,4.69,66.56,66.56));
+    assert(!PreferFewerSamples(10.1,9.9,4.60,4.69,66.56,66.56));
+    assert(!PreferFewerSamples(10.1,9.9,2.94,4.69,67.,66.56));
     invalid([&]{RowMultiplier(stats,false,0.,1.);});
     Samples coarse(8,Matrix(2)),fine=coarse;
     assert(NestedRms(coarse,fine)<0.);

@@ -70,6 +70,14 @@ with tempfile.TemporaryDirectory() as tmp:
             # switch between split-beam and mixed-warp cache layouts.
             limited=run(label+'gpu',fixed+['--phi-bandlimit'],gpu=True,**opts)
             compare(label+' CUDA',limited,reference,5.e-5)
+    # Long recurrences with both roots on the unit circle, spanning
+    # equal-sine pairs, near tangencies and the in-place aperture divide.
+    arc=root/'arc.txt'
+    arc.write_text('0\n59.999\n60\n60.001\n80\n89.9\n90\n90.1\n100\n119.999\n120\n120.001\n180\n')
+    arc_flags=['--so3-rule',rule,'--theta-grid-file',arc,'--cutoff-profile','off']
+    reference=run('arc_ref',arc_flags+['--phi-points','1024'],size=200)
+    analytic=run('arc',arc_flags+['--phi-fourier'],size=200)
+    compare('long inward recurrence',analytic,reference)
     if GPU:
         # A ninth vertex used to change the evaluator for the shadow of
         # every beam in the packet, even when the new integrator was off.

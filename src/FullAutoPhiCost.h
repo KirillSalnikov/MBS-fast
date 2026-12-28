@@ -7,6 +7,18 @@
 
 namespace FullAutoPhiCost {
 
+// Timings for two standalone validation seeds fluctuate on a shared GPU.
+// In a narrow band around the *lowest* predicted cost, prefer a material
+// reduction of row samples if the peak prediction is no worse. Bounding
+// from the minimum prevents a series of adjacent ties from drifting up.
+inline bool PreferFewerSamples(double cost, double minimumCost,
+                               double rows, double previousRows,
+                               double peak, double previousPeak)
+{
+    return cost<=1.05*minimumCost && rows*1.05<previousRows
+           && peak<=(1.+1.e-6)*previousPeak;
+}
+
 // Each theta row has a separate orientation budget. Price the mean of
 // their required work, including rows which already hit the minimum.
 // The convergence tests still use the maximum over all rows and elements.

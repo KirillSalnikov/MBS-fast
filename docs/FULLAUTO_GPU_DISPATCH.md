@@ -77,6 +77,17 @@ extra row as a passed convergence check or increases the statistical budget
 because it is cheap to obtain. The event `trace_row_reuse` records this work.
 Use `--fullauto-work-queue off` to disable queuing and this extension.
 
+For automatic row pricing on a hollow column, a one-point azimuth rule
+can be a poor estimate of the cost of the other rules. If the first
+timing gate would reject the shared parent, the controller times the
+widest rule on the same two independent validation seeds as usual. These
+two results can be reused during calibration. For $K$ candidates, the
+additional price ceiling is $0.8(14/15)[(K-1)\min(t_1,t_K)+t_K]$,
+where the two times are per seed, excluding control setup. Sharing saves
+14 standalone jobs per candidate and requires 15 parent jobs. Every
+subrule must still pass the matrix and ratio comparisons. The
+`phi_shared_gate` events include both timings and the resulting ceiling.
+
 ### Optional scheduling for already requested groups
 
 For local coherent CUDA runs on nonconvex bodies, set

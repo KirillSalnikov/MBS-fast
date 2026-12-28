@@ -9,7 +9,17 @@ uses the same FullAuto controls. For a reusable operator on a homogeneous
 faceted particle see [T-matrix mode](MANUAL.md#t-matrix-mode).
 
 For coherent PO, `--fullauto-phi-cost rows` prices local per-theta work
-when ranking discrete azimuth rules. To integrate the complete azimuth
+when ranking discrete azimuth rules. On new CUDA runs with a type 10 hollow
+column, an incremental angular cache, local sampling and a pipelined work
+queue, this is the default for 66–512 directions meeting the half-grid
+phase criterion below. The calibration records `phi_cost_source` as
+`automatic_hollow_column`. Fixed azimuth counts, explicit `--fullauto-phi-cost peak`
+or `rows`, custom adaptive grids, window refinement, explicit theta audits
+and compatible resumes retain their own policies. For automatic row pricing,
+rules within 5% of the lowest projected time can win if they lower predicted
+sample counts by a factor above 1.05 without increasing peak work. Explicit
+`rows` selects the lowest projected row cost without this tie break.
+To integrate the complete azimuth
 at each incident direction, use `--phi-fourier` on CPU or the numerically
 sampled `--phi-bandlimit` on CUDA. These are mutually exclusive.
 See the [azimuth guide](AZIMUTH_FOURIER_RU.md) for formulas and tests.

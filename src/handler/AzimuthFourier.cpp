@@ -229,6 +229,36 @@ struct Harmonics {
     // No evaluation at a pole and no dense tridiagonal matrix are needed.
     template<class Input, class Output>
     MBS_FOURIER_INLINE static inline void divide(const First &p, int n, Z *scratch, const Input& read, const Output& save) {
+        const V r2=p.radius2();
+        bool onCircle=n>0;
+        for(int l=0;l<lanes;++l)
+            if(!(p.a[l]*p.a[l] < (1.-1.e-6)*r2[l])) onCircle=false;
+        if (onCircle) {
+            // p = A*z + a + conj(A)/z, A=(x-i*y)/2, z=exp(i*phi).
+            // Separate simple roots on the unit circle allow both Fourier
+            // recurrences to advance inwards. With w=A/|A| this gives
+            // g[m+1] = w*((f[m]-a*g[m])/|A| - w*g[m-1]).
+            // Both starting tails are negligible. Read before writing:
+            // the final aperture division can alias its own input.
+            V invR;
+            for (int l=0;l<lanes;++l) invR[l]=2./std::sqrt(r2[l]);
+            const Z w=Z(p.x,-p.y)*(invR*V(.5));
+            const Z conjugate(w.re,-w.im);
+            const V a=p.a*invR;
+            Z left,right,prevL,prevR;
+            for(int m=-n;m<0;++m) {
+                const Z l=read(m)*invR-left*a-prevL;
+                const Z r=read(-m)*invR-right*a-prevR;
+                save(m,left);
+                save(-m,right);
+                prevL=w*left;
+                prevR=conjugate*right;
+                left=w*l;
+                right=conjugate*r;
+            }
+            save(0,(left+right)*V(.5));
+            return;
+        }
         Z inv, gain;
         bool regular=true;
         for (int l=0;l<lanes;++l) {

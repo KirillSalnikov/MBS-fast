@@ -79,7 +79,10 @@ azimuth. [Derivation, examples and validation](docs/AZIMUTH_FOURIER_RU.md).
 
 For a **hollow column** (`--particle 10`), FullAuto tests the oriented faces
 and their visibility before using rotational symmetry. CUDA workers keep
-short ray trees on the CPU and use the GPU for diffraction. For a comparison
+short ray trees on the CPU and use the GPU for diffraction. On rapidly
+varying grids with local sampling, CUDA can select `--fullauto-phi-cost rows`
+automatically. Use `--fullauto-phi-cost peak` to rank by the worst angle.
+For a comparison
 of two reflection depths on identical orientations, use
 [`--paired-depth`](docs/FULLAUTO.md#depth-and-cutoff-differences).
 

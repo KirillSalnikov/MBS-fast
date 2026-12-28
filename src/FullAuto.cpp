@@ -1213,7 +1213,7 @@ struct Engine {
     std::string controlPolicy="auto";int thetaAuditCount=0;
     bool extendCutoffChild=false,reuseCutoffDepth=false,shareMiddleDepth=false;
     bool phiScoreFloor=false,unknownRoundFeedback=false,pricedSubround=false;
-    bool phiRowCost=false;
+    bool phiRowCost=false,automaticRowCost=false;
     bool costedInterpolationKnots=false,packColumnSuffix=false;
 
     static bool PlanningOption(const char* name,bool fallback){
@@ -1231,7 +1231,18 @@ struct Engine {
         extendCutoffChild=PlanningOption("MBS_FULLAUTO_EMBEDDED_PREFIX_GROWTH",defaults)&&coherent&&!go&&incremental&&angularCache;
         reuseCutoffDepth=PlanningOption("MBS_FULLAUTO_CUTOFF_DEPTH_WINDOWS",defaults)&&extendCutoffChild&&depthSharing;
         shareMiddleDepth=PlanningOption("MBS_FULLAUTO_SHARE_MIDDLE_DEPTH",defaults)&&reuseCutoffDepth;
-        phiRowCost=args.IsCatched("fullauto_phi_cost") && args.GetStringValue("fullauto_phi_cost")=="rows";
+        // A pole can give exactly the same maximum interval for several
+        // azimuth rules. Price the *other* rows as well on dense hollow
+        // column grids, where the queue can sample each row separately.
+        // Keep old/compatible resume policies and explicit choices intact.
+        automaticRowCost=defaults && compatibleHash.empty() && config.useGpu && coherent && !go
+            && !fixedPhi && !args.IsCatched("fullauto_phi_cost") && local && incremental
+            && angularCache && QueueEnabled() && kernel.pipeline && nonconvexGeometry
+            && args.IsCatched("p") && args.GetIntValue("p")==10 && !config.adaptive.loadedFromFile
+            && !refinementWindow && !args.IsCatched("fullauto_theta_audit")
+            && FullAutoThetaPilotPlan::PreferDirect(theta,33,maximumDiameter,config.wavelengthUm);
+        phiRowCost=automaticRowCost || (args.IsCatched("fullauto_phi_cost")
+            && args.GetStringValue("fullauto_phi_cost")=="rows");
         // The peak-error lower bound is not a bound for the mean row cost.
         phiScoreFloor=PlanningOption("MBS_FULLAUTO_PHI_SCORE_FLOOR",defaults)&&coherent&&!go&&!fixedPhi&&!phiRowCost;
         unknownRoundFeedback=PlanningOption("MBS_FULLAUTO_UNKNOWN_ROUND_FEEDBACK",defaults);
@@ -1326,7 +1337,9 @@ struct Engine {
     std::string PhiIntegrationFields() const {
         if(args.IsCatched("phi_fourier"))return R"(,"azimuth_integration":"fourier_parseval","phi_is_output_cell":true)";
         if(args.IsCatched("phi_bandlimit"))return R"(,"azimuth_integration":"bessel_bandlimit","phi_is_output_cell":true)";
+        if(automaticRowCost)return R"(,"phi_cost":"rows","phi_cost_source":"automatic_hollow_column")";
         if(phiRowCost)return R"(,"phi_cost":"rows")";
+        if(args.IsCatched("fullauto_phi_cost"))return R"(,"phi_cost":"peak")";
         return "";
     }
     std::string Parameters(const std::string& state)const{
@@ -3428,6 +3441,7 @@ struct Engine {
         if(config.useGpu&&!working&&!startupKernel)CalibrateKernel(x);
         if(kernelOnly){Log("startup_kernel_only","{\"phi\":"+Number(phi)+",\"full_phi_search_deferred\":true}");return;}
         double best=std::numeric_limits<double>::max();bool bestResolved=false;int chosen=4;std::vector<std::array<double,2>> selected;
+        double minimumResolved=best,selectedRows=0.,selectedPeak=0.;
         std::vector<std::array<Mueller,2>> selectedPolar;std::vector<int> phiCandidates;
         for(int p:{1,2,4,8,16,32,64})if(p>=minPhi&&p<=maxPhi)phiCandidates.push_back(p);
         if(working&&!fixedPhi){
@@ -3596,6 +3610,12 @@ struct Engine {
             // times. Do not make the first cold phi/kernel candidate lose
             // solely because it prepared authoritative analytic rows.
             const double score=seconds*multiplier+setup;
+            if(candidateResolved)minimumResolved=std::min(minimumResolved,score);
+            const bool fewerSamples=automaticRowCost && candidateResolved && bestResolved && score>=best
+                && FullAutoPhiCost::PreferFewerSamples(score,minimumResolved,pointwiseMultiplier,
+                                                       selectedRows,peakMultiplier,selectedPeak);
+            if(automaticRowCost)
+                costDetails+=",\"timing_tie_fewer_samples\":"+std::string(fewerSamples?"true":"false");
             const std::string angularDetails=costDetails+",\"angular_pilot_finite\":"+std::string(angularCost.finite?"true":"false")
                 +",\"angular_max_noise95_scaled_M11\":"+Number(angularCostEnabled?angularCost.maximumNoise95:0.)
                 +",\"angular_worst_element\":"+Number(angularCost.worstElement)
@@ -3625,7 +3645,10 @@ struct Engine {
                 <<",\"angular_noise_allowance_ratio\":"<<Number(angularCostEnabled?angularCost.maximumRatio:0.)
                 <<",\"pointwise_multiplier\":"<<Number(pointwiseMultiplier)<<",\"angular_multiplier\":"<<Number(angularMultiplier)
                 <<",\"candidate_resolved\":"<<(candidateResolved?"true":"false")<<angularDetails<<",\"angular_extra_optical_jobs\":0}";first=false;
-            if((candidateResolved&&!bestResolved)||(candidateResolved==bestResolved&&score<best)){best=score;bestResolved=candidateResolved;chosen=phi;selected=fitted;selectedPolar=fittedPolar;}
+            if((candidateResolved&&!bestResolved)||(candidateResolved==bestResolved&&score<best)||fewerSamples){
+                best=score;bestResolved=candidateResolved;chosen=phi;selected=fitted;selectedPolar=fittedPolar;
+                selectedRows=pointwiseMultiplier;selectedPeak=peakMultiplier;
+            }
             break;
             }
         }
