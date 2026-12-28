@@ -226,27 +226,6 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         if(!next.profiled||!rest.profiled||(splitSeconds>(1+overheadLimit)*fullSeconds&&!latencyPriority)){preservedSharing=true;break;}
         selected=candidate;active=nextActive;forecast=next;
     }
-    // A wide, shared packet can hide a cheap leading stencil: the first
-    // proportional split still contains a second, much more expensive row.
-    // Price the leading complete cohort before committing hours of work.
-    bool latencySplit=false;
-    if(e.local&&e.coherent&&!e.go&&original.profiled&&forecast.profiled&&
-            forecast.seconds>4*budget&&active>1&&e.executionRound<e.roundLimit-2){
-        Budgets leading=current,rest=step;
-        for(size_t id:rank.front().second)for(size_t l=0;l<current.size();++l){
-            leading[l][id]=step[l][id];
-            rest[l][id]=current[l][id];
-        }
-        const auto first=estimate(leading);
-        if(first.profiled&&first.seconds<.9*forecast.seconds&&leading!=current){
-            const auto other=estimate(rest);
-            if(other.profiled&&first.seconds+other.seconds<=1.35*fullSeconds){
-                selected.swap(leading);active=1;forecast=first;latencySplit=true;
-                partitionOverhead=std::max(0.,(first.seconds+other.seconds)/fullSeconds-1);
-                preservedSharing=false;
-            }
-        }
-    }
     Budgets packingStep=step;
     bool boundedPrefixStep=false;size_t prefixStepForecasts=0,sharingForecasts=0,sharingCohorts=0;
     size_t batchForecasts=0,batchCohorts=0;
@@ -495,7 +474,7 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         }
     }
     sharingDecisions<<']';
-    const bool accepted=selected!=current&&(original.profiled
+    bool accepted=selected!=current&&(original.profiled
         ?forecast.profiled&&forecast.seconds<original.seconds:selected!=wanted);
     if(accepted&&partitionPackingRows&&!boundedPrefixStep&&fullSeconds>0)
         partitionOverhead=std::max(0.,partitionAfterPacking/fullSeconds-1);
@@ -622,6 +601,43 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         if(column.shortened)boundedPrefixStep=true;
         active+=fill.rows+outputFill.cohorts+middle.rows+correction.cohorts+suffix.rows.size()+column.rows.size();
     }
+    // Enforce the forecast cap *after* trace packing for convex coherent
+    // PO. A complete first dyadic step can itself exceed it. In that case
+    // only add rows which cost no more than that indivisible step.
+    bool latencySplit=false;
+    double minimumStepSeconds=-1.;
+    const auto scheduled=accepted?forecast:original;
+    if(e.local&&e.coherent&&!e.nonconvexGeometry&&!e.go&&e.config.useGpu&&
+            !separatePhi&&RoundPhysicalGpus(e)==1&&original.profiled&&scheduled.profiled&&
+            scheduled.seconds>budget&&!rank.empty()&&e.executionRound<e.roundLimit-2){
+        auto prefix=[&](size_t n){
+            Budgets result=current;
+            for(size_t k=0;k<n;++k)for(size_t id:rank[k].second)
+                for(size_t l=0;l<current.size();++l)
+                    result[l][id]=std::min(step[l][id],Doubled(e,current[l][id]));
+            return result;
+        };
+        auto best=prefix(1);
+        auto price=estimate(best);
+        if(price.profiled&&best!=current&&std::isfinite(price.seconds)){
+            minimumStepSeconds=price.seconds;
+            const double cap=std::max(budget,minimumStepSeconds);
+            size_t lo=1,hi=rank.size()+1;
+            while(lo+1<hi){
+                const size_t mid=lo+(hi-lo)/2;
+                auto trial=prefix(mid);
+                const auto cost=estimate(trial);
+                if(cost.profiled&&cost.seconds<=cap){
+                    lo=mid;best.swap(trial);price=cost;
+                }else hi=mid;
+            }
+            if(price.seconds<scheduled.seconds){
+                selected.swap(best);forecast=price;active=lo;
+                accepted=latencySplit=boundedPrefixStep=true;
+                preservedSharing=false;
+            }
+        }
+    }
     if(accepted)proposed=selected;
     size_t growing=0;for(size_t id:ids){bool grows=false;for(size_t l=0;l<current.size();++l)grows=grows||proposed[l][id]>current[l][id];growing+=grows;}
     if(!timedRows.empty()&&growing==timedRows.size()){
@@ -635,6 +651,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
     }
     e.Record(e.root+"/round_work_limit.json","{\"policy\":\"complete eight-seed prefix and output/residual cohort scheduling v24\",\"applied\":"+std::string(accepted?"true":"false")
         +",\"decision_after_round\":"+Number(e.executionRound)+",\"observed_previous_seconds_per_row\":"+Number(measuredSecondsPerRow)+",\"priced_subround_probes\":"+Number(pricedProbes)+",\"priced_cohort_admissions\":"+Number(pricedAdmissions)+",\"empirical_cohort_limit\":"+Number(empiricalLimit)+",\"timed_cohorts_backfilled\":"+Number(backfilled)
+        +",\"minimum_step_worker_seconds\":"+(minimumStepSeconds<0?"null":Number(minimumStepSeconds))
+        +",\"minimum_step_exceeds_budget\":"+(minimumStepSeconds>budget?"true":"false")
         +",\"leading_cohort_split\":"+((accepted&&latencySplit)?"true":"false")
         +",\"within_forecast_budget\":"+((accepted?forecast.profiled:original.profiled)?((accepted?forecast.seconds:original.seconds)<=budget?"true":"false"):"null")
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
