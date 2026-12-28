@@ -38,6 +38,8 @@ DEPS := $(OBJECTS:.o=.d)
 
 all: $(TARGET)
 
+include $(ROOT)/scripts/build_version.mk
+
 debug:
 	$(MAKE) TARGET=bin/mbs_po_mpi_debug OBJDIR=build/debug/obj \
 		CXXFLAGS="$(CXXFLAGS) -DMBS_DEBUG_HELP" all

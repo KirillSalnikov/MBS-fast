@@ -136,6 +136,8 @@ GPU_QUATERNION_PROBE = bin/gpu_quaternion_rotation_probe
 
 all: $(TARGET)
 
+include scripts/build_version.mk
+
 ifeq ($(USE_CUDA),1)
 cuda_check:
 	@$(NVCC) --version >/dev/null 2>&1 || { \
