@@ -8,6 +8,7 @@
 #include <exception>
 #include "FullAuto.h"
 #include "FullAutoPhiCost.h"
+#include "math/HollowHaar.h"
 #include "AnalyticFacetAverage.h"
 #include "TraceCachePolicy.h"
 #include "FullAutoPhiTileMemory.h"
@@ -1527,6 +1528,11 @@ struct Engine {
         // same scalar function. F + b*(E[C]-C) is valid for both a coherent
         // field intensity and an incoherent per-beam Mueller sum. No coherent
         // cross term is inserted into the target; fit b on separate seeds.
+        // A tight facet-mean budget on this geometry often exhausts all
+        // candidates. Avoid this setup at 1% and tighter. An explicit
+        // request for facet controls still takes precedence.
+        if(!config.hollowFocus.empty() && controlPolicy=="auto" && eps<=.01)
+            controlPolicy="off";
         controls=!go&&controlPolicy!="off"&&config.refractiveReal>=1.;
         Require(controlPolicy!="on"||controls,"analytic facet controls require refractive REAL>=1");
         if(go){angularCache=false;pilot=0;kernelCount=0;thetaAuditCount=0;minimum=0;startTheta=0;controlPolicy="off";resourcePolicy="off";rotationPolicy="off";cutoffPolicy="off";
@@ -1777,6 +1783,10 @@ struct Engine {
             }
             if(drop.count(spec.key)||spec.key.compare(0,9,"fullauto_")==0)continue;
             base.push_back("--"+spec.canonical);for(unsigned i=0;i<args.GetArgNumber(spec.key);++i)base.push_back(args.GetStringValue(spec.key,i));}
+        if(!config.hollowFocus.empty()){
+            base.push_back("--haar-focus");base.push_back(config.hollowFocus);
+            fingerprint<<"hollow_haar_v1="<<config.hollowFocus<<'\n';
+        }
         // File headers can declare an unverified fundamental domain. Use
         // the full Haar measure for arbitrary files unless explicitly set.
         if(!args.IsCatched("sym")){base.push_back("--symmetry");base.push_back("1");base.push_back("1");fingerprint<<"verified_orientation_domain=full_SO3_initial\n";}
@@ -1894,7 +1904,12 @@ struct Engine {
             <<",\"analytic_mean_budget\":"<<(controls?eps/64:0)<<",\"max_estimated_analytic_mean_error_scaled_M11\":"<<lastAnalyticError
             <<",\"execution_budget\":"<<((resourcePolicy=="auto"||config.useGpu)?eps/1024:0)<<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
             <<",\"rotation_beta_factor\":"<<rotationBeta<<",\"rotation_gamma_factor\":"<<rotationGamma<<",\"rotation_budget\":"<<((rotationBeta>1||rotationGamma>1)?eps/256:0)
-            <<",\"cutoff_estimator\":"<<Quoted(balancedCorrection?CutoffEstimator():"direct")<<",\"cutoff_correction_fraction\":"<<(balancedCorrection?.125:0)<<",\"cutoff_off_correction_nominal_fraction\":"<<(balancedCorrection?(StagedCutoff()?1./64:.125):0)<<",\"cutoff_correction_minimum_count\":64"<<",\"selected_cutoff\":"<<Quoted(selectedCutoff)<<",\"cutoff_budget\":"<<(selectedCutoff!="requested"&&selectedCutoff!="off"?eps/8:0)<<",\"max_cutoff_residual95\":"<<cutoffError
+            <<(config.hollowFocus.empty() ? "" : ",\"hollow_sampling_rule\":" +
+                Quoted(!mirror || rotationBeta!=2 || rotationGamma!=6 ? "ordinary-haar" :
+                       HollowHaar::isLattice(config.hollowFocus) ? "lattice" : "sobol"))
+            <<",\"cutoff_estimator\":"<<Quoted(balancedCorrection?CutoffEstimator():"direct")<<",\"cutoff_correction_fraction\":"<<(balancedCorrection?.125:0)<<",\"cutoff_off_correction_nominal_fraction\":"<<(balancedCorrection?(StagedCutoff()?1./64:.125):0)
+            <<",\"cutoff_correction_minimum_count\":"<<CorrectionMinimum()
+            <<",\"selected_cutoff\":"<<Quoted(selectedCutoff)<<",\"cutoff_budget\":"<<(selectedCutoff!="requested"&&selectedCutoff!="off"?eps/8:0)<<",\"max_cutoff_residual95\":"<<cutoffError
             <<PhiIntegrationFields()<<angularSamplingStatus<<",\"coherent\":"<<(coherent?"true":"false")<<",\"fixed_phi\":"<<fixedPhi<<",\"scope\":\"eight-seed pointwise intervals; interpolation guards on requested grid; mirror paired pilot when enabled; current target physics; final audit policy is reported separately; no global simultaneous confidence claim\"}\n";
         Record(root+"/fullauto_status.json",s.str());
         if(status=="converged")Record(root+"/final_parameters.json",Parameters(s.str()));
@@ -2245,7 +2260,8 @@ struct Engine {
             // its existing cache key, including on recovery of an older run.
             if(weighted&&SaveLevelHalf(j,command)){
                 command.push_back("--orientation-prefix-output");
-                command.push_back(Number(j.count/2));
+                command.push_back(j.count==512 && j.depth==4 && HollowHalfEnabled(4) ?
+                                  "128,256" : Number(j.count/2));
             }
             command.push_back("--output");command.push_back(j.folder+"/result");commands[s]=command;result[s]=j;todo.push_back(s);
         }
@@ -2591,6 +2607,12 @@ struct Engine {
             if (width<=2) continue;
             auto& plan=plans[depths[l]];
             plan.width=std::min(size_t(maxTheta),width);
+            if(!config.hollowFocus.empty()) {
+                // At a short phi rule filling additional active rows avoids
+                // re-tracing many intervals. Wide rules are GPU-bound.
+                const int cap=phi<=16?181:(phi<=32?64:16);
+                plan.width=size_t(std::min(maxTheta,cap));
+            }
             // Only the active stencil is eligible. Rows outside it may
             // still be subject to interpolation or an independent audit.
             plan.demand.assign(theta.size(),0);
@@ -2753,7 +2775,7 @@ struct Engine {
             job.folder=root+"/jobs/q"+job.identity;job.data=job.folder+"/result/result.dat";job.summary=job.folder+"/result/result_analytic_facets.tsv";Directory(job.folder+"/result");
             if(!Exists(job.folder+"/complete.txt")){DerivedFileBatch outputFiles(job.folder,PrepareDerivedPublication(),false);WriteMatrix(job.data,x,job.matrix);if(controls){std::ostringstream summary;summary<<std::setprecision(17)<<"theta_deg\traw_M11\treflection_mean\tshadow_mean\tsampled_reflection\tsampled_shadow\tresidual_mean\thybrid_M11\trefinement\tsetup_seconds\treflection_weight\tshadow_weight\n";
                     for(size_t r=0;r<x.size();++r){const auto& c=job.controls[r];const auto& b=coefficients[r];summary<<x[r];for(double v:c)summary<<'\t'<<v;summary<<'\t'<<c[0]-b[0]*c[3]-b[1]*c[4]<<'\t'<<job.matrix[r][0]<<'\t'<<job.controlRefinement<<'\t'<<job.controlSetup<<'\t'<<b[0]<<'\t'<<b[1]<<'\n';}Atomic(job.summary,summary.str());}
-                Atomic(job.folder+"/command.args",Replay(job,x));Atomic(job.folder+"/stdout.log","Exact paired Sobol-prefix assembly.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");Atomic(job.folder+"/angular_sources.tsv",dependencies.str());
+                Atomic(job.folder+"/command.args",Replay(job,x));Atomic(job.folder+"/stdout.log","Exact paired orientation-prefix assembly.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");Atomic(job.folder+"/angular_sources.tsv",dependencies.str());
                 PublishDerivedComplete(job,job.identity+" "+Number(job.seconds)+" "+FileHash(job.data)+" "+(controls?FileHash(job.summary):"none")+" "+Hash(dependencies.str())+"\n",outputFiles);}
             std::set<std::string> visited;ValidateStoredJob(job.folder,visited);job.matrix.clear();job.controls.clear();job.angles.clear();job=Load(job);CacheJob(job);result[s]=job;
         }return result;
@@ -2984,7 +3006,7 @@ struct Engine {
             if(controls){command.push_back("--analytic-mean-threads");command.push_back(Number(analyticMeanThreads));command.push_back("--analytic-facet-average");command.push_back("--analytic-shadow-control");command.push_back(args.IsCatched("analytic_shadow_control")?args.GetStringValue("analytic_shadow_control"):"circular");command.push_back("--analytic-mean-cache");command.push_back(MeanCache("shared"));command.push_back("--analytic-mean-reference-grid");command.push_back(MeanReferenceGrid());}
             if(!wf.empty()){command.push_back("--analytic-control-weights");command.push_back(wf);}command.push_back("--output");command.push_back(j.folder+"/result");
             std::string recipe=exe+"\n";for(const auto& v:command)recipe+=v+"\n";Atomic(j.folder+"/command.args",recipe);
-            Atomic(j.folder+"/stdout.log","Controller exact Sobol-prefix assembly; command.args is a full-prefix replay recipe.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
+            Atomic(j.folder+"/stdout.log","Controller exact orientation-prefix assembly. command.args is a full-prefix replay recipe.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
             std::string provenance;
             if(prepared){std::ostringstream text;
                 for(const auto& source:prepared->references[s])
@@ -3263,7 +3285,7 @@ struct Engine {
         const std::string key=MirrorVerificationKey(x);
         if(verifiedMirrorGrids.count(key))return true;
         const int n=std::min(pilot,256);double worst=0,mirrorSeconds=0,pairedSeconds=0;std::ostringstream records;bool first=true;
-        std::vector<int> depths;for(int d:{std::max(1,target-4),std::max(1,target-2),target})if(depths.empty()||depths.back()!=d)depths.push_back(d);
+        const auto depths=EstimatorDepths();
         auto finalPairs=Stage(n,mirrorValidation,8,target,x,true,true);Matrix reference=Mean(Data(finalPairs));
         bool positive=true;for(const auto& row:reference)positive=positive&&row[0]>0;
         if(!positive){Record(root+"/mirror_verification.json","{\"mode\":\"audit\",\"numerical_pilot_performed\":true,\"enabled\":false,\"geometry_verified\":true,\"paired_verified\":false,\"reason\":\"nonpositive corrected mirror pilot M11; full gamma selected\"}\n");
@@ -3442,6 +3464,8 @@ struct Engine {
         if(kernelOnly){Log("startup_kernel_only","{\"phi\":"+Number(phi)+",\"full_phi_search_deferred\":true}");return;}
         double best=std::numeric_limits<double>::max();bool bestResolved=false;int chosen=4;std::vector<std::array<double,2>> selected;
         double minimumResolved=best,selectedRows=0.,selectedPeak=0.;
+        const bool priceTrace=automaticRowCost && !config.hollowFocus.empty();
+        double tracePerSample=0.;
         std::vector<std::array<Mueller,2>> selectedPolar;std::vector<int> phiCandidates;
         for(int p:{1,2,4,8,16,32,64})if(p>=minPhi&&p<=maxPhi)phiCandidates.push_back(p);
         if(working&&!fixedPhi){
@@ -3609,7 +3633,30 @@ struct Engine {
             // Cache construction/lock waiting happens once, not N/pilot
             // times. Do not make the first cold phi/kernel candidate lose
             // solely because it prepared authoritative analytic rows.
-            const double score=seconds*multiplier+setup;
+            if(priceTrace && tracePerSample==0. && !reusedRaw && !prepared && valid.size()==8){
+                // A shared-phi pilot includes two standalone jobs. The
+                // other six came from a common parent with a different
+                // cost. Keep one measurement across candidate phi rules.
+                const size_t direct=packedPhi.active?2:valid.size();
+                double trace=0.;
+                for(size_t i=0;i<direct;++i) {
+                    if(valid[i].assembled || valid[i].count!=calibrationCount ||
+                       !(valid[i].traceSeconds>0.)||!std::isfinite(valid[i].traceSeconds)) {
+                        trace=0.;break;
+                    }
+                    trace+=valid[i].traceSeconds;
+                }
+                tracePerSample=trace/(direct*calibrationCount);
+            }
+            const double trace=8.*tracePerSample*calibrationCount;
+            const double longest=priceTrace ? FullAutoPhiCost::TraceMultiplier(peakMultiplier,
+                minimumMultiplier,double(maxCount)/calibrationCount) : peakMultiplier;
+            const double score=FullAutoPhiCost::TraceAwareSeconds(seconds,multiplier,longest,trace)+setup;
+            if(priceTrace)
+                costDetails+=",\"standalone_trace_seconds\":"+Number(trace)
+                    +",\"longest_prefix_multiplier\":"+Number(longest)
+                    +",\"extra_trace_seconds\":"+Number(score-setup-seconds*multiplier)
+                    +",\"mean_row_seconds\":"+Number(seconds*multiplier);
             if(candidateResolved)minimumResolved=std::min(minimumResolved,score);
             const bool fewerSamples=automaticRowCost && candidateResolved && bestResolved && score>=best
                 && FullAutoPhiCost::PreferFewerSamples(score,minimumResolved,pointwiseMultiplier,
@@ -3659,7 +3706,7 @@ struct Engine {
         for(size_t r=0;r<x.size();++r){polar<<x[r];for(int j=0;j<16;++j)polar<<' '<<(j?selectedPolar[r][0][j]:selected[r][0])<<' '<<(j?selectedPolar[r][1][j]:selected[r][1]);polar<<'\n';}
         Record(root+"/polarization_weights.tsv",polar.str());const std::string weightPath=WriteWeights(x);
         std::ostringstream c;c<<"{\"selected_phi\":"<<phi<<PhiIntegrationFields()<<",\"block\":"<<kernel.block<<",\"pipeline\":"<<(kernel.pipeline?"true":"false")<<",\"warp\":"<<Quoted(kernel.warp)<<",\"pilot_count\":"<<(solePlainPhi?0:pilot)<<",\"score\":"<<(solePlainPhi?"null":Number(best))<<",\"weights\":"<<Quoted(weightPath)<<",\"phi_candidates\":"<<candidatesJson.str()
-          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"single_phi_without_controls\":"<<(solePlainPhi?"true":"false")<<",\"score_model\":"<<Quoted(solePlainPhi?"single allowed phi; no fit or ranking":phiRowCost?"mean of per-row pilot work with minimum production count":!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
+          <<",\"selection_resolved\":"<<(bestResolved?"true":"false")<<",\"single_phi_without_controls\":"<<(solePlainPhi?"true":"false")<<",\"score_model\":"<<Quoted(solePlainPhi?"single allowed phi; no fit or ranking":priceTrace?"mean row work plus trace for remaining prefix doublings":phiRowCost?"mean of per-row pilot work with minimum production count":!go&&!coherent&&local?"bounded pointwise and angular-noise pilot; finite scheduling proxy for unresolved candidates":"bounded ratio pilot; raw-matrix proxy only if all candidates unresolved")<<",\"calibration_depth\":"<<depth<<",\"calibration_theta\":"<<x.size()<<",\"working_grid_recheck\":"<<(working?"true":"false")<<",\"score_includes_ratios\":"<<(ratios?"true":"false")<<",\"polarization_controls\":"<<(polarControls?"true":"false")
           <<",\"control_training_required\":"<<(controls?"true":"false")<<",\"training_scrambles_per_phi\":"<<(controls?8:0)
           <<",\"validation_scrambles_per_phi\":"<<(solePlainPhi?0:8)<<",\"independent_training_validation\":"<<(solePlainPhi?"false":"true")<<",\"mirror_gamma\":"<<(mirror?"true":"false")<<",\"mirror_policy\":"<<Quoted(mirrorPolicy)<<"}";
         Record(root+"/calibration.json",c.str());

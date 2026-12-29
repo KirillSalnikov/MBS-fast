@@ -24,6 +24,15 @@ template<class Fn> void invalid(Fn fn) {
 
 int main() {
     using namespace FullAutoPhiCost;
+    assert(TraceAwareSeconds(2.,3.,15.,0.)==6.);
+    assert(TraceMultiplier(1.5,2.,64.)==2.);
+    assert(TraceMultiplier(13.13,2.,64.)==16.);
+    assert(TraceMultiplier(17.86,2.,64.)==32.);
+    assert(TraceMultiplier(24.,2.,64.)==32.);
+    assert(TraceMultiplier(100.,2.,64.)==64.);
+    assert(TraceAwareSeconds(2.,3.,15.,.25)==9.);
+    assert(TraceAwareSeconds(2.,3.,15.,1.)==18.);
+    assert(TraceAwareSeconds(2.,3.,3.,1.)==6.);
     using namespace FullAuto;
     using AzimuthFourier::ProductNodes;
     using AzimuthFourier::HarmonicOrder;

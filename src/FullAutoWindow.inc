@@ -92,8 +92,7 @@ void PrepareRefinementWindow(Engine& e){
     const auto checkpointHash=FileHash(parent+"/adaptive_checkpoint.tsv");
     const auto tuningHash=FileHash(parent+"/execution_tuning.tsv");
     e.target=RefinementSelectedDepth(e);Require(e.RestoreTuning(),"parent execution tuning is missing");
-    std::vector<int> depths;for(int depth:{std::max(1,e.target-4),std::max(1,e.target-2),e.target})
-        if(depths.empty()||depths.back()!=depth)depths.push_back(depth);
+    const auto depths=e.EstimatorDepths();
     AdaptiveState original;original.counts=Budgets(depths.size(),std::vector<int>(parentTheta.size(),e.minimum));
     original.counts[0].assign(parentTheta.size(),e.initial);original.previous=Matrix(parentTheta.size());
     original.valid.assign(parentTheta.size(),false);original.coarse.assign(parentTheta.size(),false);

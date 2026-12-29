@@ -18,7 +18,8 @@ def main():
     dest = root/'calculation'
     command = [str(args.binary.resolve()), '--method', 'po', '--backend', 'cpu',
         '--particle', '1', '.2', '.1', '--ri', '1.3116', '0', '--wavelength-um', '1',
-        '--max-reflections', '2', '--threads', '1', '--fullauto', '.03',
+        # This recovery fixture checks individual durable jobs and receipts.
+        '--max-reflections', '2', '--threads', '1', '--fullauto', '.03', '--fullauto-storage', 'legacy',
         '--fullauto-resources', 'off', '--fullauto-cutoffs', 'off', '--cutoff-profile', 'off',
         '--symmetry', '1', '1', '--fullauto-mirror', 'off', '--phi-points', '4',
         '--fullauto-workers', 'persistent', '--fullauto-cpu-workers', '2',
@@ -45,6 +46,7 @@ def main():
     assert row['status'] == 'partial_angular_integral' and row['Cext'] == row['Csca']
     assert float(row['Cabs']) == 0 and row['full_angular_coverage'] == '0'
     marker = {p: p.read_bytes() for p in (dest/'jobs').glob('*/complete.txt')}
+    assert marker, "expected durable worker receipts for the backfill test"
     saved = summary.read_bytes()
     before = starts()
     run('resume')
@@ -89,7 +91,7 @@ def main():
                   summary_corruption_rejected=True)
     # GO must persist full-sphere finite-bin mass plus both integrated poles.
     dest = root/'go_calculation'
-    command = [str(args.binary.resolve()), '--method', 'go', '--backend', 'cpu',
+    command = [str(args.binary.resolve()), '--method', 'go', '--backend', 'cpu', '--checkpoint',
         '--particle', '1', '.2', '.1', '--ri', '1.3116', '.02', '--wavelength-um', '1',
         '--max-reflections', '2', '--threads', '1', '--fullauto', '.1',
         '--cutoff-profile', 'off', '--symmetry', '1', '1', '--fullauto-initial', '256',

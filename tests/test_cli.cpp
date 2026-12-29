@@ -1080,6 +1080,36 @@ int main()
     ExpectFailure("Haar mirror audit rejects reconstruction",badPaired,"cannot be combined");
     auto noHaarAudit=CanonicalBase();noHaarAudit.push_back("--haar-mirror-audit");
     ExpectFailure("Haar mirror audit requires Haar Sobol",noHaarAudit,"requires seeded Sobol");
+    const std::vector<std::string> focused={"--method","po","--backend","cuda","--particle","10","1",".7","48.814",
+        "--ri","1.3116","0","--wavelength-um",".532","--max-reflections","8","--fullauto",".04","--fullauto-hollow"};
+    ExpectSuccessForBuild("focused hollow fullauto",focused,true,true);
+    auto hollowRule=focused;
+    hollowRule.insert(hollowRule.end(),{"--fullauto-hollow-rule","lattice"});
+    ExpectSuccessForBuild("rank-one hollow fullauto",hollowRule,true,true);
+    hollowRule.back()="sobol";
+    ExpectSuccessForBuild("Sobol hollow fullauto",hollowRule,true,true);
+    hollowRule.back()="invalid";
+    ExpectFailureForBuild("unknown hollow rule",hollowRule,true,true,"--fullauto-hollow-rule");
+    hollowRule.back()="auto";hollowRule.erase(hollowRule.end()-3);
+    ExpectFailureForBuild("hollow rule without pilot",hollowRule,true,true,"requires --fullauto-hollow");
+    auto noChecks=focused;noChecks.insert(noChecks.end(),{"--symmetry","2","6","--fullauto-symmetry-checks","off"});
+    ExpectFailureForBuild("hollow profile needs verified symmetry",noChecks,true,true,"coherent CUDA");
+    auto otherBody=focused;otherBody[5]="1";otherBody.erase(otherBody.begin()+8);
+    ExpectFailureForBuild("focused sampling requires a hollow column",otherBody,true,true,"type 10");
+    auto wrongDepth=focused;wrongDepth[15]="6";
+    ExpectFailureForBuild("focused sampling requires a fixed depth",wrongDepth,true,true,"reflections 8");
+    auto otherBackend=focused;otherBackend[3]="cpu";
+    ExpectFailureForBuild("hollow acceleration needs CUDA",otherBackend,true,true,"coherent CUDA");
+    auto badSampler=focused;badSampler.push_back("--incoherent");
+    ExpectFailureForBuild("hollow pilot needs coherent fields",badSampler,true,true,"coherent CUDA");
+    auto proposal=focused;proposal.resize(proposal.size()-3);
+    proposal.insert(proposal.end(),{"--sobol-seed","32","13","--haar-alpha","--haar-focus",
+        ".68,.53,.04,.05,.79,.64,.18,.23,4"});
+    ExpectSuccessForBuild("frozen hollow proposal",proposal,true,true);
+    proposal.back()="rank1-v1,"+proposal.back();
+    ExpectSuccessForBuild("frozen lattice proposal",proposal,true,true);
+    proposal.back()=".68,.53,.04,.05,.79,.64,.18,0,4";
+    ExpectFailureForBuild("zero width in frozen hollow proposal",proposal,true,true,"invalid hollow-column");
     auto newMirror=std::vector<std::string>{"--method","po","--backend","cpu","--particle","1","10","3.1","--ri","1.3116","0","--wavelength-um",".532","--max-reflections","12","--fullauto",".01","--mirror-gamma"};
     ExpectSuccess("native fullauto accepts mirror verification",newMirror);
     newMirror.insert(newMirror.end(),{"--fullauto-mirror","off"});

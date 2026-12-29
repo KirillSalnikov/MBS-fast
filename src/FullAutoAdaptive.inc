@@ -16,7 +16,7 @@ struct AdaptiveData {
 #include "FullAutoMatchedSlopes.inc"
 #include "FullAutoUniformSlopes.inc"
 std::vector<int> AdaptiveDepths(const Engine& e){
-    std::vector<int> depths;for(int d:{std::max(1,e.target-4),std::max(1,e.target-2),e.target})if(depths.empty()||depths.back()!=d)depths.push_back(d);return depths;
+    return e.EstimatorDepths();
 }
 #include "FullAutoInterpolationCheckpoint.inc"
 std::vector<int> PeakBudgets(const Budgets& n){std::vector<int> result;for(const auto& level:n)result.push_back(*std::max_element(level.begin(),level.end()));return result;}
@@ -155,7 +155,30 @@ AdaptiveData EvaluateUniformBudget(Engine& e,const std::vector<int>& depths,cons
                 if(level&&!e.depthSharing)requests.push_back({group.first,0,depths[level-1],0,subset});}}
         if(!requests.empty()){
             e.AttachLookahead(requests,seeds);
+            // The first coarse pass can supply both legs at different
+            // counts. Defer the smaller request only when its parent is
+            // scheduled on the very same grid. A legacy/recovered parent
+            // without a usable prefix falls back to the ordinary request.
+            std::vector<Engine::WorkRequest> deferred;
+            if(seeds==e.seeds.data() && e.executionRound==0 && e.HollowHalfEnabled(4)) {
+                for(auto it=requests.begin();it!=requests.end();) {
+                    if(it->depth==4 && !it->offset && it->count==256 && !it->pairedDepth
+                       && it->angles.size()>=64 && std::any_of(requests.begin(),requests.end(),
+                            [&](const Engine::WorkRequest& parent){
+                                return parent.depth==4 && !parent.offset && parent.count==512
+                                    && !parent.pairedDepth && parent.angles==it->angles;
+                            })) {
+                        deferred.push_back(std::move(*it));
+                        it=requests.erase(it);
+                    } else ++it;
+                }
+            }
             e.Prefetch(requests,seeds,0,e.TraceRowPlans(depths,counts,seeds,ids));
+            for(const auto& req:deferred) {
+                e.UseLevelHalves(req.count,req.depth,req.angles);
+                if(!CompleteCachedPrefix(e,req.count,req.depth,req.angles,seeds))
+                    e.Prefetch({req},seeds);
+            }
         }
     }
     for(size_t pass=0;pass<depths.size();++pass){

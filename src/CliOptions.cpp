@@ -294,6 +294,12 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
          "Certified resume execution override: pipeline new native requests without changing saved sampling identities. Requires numerical compatibility of the execution profiles."},
         {"fullauto_cutoff_upgrade", "fullauto-cutoff-upgrade", 1, "staged", "Orientation",
          "Certified resume only: retain completed auto-policy unpruned-target blocks and use staged correction for missing blocks. Requires fullauto-resume-compatible."},
+        {"fullauto_hollow", "fullauto-hollow", 0, "", "Orientation",
+         "CUDA PO, coherent type 10 at depth 8: fit a weighted Haar proposal on an independent backward pilot. Automatic cutoffs use paired unpruned corrections. Keeps the usual angular and statistical checks."},
+        {"fullauto_hollow_rule", "fullauto-hollow-rule", 1, "MODE", "Orientation",
+         "With --fullauto-hollow choose auto, lattice (nested randomly shifted rank-one rule), or sobol (Owen net). Auto uses lattice for fixed 16 or 64 azimuths and Sobol otherwise."},
+        {"haar_focus", "haar-focus", 1, "RECIPE", "Orientation",
+         "Worker: frozen FullAuto proposal for the 2 x 6 mirror sector of a hollow column and its paired mirror audit. Other sectors use the ordinary Haar rule."},
         {"fullauto_cutoffs", "fullauto-cutoffs", 1, "MODE", "Orientation",
          "PO: auto (default balanced base), fast (stronger base), staged (fast/balanced/off), staged-trace (fast-trace/balanced/off), or off. Corrected policies retain matched unpruned-minus-base correction; eight-seed errors include its variance. Explicit cutoffs win. GO requires off here."},
         {"verified_rotation", "verified-rotation-symmetry", 0, "", "Orientation",
@@ -322,7 +328,7 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
         {"po_prepare_threads", "po-prepare-threads", 1, "N", "Orientation",
          "PO orientation preparation threads only; ordered matrix accumulation is unchanged. Explicit setting wins over fullauto selection."},
         {"trace_cache_mb", "trace-cache-mib", 1, "MIB", "Orientation",
-         "Cap each process-local CPU prepared-beam and GPU raw-trace cache independently. Persistent defaults to at most 256 MiB each, standalone to 0. Zero disables both."},
+         "Limit each trace cache independently. Persistent defaults are up to 256 MiB per host or raw GPU cache. FullAuto hollow with more than 16 phi nodes also caches packed beams up to 2048 MiB and 1/4 of available VRAM. An explicit limit caps all three. Zero disables caching."},
         {"po_trace_backend", "po-trace-backend", 1, "MODE", "Orientation",
          "PO worker tracing: cpu, resident, hybrid, packet-hybrid. Packet-hybrid assigns one seed thread to convex CUDA tracing and the other preparation threads to CPU tracing. Resident/hybrid require CUDA; eligible FP32/FP64 convex coherent or incoherent jobs use GPU tracing, others retain CPU preparation."},
         {"fullauto_work_queue", "fullauto-work-queue", 1, "MODE", "Orientation",
@@ -350,7 +356,7 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
         {"fullauto_depth_share", "fullauto-depth-sharing", 1, "MODE", "Orientation",
          "Share paired depths after checking both matrices. Default on for convex particles, opt in with on for a hollow column (type 10). Set off for independent traces."},
         {"orientation_prefix_output", "orientation-prefix-output", 1, "M[,M...]", "Orientation",
-         "Save native Mueller and integral outputs at increasing seeded Haar Sobol counts below N. Multiple counts require coherent PO without paired depth or facet controls."},
+         "Save native Mueller and integral outputs at increasing seeded Haar Sobol counts below N. Multiple counts require coherent PO without paired depth. Multiple control outputs require the hollow proposal."},
         {"paired_depth", "paired-depth", 1, "LOWER", "Orientation",
          "Also output LOWER-depth coherent or incoherent PO matrices from a shared convex or hollow-column trace. Requires seeded Haar Sobol without diagnostic samples. Type 10 uses CPU clipping and can use CUDA diffraction."},
         {"adaptive_config", "adaptive-config", 1, "FILE", "Orientation",
@@ -576,6 +582,7 @@ bool UsesIntegratedPhi(const ArgPP &args)
 
 const char *FullAutoOptionPolicy(const std::string &key)
 {
+    if(key=="fullauto_hollow"||key=="fullauto_hollow_rule")return "controller";
     static const std::set<std::string> controller={"fullauto","checkpoint","fullauto_layout","fullauto_storage","fullauto_checkpoint_seconds","fullauto_delete_checkpoint","fullauto_memory_mib","fullauto_refine_window","fullauto_resume_compatible","fullauto_relocate","fullauto_initial_model","fullauto_depth_pilot","fullauto_depth_order","fullauto_depth_search","fullauto_go_check_range","fullauto_depth_percent","fullauto_depth_start","fullauto_depth_max","fullauto_cpu_workers","fullauto_pilot","fullauto_kernel","fullauto_initial","fullauto_correction","fullauto_rounds","fullauto_theta_range","fullauto_theta_audit","fullauto_theta_start","fullauto_gpus","fullauto_gpu_workers","fullauto_dispatch_gpus","fullauto_dispatch_threads","fullauto_dispatch_pipeline","fullauto_audit_angular","fullauto_short_packets","fullauto_resources","fullauto_rotation","fullauto_cutoffs","fullauto_cutoff_upgrade","fullauto_mirror","fullauto_symmetry_checks","fullauto_angular_cache","fullauto_controls","fullauto_workers","fullauto_trace","fullauto_work_queue","fullauto_incremental","fullauto_orientation_block","fullauto_local","fullauto_ratios","fullauto_phi_cost","fullauto_phi_recheck","fullauto_polar_controls","fullauto_final_audit","fullauto_final_checks","fullauto_physics_audit","fullauto_depth_share"};
     if(controller.count(key))return "controller";
     static const std::set<std::string> fixed={"trace_cache_mb","po_prepare_threads","po_trace_backend","method","po","go","incoh","karczewski","legacy_sign","p","rosette_joined","pf","rs","k_eq","ri","w","n","abs","abs_points","sym","geometry","forced_nonconvex","forced_convex","r","haar_alpha","analytic_facet_average","analytic_shadow_control","analytic_mean_cache","analytic_mean_threads","mirror_gamma","grid","tgrid","nphi","phi_fourier","phi_bandlimit","backend","gpu","cpu","threads","chunk","orientation_pipeline","gpu_trace","no_gpu_trace","trace_prefilter","no_trace_prefilter","trace_prefilter_margin","trace_prefilter_stats","cutoff_profile","beam_cutoff","beam_cutoff_j","beam_cutoff_area","beam_cutoff_importance","trace_cutoff","trace_cutoff_j","trace_cutoff_area","trace_cutoff_importance","trace_max_beams","trace_limit_retries","trace_retry_factor","o","close","log","no_text_reports","shadow_off","po_shadow_model","full_only","save_geometry","ot_phase_avg","ot_phase_shift","ot_ping","allow_experimental_environment","owen_seeds"};

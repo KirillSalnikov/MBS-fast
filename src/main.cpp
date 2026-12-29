@@ -63,6 +63,7 @@
 #include "DevTimeline.h"
 #ifdef USE_CUDA
 #include "cuda/GpuTraceCapacity.h"
+#include "cuda/GpuBeamReuse.h"
 #endif
 #include <sys/prctl.h>
 #include <map>
@@ -1682,12 +1683,27 @@ int RunCalculation(int argc, const char* argv[])
     // MBSDEV_TRACE_CACHE_MIB: development measurement of the host prepared-beam
     // cache size only (no MBS_ prefix: not in run signatures).
     const char* devCacheMib = std::getenv("MBSDEV_TRACE_CACHE_MIB");
-    const long long cacheMb = devCacheMib ? std::atoll(devCacheMib) : cacheLimits.hostMiB;
+    // The hollow schedule revisits whole angular packets. Individual host
+    // poses are evicted before their next visit and duplicate the GPU copy.
+    const bool omitHostCopy=config.useGpu && args.IsCatched("haar_focus") && !explicitCache;
+    const long long cacheMb = devCacheMib ? std::atoll(devCacheMib)
+        : (omitHostCopy ? 0 : cacheLimits.hostMiB);
+    bool needsTraceRecipe=cacheMb>0;
     PreparedReuse::Configure(size_t(cacheMb) * 1024 * 1024);
 #ifdef USE_CUDA
     GpuConvexQueue::SetCacheLimit(size_t(cacheLimits.gpuRawMiB) * 1024 * 1024);
+    // Narrow phi rules already amortize a trace over a broad theta grid.
+    // Cache only the early intervals likely to recur on a different grid.
+    const bool residentHollow=persistentWorker && config.useGpu && args.IsCatched("haar_focus")
+        && args.IsCatched("nphi") && args.GetIntValue("nphi")>16
+        && cacheLimits.gpuRawMiB>0 && !traceBufferPool;
+    const size_t hollowMiB=residentHollow ?
+        (explicitCache ? std::min(2048LL,cacheLimits.gpuRawMiB) : 2048LL) : 0;
+    GpuBeamReuse::SetCacheLimit(hollowMiB * 1024 * 1024);
+    needsTraceRecipe=needsTraceRecipe || hollowMiB>0;
     std::cout << "Trace caches: host_prepared_MiB=" << cacheMb
               << " gpu_raw_MiB=" << cacheLimits.gpuRawMiB
+              << (hollowMiB ? " hollow_gpu_cap_MiB="+std::to_string(hollowMiB) : "")
               << " explicit_limit=" << (explicitCache ? 1 : 0)
               << " trace_buffer_pool=" << (traceBufferPool ? 1 : 0) << std::endl;
 #endif
@@ -1699,6 +1715,22 @@ int RunCalculation(int argc, const char* argv[])
         try {
             std::string shapeSummary;
             auto shape=CreateConfiguredParticle(args,::complex(config.refractiveReal,config.refractiveImag),config.wavelengthUm,shapeSummary);
+            if(args.IsCatched("fullauto_hollow")){
+                const int fixed=args.IsCatched("nphi") ? args.GetIntValue("nphi") : 0;
+                const std::string mode=args.IsCatched("fullauto_hollow_rule") ?
+                    args.GetStringValue("fullauto_hollow_rule") : "auto";
+                const bool lattice=mode=="lattice" || (mode=="auto" && (fixed==16 || fixed==64));
+                // Keep one azimuth permutation across subrules, not one
+                // per worker. A power-of-two rule sees the leading bits.
+                int bits=fixed==16 ? 4 : 0;
+                if(lattice && fixed>1 && fixed<=65536 && (fixed & (fixed-1))==0){
+                    bits=0;
+                    for(int n=fixed;n>1;n>>=1)++bits;
+                }
+                config.hollowFocus=TracerPOTotal::HollowPilot(shape.get(),config.wavelengthUm,bits);
+                if(lattice)config.hollowFocus="rank1-v1,"+config.hollowFocus;
+                std::cout<<"Hollow Haar pilot (u,v,su,sv,ru,rv,sru,srv,bits) "<<config.hollowFocus<<std::endl;
+            }
             const bool checkBodyMirror=config.method==RunMethod::PhysicalOptics
                 && (!args.IsCatched("fullauto_mirror") || args.GetStringValue("fullauto_mirror")!="off")
                 && (!args.IsCatched("fullauto_symmetry_checks") || args.GetStringValue("fullauto_symmetry_checks")!="off");
@@ -2886,6 +2918,7 @@ int RunCalculation(int argc, const char* argv[])
             tracer->m_phiSubrules=config.phiSubrules;
             tracer->m_haarMirrorAudit = args.IsCatched("haar_mirror_audit");
             tracer->m_haarRotationAudit = args.IsCatched("haar_rotation_audit")?args.GetStringValue("haar_rotation_audit"):"";
+            if(args.IsCatched("haar_focus"))tracer->m_hollowFocus=args.GetStringValue("haar_focus");
             tracer->m_sobolOffset = args.IsCatched("sobol_offset")
                 ? static_cast<unsigned int>(args.GetIntValue("sobol_offset")) : 0;
             tracer->m_analyticFacetAverage = args.IsCatched("analytic_facet_average");
@@ -2906,7 +2939,7 @@ int RunCalculation(int argc, const char* argv[])
             tracer->m_orientationPipeline=args.IsCatched("orientation_pipeline")||hybridTrace;
             tracer->m_profilePhases=args.IsCatched("profile_phases");
             tracer->m_prepareThreads=args.IsCatched("po_prepare_threads")?args.GetIntValue("po_prepare_threads"):0;
-            if(cacheMb>0)tracer->SetPreparedReuseKey(PreparedRecipe(args));
+            if(needsTraceRecipe)tracer->SetPreparedReuseKey(PreparedRecipe(args));
             bool needsPreparedMemoryKey=persistentWorker;
 #ifdef USE_CUDA
             needsPreparedMemoryKey=needsPreparedMemoryKey||GpuConvexQueue::Capacity::HintEnabled();

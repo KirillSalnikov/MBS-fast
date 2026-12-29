@@ -1,4 +1,5 @@
 #include "RunConfig.h"
+#include "math/HollowHaar.h"
 #include "OrientationPrefixCounts.h"
 #include "PhiSubrules.h"
 
@@ -1260,6 +1261,34 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
         RequirePositiveInt(args,"fullauto_orientation_block");
         RequirePowerOfTwo(args,"fullauto_orientation_block");
     }
+    if(args.IsCatched("fullauto_hollow_rule")){
+        const std::string rule=args.GetStringValue("fullauto_hollow_rule");
+        if(!args.IsCatched("fullauto_hollow")||(rule!="auto" && rule!="sobol" && rule!="lattice"))
+            Fail("--fullauto-hollow-rule requires --fullauto-hollow and auto, sobol or lattice.",
+                 "use --fullauto-hollow for automatic selection.");
+    }
+    if(args.IsCatched("fullauto_hollow")){
+        if(!args.IsCatched("fullauto") || !config.useGpu || config.useFft
+           || config.method!=RunMethod::PhysicalOptics || args.IsCatched("incoh")
+           || !args.IsCatched("p") || args.GetIntValue("p",0)!=10
+           || !args.IsCatched("n") || args.GetIntValue("n")!=8
+           || (args.IsCatched("fullauto_symmetry_checks") && args.GetStringValue("fullauto_symmetry_checks")=="off")
+           || (args.IsCatched("fullauto_mirror") && args.GetStringValue("fullauto_mirror")=="off")
+           || (args.IsCatched("fullauto_rotation") && args.GetStringValue("fullauto_rotation")=="off"))
+            Fail("--fullauto-hollow requires coherent CUDA PO fullauto on type 10 with --max-reflections 8.",
+                 "use direct diffraction and enable the verified rotation and mirror sectors.");
+    }
+    if(args.IsCatched("haar_focus")){
+        if(!args.IsCatched("sobol_seed") || !args.IsCatched("haar_alpha")
+           || config.method!=RunMethod::PhysicalOptics || args.IsCatched("incoh")
+           || !args.IsCatched("p") || args.GetIntValue("p",0)!=10)
+            Fail("--haar-focus requires seeded coherent Haar PO for particle 10.",
+                 "use --fullauto-hollow to fit a proposal.");
+        try{(void)HollowHaar::Proposal::decode(args.GetStringValue("haar_focus"));}
+        catch(const std::invalid_argument& e){
+            Fail(e.what(),"use the complete nine-field worker recipe from --fullauto-hollow.");
+        }
+    }
     for(const char* key:{"fullauto_resources","fullauto_rotation","fullauto_cutoffs"})if(args.IsCatched(key)){
         const std::string value=args.GetStringValue(key);
         const bool fastCutoff=std::string(key)=="fullauto_cutoffs"&&(value=="fast"||value=="staged"||value=="staged-trace")&&config.method==RunMethod::PhysicalOptics;
@@ -1349,9 +1378,9 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
            config.method!=RunMethod::PhysicalOptics||args.IsCatched("fullauto"))
             Fail("--orientation-prefix-output requires a native PO seeded Haar Sobol worker.","use --sobol-seed N SEED --haar-alpha.");
         config.orientationPrefixCounts=OrientationPrefixCounts(args.GetStringValue("orientation_prefix_output"),IntValue(args,"sobol_seed"));
-        if(config.orientationPrefixCounts.size()>1&&(args.IsCatched("paired_depth")||
-           args.IsCatched("analytic_facet_average")||args.IsCatched("incoh")))
-            Fail("Multiple prefixes require coherent PO without paired depth or facet controls.","request a single prefix for this worker mode.");
+        if(config.orientationPrefixCounts.size()>1&&(args.IsCatched("paired_depth")||args.IsCatched("incoh")||
+           (args.IsCatched("analytic_facet_average")&&!args.IsCatched("haar_focus"))))
+            Fail("Multiple prefixes require coherent PO without paired depth. Multiple facet controls require the hollow proposal.","request a single prefix for this worker mode.");
     }
     if(args.IsCatched("phi_subrules")){
         // Only the plain write path of TraceWeightedOrientations splits its

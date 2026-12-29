@@ -2,6 +2,7 @@
 // These are pointwise empirical prefix checks, not rigorous error bounds.
 const char* OutputCachePolicy(){return "complete-compatible-prefixes-v1";}
 const char* PrefixStabilityPolicy(const Engine& e){
+    if(!e.config.hollowFocus.empty())return "hollow-paired-growth-v1";
     return e.automaticJoinedRosette?"joined-rosette-measured-growth-v5":"all-level-measured-growth-v4";
 }
 double LevelPrefixChange(const Mueller& total,const Mueller& current,const Mueller& alternate,bool ratios){
@@ -110,6 +111,16 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
     LevelPrefixDecision result;result.required=state.counts;
     result.errors.assign(depths.size(),std::vector<double>(ids.size(),1e100));
     const Samples total=Combine(stage.levels);Samples joint=total;const double tolerance=NumericalBudget(e);
+    // Keep the signed, per-replica increments, not just individual maxima:
+    // a large change on one level can cancel on the limiting Mueller entry.
+    const bool pairedGrowth=!e.config.hollowFocus.empty() && depths.size()==2 && ids.size()<=1024
+        && stage.costs.size()==2 && stage.costs[0].size()==ids.size() && stage.costs[1].size()==ids.size();
+    Samples baseChange,reference,candidate;
+    if(pairedGrowth){
+        baseChange.assign(8,Matrix(ids.size()));
+        reference.assign(8,Matrix(1));
+        candidate.assign(8,Matrix(1));
+    }
     std::fill(state.coarse.begin(),state.coarse.end(),false);
     size_t missingHalvesChecked=0,deferredRows=0;
     std::vector<bool> passed(ids.size(),true),jointAvailable(ids.size(),true);std::ostringstream table;
@@ -133,7 +144,7 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
                 const auto start=missing.size();
                 std::set_difference(group.second.begin(),group.second.end(),cached.begin(),cached.end(),
                                     std::back_inserter(missing));
-                if(group.first.second==128&&missing.size()>start){
+                if((group.first.second==128||group.first.second==256)&&missing.size()>start){
                     const auto x=Angles(e.theta,std::vector<size_t>(missing.begin()+start,missing.end()));
                     for(int depth:checkDepths)e.UseLevelHalves(group.first.second,depth,x);
                 }
@@ -168,7 +179,11 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
             for(size_t k=0;k<checked.size();++k){const size_t row=std::lower_bound(ids.begin(),ids.end(),checked[k])-ids.begin();
                 measured[row]=true;
                 for(size_t s=0;s<8;++s){alternate[s][row]=old[s][k];
-                    for(int j=0;j<16;++j)joint[s][row][j]+=old[s][k][j]-stage.levels[level][s][row][j];}
+                    for(int j=0;j<16;++j){
+                        const double delta=old[s][k][j]-stage.levels[level][s][row][j];
+                        joint[s][row][j]+=delta;
+                        if(pairedGrowth && !level)baseChange[s][row][j]=delta;
+                    }}
                 result.errors[level][row]=PairedLevelPrefixChange(e,total,stage.levels[level],alternate,row);
             }
         }
@@ -200,6 +215,27 @@ LevelPrefixDecision CheckLevelPrefixes(Engine& e,const std::vector<int>& depths,
             // their sum fails, grow the largest measured contribution first.
             if(jointAvailable[row]&&passed[row])for(size_t l=0;l<depths.size();++l)if(state.counts[l][ids[row]]<e.maxCount
                     &&(growth<0||result.errors[l][row]>result.errors[size_t(growth)][row]))growth=int(l);
+            if(pairedGrowth && growth>=0 && state.counts[0][ids[row]]<e.maxCount
+               && state.counts[1][ids[row]]<e.maxCount){
+                // Forecast one doubling on each level with a halved shift.
+                // Only choose where to spend the next batch. Both the
+                // new sample and all original tests remain mandatory.
+                double predicted[2],cost[2];
+                for(int l=0;l<2;++l) {
+                    for(size_t s=0;s<8;++s)for(int j=0;j<16;++j) {
+                        const double t=total[s][row][j],a=joint[s][row][j];
+                        const double d=baseChange[s][row][j];
+                        reference[s][0][j]=t;
+                        candidate[s][0][j]=a-.5*(l?a-t-d:d);
+                    }
+                    predicted[l]=PairedLevelPrefixChange(e,reference,reference,candidate,0);
+                    cost[l]=state.counts[l][ids[row]]*stage.costs[l][row];
+                }
+                if(predicted[0]<tolerance && predicted[1]<tolerance && cost[0]>0 && cost[1]>0)
+                    growth=cost[0]<cost[1]?0:1;
+                else if(predicted[0]!=predicted[1])
+                    growth=predicted[0]<predicted[1]?0:1;
+            }
             if(growth>=0)result.required[size_t(growth)][ids[row]]=Doubled(e,state.counts[size_t(growth)][ids[row]]);
         }
         passed[row]=passed[row]&&ok;

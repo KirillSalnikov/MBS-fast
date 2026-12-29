@@ -50,6 +50,7 @@ struct AnalyticGpuModel
     std::vector<double> verticesXY;
     double indexReal,indexImag,wave,circleRadius;
     int shadowMode;
+    bool reducedApertures=false;
 };
 // FP64 radial preparation only; the small-z core and convergence checks stay
 // on CPU. A bounded workspace is used per host thread/device. False requests

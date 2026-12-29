@@ -1,6 +1,9 @@
 #include "HandlerPO.h"
 #include "GpuPhaseReduction.cuh"
 #include "GpuUploadBuffer.h"
+#include "GpuBeamReuse.h"
+#include <list>
+#include <map>
 #include "BeamSegmentPlan.h"
 #ifdef MBS_GPU_PHASE_DS
 #include "DoubleSingle.cuh"
@@ -6215,6 +6218,8 @@ bool HandlerPO::HandleOrientationsToLocalGpuMultiK(const std::vector<PreparedOri
     return true;
 }
 
+#include "GpuBeamReuse.inc"
+
 bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientation> &prepared,
                                              int start,
                                              int count,
@@ -6223,6 +6228,11 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                                              double scale,
                                              double waveIndex)
 {
+    // Take the transfer once. Nested aperture-fallback calls are ordinary
+    // independent batches and must never publish an incomplete packet.
+    auto* transfer=GpuBeamReuse::pending;
+    GpuBeamReuse::pending=nullptr;
+    const auto* replay=transfer && transfer->read ? transfer->packet : nullptr;
     auto failDirect = [](const char *where) {
         if (gpu_fft_debug_enabled())
             std::fprintf(stderr, "GPU direct failed at %s\n", where);
@@ -6353,7 +6363,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     // threshold requires fresh packing even when the beam token matches.
     // In particular CUDA 12.0 switches from split beam4+8 to unsplit warp
     // packing on short, dense grids. The two offset tables are incompatible.
-    const bool reusePacked = !paired && g_gpuPackCacheToken != 0
+    const bool reusePacked = replay || (!paired && g_gpuPackCacheToken != 0
         && ws.packedCacheValid
         && ws.packedWideVoltaGrid == wideVoltaGrid
         && ws.packedCacheToken == g_gpuPackCacheToken
@@ -6361,7 +6371,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         && ws.packedOrientCount == nOrient
         && ws.packedDenseCoherentGrid == denseGridFor(ws.packedBeamCount)
         && ws.packedScale == scale
-        && ws.packedWaveIndex == waveIndex;
+        && ws.packedWaveIndex == waveIndex);
 
     const bool timing = gpu_timing_enabled();
     const double tStart = timing ? gpu_now_ms() : 0.0;
@@ -6380,6 +6390,15 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     bool compactAllAtLeast3 = reusePacked
         ? ws.packedCompactAllAtLeast3 : true;
     int maxBeamVertices = reusePacked ? ws.packedMaxBeamVertices : 0;
+    if(replay) {
+        nBeams4=replay->count4;
+        nBeams8=replay->count8;
+        nBeamsLarge=replay->large;
+        nBeams=nBeams8+nBeamsLarge;
+        allBeam8=!nBeamsLarge;
+        compactAllAtLeast3=true;
+        maxBeamVertices=replay->vertices;
+    }
     // Paired pass: the same counts restricted to the lower-depth beams; slot 0
     // of each orientation counts its lower generic (more than 8 vertices) beams.
     std::vector<int> pairedLowerCounts(paired ? (size_t)nOrient * 9 : 0, 0);
@@ -7048,44 +7067,74 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     const GpuReal *gridSinPhi=quadrature ? nullptr : ws.sinPhi;
     if (timing) tGrid = gpu_now_ms() - t0;
 
+    GpuBeamReuse::Binding binding(ws);
+    if(transfer) {
+        const bool compatible=fixedBeam34 && isCoh && (useBeam8 || useMixedBeam8)
+            && !paired && !quadrature && !computeNoShadow && !useWarpBeams
+            && !wideVoltaGrid && nBeams/size_t(nOrient)<2048 && !stageMueller && !noVertexCache
+            && !g_gpuPackCacheToken && scale==1. && waveIndex==0.
+            && start==0 && size_t(nOrient)==prepared.size();
+        if(replay && (!compatible || replay->wave!=m_waveIndex))
+            return failDirect("incompatible-replay");
+        if(compatible) {
+            if(!replay) {
+                auto& b=*transfer->packet;
+                b.count4=nBeams4; b.count8=nBeams8; b.large=nBeamsLarge;
+                b.vertices=maxBeamVertices; b.wave=m_waveIndex;
+            }
+            binding.Bind(*transfer,nOrient);
+        }
+    }
+
     t0 = timing ? gpu_now_ms() : 0.0;
+    // Metadata is pageable and must be submitted before the larger pinned
+    // transfers. The default stream orders the uploads, diffraction and
+    // blocking result copy. Drain on failure before any host slot is reused.
+    struct DirectUpload {
+        bool async, pending;
+        ~DirectUpload(){ if(pending) cudaStreamSynchronize(0); }
+        cudaError_t operator()(void *to,const void *from,size_t bytes) {
+            if(!bytes)return cudaSuccess;
+            if(!async)return cudaMemcpy(to,from,bytes,cudaMemcpyHostToDevice);
+            pending=true;
+            return cudaMemcpyAsync(to,from,bytes,cudaMemcpyHostToDevice,0);
+        }
+    } upload{fixedBeam34 && isCoh && !pairedPack && !g_gpuPackCacheToken,false};
     if (!reusePacked)
     {
         ws.packedCacheValid = false;
+        if (upload(ws.weights, hWeights.data(), hWeights.size() * sizeof(GpuReal)) != cudaSuccess) return failDirect("copy-weights");
+        if (upload(ws.beamOffsets, hBeamOffsets.data(), hBeamOffsets.size() * sizeof(int)) != cudaSuccess) return failDirect("copy-offsets");
+        if (splitBeam4 && upload(ws.beamOffsets4, hBeamOffsets4.data(), hBeamOffsets4.size() * sizeof(int)) != cudaSuccess) return failDirect("copy-offsets4");
+        if (fixedBeam34 && upload(ws.beamOffsets4Quad, hBeamOffsets4Quad.data(), hBeamOffsets4Quad.size() * sizeof(int)) != cudaSuccess) return failDirect("copy-offsets4-quad");
+        if ((splitBeam4 || useMixedBeam8) && upload(ws.beamOffsets8, hBeamOffsets8.data(), hBeamOffsets8.size() * sizeof(int)) != cudaSuccess) return failDirect("copy-offsets8");
+        if (pairedPack && upload(ws.pairedSplit, ws.hPairedSplit.data(), ws.hPairedSplit.size() * sizeof(int)) != cudaSuccess) return failDirect("copy-paired-split");
         if (useBeam8)
         {
             if (splitBeam4)
             {
-                if (cudaMemcpy(ws.beams4, hBeams4.data(), hBeams4.size() * sizeof(GpuBeam4), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                if (upload(ws.beams4, hBeams4.data(), hBeams4.size() * sizeof(GpuBeam4)) != cudaSuccess) return false;
                 if (!hBeams8.empty()
-                    && cudaMemcpy(ws.beams8, hBeams8.data(),
-                                  hBeams8.size() * sizeof(GpuBeam8),
-                                  cudaMemcpyHostToDevice) != cudaSuccess)
+                    && upload(ws.beams8, hBeams8.data(),
+                                  hBeams8.size() * sizeof(GpuBeam8)) != cudaSuccess)
                     return false;
             }
-            else if (cudaMemcpy(ws.beams8, hBeams8.data(), hBeams8.size() * sizeof(GpuBeam8), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            else if (upload(ws.beams8, hBeams8.data(), hBeams8.size() * sizeof(GpuBeam8)) != cudaSuccess) return false;
         }
         else if (useMixedBeam8)
         {
             if (splitBeam4)
             {
-                if (cudaMemcpy(ws.beams4, hBeams4.data(), hBeams4.size() * sizeof(GpuBeam4), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                if (upload(ws.beams4, hBeams4.data(), hBeams4.size() * sizeof(GpuBeam4)) != cudaSuccess) return false;
                 if (!hBeams8.empty()
-                    && cudaMemcpy(ws.beams8, hBeams8.data(),
-                                  hBeams8.size() * sizeof(GpuBeam8),
-                                  cudaMemcpyHostToDevice) != cudaSuccess)
+                    && upload(ws.beams8, hBeams8.data(),
+                                  hBeams8.size() * sizeof(GpuBeam8)) != cudaSuccess)
                     return false;
             }
-            else if (cudaMemcpy(ws.beams8, hBeams8.data(), hBeams8.size() * sizeof(GpuBeam8), cudaMemcpyHostToDevice) != cudaSuccess) return false;
-            if (cudaMemcpy(ws.beams, hBeams.data(), hBeams.size() * sizeof(GpuBeam), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            else if (upload(ws.beams8, hBeams8.data(), hBeams8.size() * sizeof(GpuBeam8)) != cudaSuccess) return false;
+            if (upload(ws.beams, hBeams.data(), hBeams.size() * sizeof(GpuBeam)) != cudaSuccess) return false;
         }
-        else if (cudaMemcpy(ws.beams, hBeams.data(), hBeams.size() * sizeof(GpuBeam), cudaMemcpyHostToDevice) != cudaSuccess) return false;
-        if (cudaMemcpy(ws.weights, hWeights.data(), hWeights.size() * sizeof(GpuReal), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-weights");
-        if (cudaMemcpy(ws.beamOffsets, hBeamOffsets.data(), hBeamOffsets.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-offsets");
-        if (splitBeam4 && cudaMemcpy(ws.beamOffsets4, hBeamOffsets4.data(), hBeamOffsets4.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-offsets4");
-        if (fixedBeam34 && cudaMemcpy(ws.beamOffsets4Quad, hBeamOffsets4Quad.data(), hBeamOffsets4Quad.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-offsets4-quad");
-        if ((splitBeam4 || useMixedBeam8) && cudaMemcpy(ws.beamOffsets8, hBeamOffsets8.data(), hBeamOffsets8.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-offsets8");
-        if (pairedPack && cudaMemcpy(ws.pairedSplit, ws.hPairedSplit.data(), ws.hPairedSplit.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return failDirect("copy-paired-split");
+        else if (upload(ws.beams, hBeams.data(), hBeams.size() * sizeof(GpuBeam)) != cudaSuccess) return false;
         if (g_gpuPackCacheToken != 0 && !pairedPack)
         {
             ws.packedCacheToken = g_gpuPackCacheToken;
@@ -7837,6 +7886,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     std::vector<GpuReal> &hM = ws.hM;
     std::vector<GpuReal> &hMns = ws.hMNoShadow;
     if (cudaMemcpy(hM.data(), ws.m, mCount * sizeof(GpuReal), cudaMemcpyDeviceToHost) != cudaSuccess) return failDirect("copy-m-host");
+    upload.pending=false;
     if (computeNoShadow && cudaMemcpy(hMns.data(), ws.mNoShadow, mCount * sizeof(GpuReal), cudaMemcpyDeviceToHost) != cudaSuccess) return failDirect("copy-m-ns-host");
     if (pairedPack)
     {

@@ -367,7 +367,7 @@ class AdditionalWork {
     }
     void CorrectedCost(WorkForecast& result,int count,int depth,int paired,size_t rows,int offset,const std::vector<double>* x){
         const Engine::CutoffSampleCounts samples(count);
-        const int m=samples.correction;
+        const int m=e.CorrectionSamples(count);
         if(e.StagedCutoff()){
             // Charge both fast runs conservatively when the prefix is embedded.
             // The balanced difference disappears identically at equal counts;
@@ -1108,7 +1108,7 @@ public:
                 bool exact=false;if(!ignoreCoverage&&!e.controls)for(const auto& item:e.SamplingCandidates(r.count,seed,r.depth,r.offset)){
                     const Job& j=*item.second;exact=exact||(!j.assembled&&j.pairedDepth==r.pairedDepth&&j.inputAngles==missing&&e.SameSampling(j,r.count,seed,r.depth,r.offset));}
                 if(!exact){
-                    const bool corrected=e.balancedCorrection&&r.count>=512&&r.depth>=6
+                    const bool corrected=e.balancedCorrection&&r.count>=e.CutoffBlockMinimum()&&r.depth>=6
                         &&(e.phiCutoffPilot||std::find(e.seeds.begin(),e.seeds.end(),seed)!=e.seeds.end());
                     if(corrected)CorrectedCost(result,r.count,r.depth,r.pairedDepth,missing.size(),r.offset,result.childQuote?&missing:nullptr);
                     else NativeCost(result,r.count,r.depth,r.pairedDepth,missing.size(),0,r.offset);

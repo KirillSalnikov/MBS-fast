@@ -6,8 +6,9 @@ struct CutoffSampleCounts {
 };
 
 // Included inside Engine. A fixed control-variate estimator for beam pruning:
-// C_N + (O_m - C_m), m=max(64,N/8), on the SAME scramble and prefix offset.
-// C is balanced by default or fast when explicitly requested.
+// C_N + (O_m - C_m), m=CorrectionSamples(N), on the SAME scramble and
+// prefix offset. The hollow profile uses m=max(16,N/8) and a fixed
+// importance cutoff. Ordinary balanced/fast profiles use max(64,N/8).
 // Its expectation is the unpruned target. Never select m from these samples.
 // Each combined scramble remains one observation in all16/Fieller statistics.
 std::string CutoffChildIdentity(const Job& parent,int count,int depth,int paired,bool pruned,int prefix)const{
@@ -16,7 +17,7 @@ std::string CutoffChildIdentity(const Job& parent,int count,int depth,int paired
 }
 std::string CutoffPrefixRecipePath(const Job& parent)const{return parent.folder+(StagedCutoff()?"/cutoff_staged_prefix_recipe.txt":"/cutoff_prefix_recipe.txt");}
 bool CorrectCutoffJob(const Job& j)const{
-    return balancedCorrection&&j.count>=512&&j.depth>=6&&!j.paired
+    return balancedCorrection&&j.count>=CutoffBlockMinimum()&&j.depth>=6&&!j.paired
         &&(phiCutoffPilot||std::find(seeds.begin(),seeds.end(),j.seed)!=seeds.end())
         &&j.executionHash==ExecutionHash();
 }
@@ -28,7 +29,13 @@ std::vector<std::string> CutoffChildCommand(const std::vector<std::string>& orig
     remove("--orientation-prefix-output");
     set("--max-reflections",Number(depth));remove("--paired-depth");if(pairedDepth)set("--paired-depth",Number(pairedDepth));
     if(balanced){for(const char* name:{"--cutoff-profile","--beam-cutoff","--beam-cutoff-jones","--beam-cutoff-area","--beam-cutoff-importance","--trace-cutoff","--trace-cutoff-jones","--trace-cutoff-area","--trace-cutoff-importance","--beam-area-ratio"})remove(name);
-        set("--cutoff-profile",CutoffBaseProfile());}
+        if(HollowCorrection()){
+            const std::string threshold=HollowThreshold();
+            set("--beam-cutoff","0");set("--trace-cutoff","0");
+            set("--beam-area-ratio","1e10");
+            set("--beam-cutoff-importance",threshold);
+            set("--trace-cutoff-importance",threshold);
+        }else set("--cutoff-profile",CutoffBaseProfile());}
     set("--output",output);return c;
 }
 void WriteCutoffMatrix(Job& job,const std::vector<Job>& parts,const std::vector<std::string>& command,int depth,const std::string& stem,bool equalBalancedTerms){
@@ -363,7 +370,7 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         if(!CorrectCutoffJob(j)){direct[i]=native.size();launch.push_back(native.size());native.push_back(j);nativeCommands.push_back(commands[i]);continue;}
         Recipe recipe;recipe.parent=i;recipe.staged=StagedCutoff();
         const CutoffSampleCounts counts(j.count);
-        const int m=counts.correction,k=counts.off;
+        const int m=CorrectionSamples(j.count),k=counts.off;
         recipe.equalBalancedTerms=recipe.staged&&counts.BalancedTermsCancel();
         bool pairedBalanced=j.pairedDepth!=0;
         // Resume any existing five-leg transaction with its original children.
@@ -372,7 +379,7 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
             const auto identity=Hash(j.identity+"\ncutoff-child-v1 "+Number(n)+" "+Number(depth)+" 0 1");
             if(cache.count(identity)||Exists(root+"/jobs/c"+identity))pairedBalanced=false;
         }
-        bool prefixEligible=NativeWorkerCapabilities::OrientationPrefixOutput();
+        bool prefixEligible=NativeWorkerCapabilities::OrientationPrefixOutput() && !HollowCorrection();
         for(const char* flag:{"--no-shadow-output","--analytic-backscatter","--analytic-facet-samples","--analytic-azimuth-gaussian"})
             if(std::find(commands[i].begin(),commands[i].end(),flag)!=commands[i].end())prefixEligible=false;
         // Existing interrupted transactions retain their exact native recipe.
@@ -421,7 +428,9 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         // An embedded recipe was created only with paired balanced depths.
         // Unrelated incomplete ordinary children must not change that identity.
         if(recipe.embeddedPrefix)pairedBalanced=j.pairedDepth!=0;
-        recipe.children.push_back(add(j,commands[i],j.count,j.depth,pairedBalanced?j.pairedDepth:0,true,recipe.embeddedPrefix?m:0));
+        const bool saveHalf=HollowCorrection() && !recipe.embeddedPrefix && SaveLevelHalf(j,commands[i],true);
+        recipe.children.push_back(add(j,commands[i],j.count,j.depth,pairedBalanced?j.pairedDepth:0,true,
+                                      recipe.embeddedPrefix?m:(saveHalf?j.count/2:0)));
         const bool needBalanced=recipe.staged&&!recipe.equalBalancedTerms;
         if(needBalanced&&recipe.embeddedPrefix&&coherent&&!j.hasControls&&!j.pairedDepth){
             const auto key=balancedKeys.find(i);
@@ -429,12 +438,13 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
             recipe.balancedPrefix=UseBalancedCutoffPrefix(j,commands[i],counts,canReuse,profile,
                 profile.empty()?-1:plannedPrefixOrientations.at(profile));
         }
-        recipe.children.push_back(add(j,commands[i],m,j.depth,j.pairedDepth,needBalanced,recipe.balancedPrefix?k:0,needBalanced?"balanced":""));
+        recipe.children.push_back(add(j,commands[i],m,j.depth,j.pairedDepth,needBalanced,
+                                      recipe.balancedPrefix?k:(saveHalf?m/2:0),needBalanced?"balanced":""));
         if(recipe.embeddedPrefix){
             // The view becomes ready only after its native source has a durable
             // completion marker. It consumes no worker slot.
             recipe.children.push_back(native.size());Job view=j;view.count=m;native.push_back(view);nativeCommands.emplace_back();
-        }else recipe.children.push_back(add(j,commands[i],m,j.depth,pairedBalanced?j.pairedDepth:0,true,0));
+        }else recipe.children.push_back(add(j,commands[i],m,j.depth,pairedBalanced?j.pairedDepth:0,true,saveHalf?m/2:0));
         if(needBalanced){
             recipe.children.push_back(add(j,commands[i],k,j.depth,j.pairedDepth,false,0));
             if(recipe.balancedPrefix){
@@ -520,7 +530,7 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         if(assembled[parent])return;
         const auto& recipe=recipes[parent];
         if(recipe.embeddedPrefix&&ready[recipe.children[0]]&&!ready[recipe.children[2]]){
-            native[recipe.children[2]]=CutoffPrefixView(native[recipe.children[0]],std::max(64,native[recipe.children[0]].count/8));
+            native[recipe.children[2]]=CutoffPrefixView(native[recipe.children[0]],CorrectionSamples(native[recipe.children[0]].count));
             ready[recipe.children[2]]=true;
         }
         if(recipe.balancedPrefix&&ready[recipe.children[1]]&&!ready[recipe.children[4]]){

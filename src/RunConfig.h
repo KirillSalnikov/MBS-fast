@@ -91,6 +91,7 @@ struct RunConfig
     int maxReflections;
     int threads;
     std::string cutoffProfile;
+    std::string hollowFocus; // One immutable pilot for all FullAuto workers.
     AdaptiveConvergenceLimits adaptive;
     std::vector<int> orientationPrefixCounts;
     std::vector<int> phiSubrules;

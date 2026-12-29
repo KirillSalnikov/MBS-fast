@@ -62,6 +62,31 @@ gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
     --k-eq 40 --ri 1.3116 0 --wavelength-um 0.532 --fullauto 0.04 --output results/FA40
 ```
 
+For **hollow hexagonal columns** (type 10), opt into the coherent CUDA
+profile with `--fullauto-hollow` and `--max-reflections 8`. This example uses
+the material-volume radius, a cavity depth of 0.4 times the height at each
+end and a 4% pointwise sampling target on all 181 requested angles.
+
+```bash
+mkdir -p results
+seq 0 180 > results/theta181.txt
+gpu/bin/mbs_po_gpu_float_ds_contour --method po --backend cuda \
+    --particle 10 1 0.7 48.81407483429036 --k-eq 200 \
+    --ri 1.3116 0 --wavelength-um 0.532 --max-reflections 8 \
+    --fullauto 0.04 --fullauto-hollow --theta-grid-file results/theta181.txt \
+    --fullauto-theta-start 181 --checkpoint --output results/FA200_hollow
+```
+
+FullAuto chooses the azimuth rule unless you set `--phi-points`.
+With `--fullauto-hollow`, `--fullauto-hollow-rule auto` uses a shifted
+3D lattice for a fixed 16 or 64 azimuths and an Owen-scrambled Sobol net
+otherwise. Select `lattice` or `sobol` explicitly to compare them.
+The profile keeps the depth-8 target, fits a nonuniform sampling density
+on an independent pilot and compensates beam pruning on matched orientations.
+The [hollow-column guide](docs/FULLAUTO_HOLLOW_RU.md) covers the estimator,
+GPU cache, checks and limitations. The baseline command remains available
+by omitting `--fullauto-hollow`.
+
 For an **orientation-averaged Mueller matrix** in coherent PO, choose
 one of three optional ways to handle the laboratory azimuth.
 

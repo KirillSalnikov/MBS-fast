@@ -32,9 +32,33 @@ __device__ double reflectance(double mu,double re,double im)
     return .5*(rs+(pr*pr+ps*ps)/(qr*qr+qs*qs));
 }
 __device__ double dot3(const double*a,const double*b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
-__device__ double fourier_norm(const AnalyticGpuPatch &p,const double*xy,double qx,double qy)
+// The control uses |F|^2, so the origin can be moved to any vertex.
+// Integrating the simplex in one direction gives a divided difference of
+// E(t) = exp(i*t/2) sinc(t/2). Use the middle vertex phase as origin to
+// maximize the denominator, even when two vertex phases coincide.
+__device__ double triangle_norm(double area,double u,double v,double w) {
+    const double lo=fmin(u,fmin(v,w)),hi=fmax(u,fmax(v,w));
+    const double mid=fmax(fmin(u,v),fmin(fmax(u,v),w));
+    const double a=.5*(hi-mid),b=.5*(mid-lo);
+    if(a+b<1e-8)return area*area;
+    double sa,ca,sb,cb;
+    sincos(a,&sa,&ca);sincos(b,&sb,&cb);
+    const double fa=a==0 ? 1:sa/a,fb=b==0 ? 1:sb/b;
+    const double re=ca*fa-cb*fb,im=sa*fa+sb*fb;
+    const double scale=area/(a+b);
+    return scale*scale*(re*re+im*im);
+}
+__device__ double fourier_norm(const AnalyticGpuPatch &p,const double*xy,double qx,double qy,bool simple)
 {
     xy+=2*p.firstVertex;double maximum=0;
+    if(simple && p.vertices==3)
+        return triangle_norm(p.area,qx*xy[0]+qy*xy[1],qx*xy[2]+qy*xy[3],qx*xy[4]+qy*xy[5]);
+    if(simple && p.vertices==4 && xy[0]==-xy[4] && xy[1]==-xy[5] && xy[2]==-xy[6] && xy[3]==-xy[7]) {
+        const double a=.5*(qx*(xy[2]-xy[0])+qy*(xy[3]-xy[1]));
+        const double b=.5*(qx*(xy[4]-xy[2])+qy*(xy[5]-xy[3]));
+        const double f=p.area*sinc_value(a)*sinc_value(b);
+        return f*f;
+    }
     for(int i=0;i<p.vertices;++i)maximum=fmax(maximum,fabs(qx*xy[2*i]+qy*xy[2*i+1]));
     double sr=0,si=0;
     if(maximum<1e-3)
@@ -59,17 +83,40 @@ __device__ double fourier_norm(const AnalyticGpuPatch &p,const double*xy,double 
     }
     double q2=qx*qx+qy*qy;return (sr*sr+si*si)/(q2*q2);
 }
+template<bool ReuseIncidence>
 __global__ void controls_kernel(const AnalyticGpuPatch*patches,int count,const double*xy,
     const double*frames,const double*theta,int rows,int phi,int orientations,int firstCell,int tileCells,
     double nr,double ni,double wave,double radius,int shadowMode,double*reflection,double*shadow)
 {
-    size_t index=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
-    size_t total=static_cast<size_t>(tileCells)*orientations;if(index>=total)return;
-    int pose=index/tileCells,cell=firstCell+index%tileCells,row=cell%rows,p=cell/rows;
-    const double*f=frames+pose*9;const double*u=f+6;double angle=theta[row];
+    const size_t j=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    const size_t index=ReuseIncidence ? size_t(blockIdx.y)*tileCells+j : j;
+    const size_t total=static_cast<size_t>(tileCells)*orientations;
+    if(!ReuseIncidence && index>=total)return;
+    const int pose=ReuseIncidence ? int(blockIdx.y) : int(index/tileCells);
+    const double*f=frames+pose*9;const double*u=f+6;
+    __shared__ double2 incidence[ReuseIncidence ? 32 : 1];
+    if(ReuseIncidence) {
+        // All azimuths and scattering angles share the incident direction
+        // and Fresnel coefficients. Publish them before the ragged tail exits.
+        if(threadIdx.x<unsigned(count)){
+            const double mu=dot3(patches[threadIdx.x].normal,u);
+            incidence[threadIdx.x]=make_double2(mu,mu>AnalyticFacetAverage::GrazingTolerance ?
+                reflectance(mu,nr,ni) : 0.);
+        }
+        __syncthreads();
+        if(j>=size_t(tileCells))return;
+    }
+    const int cell=firstCell+(ReuseIncidence ? int(j) : int(index%tileCells)),row=cell%rows,p=cell/rows;
+    const double angle=theta[row];
     if(nr==1 && ni==0){reflection[index]=0;shadow[index]=0;return;}
-    double st,ct,sp,cp;sincos(angle,&st,&ct);sincos(2*pi*p/phi,&sp,&cp);
-    if(angle==0 || angle==pi)st=0;
+    double st,ct,sp,cp;
+    if(ReuseIncidence) {
+        st=theta[rows+3*row];ct=theta[rows+3*row+1];
+        sp=theta[4*rows+2*p];cp=theta[4*rows+2*p+1];
+    }else{
+        sincos(angle,&st,&ct);sincos(2*pi*p/phi,&sp,&cp);
+        if(angle==0 || angle==pi)st=0;
+    }
     double v[3],rq[3],sq[3],k=2*pi/wave,h2=0,c2=0;
     for(int i=0;i<3;++i)
     {
@@ -83,20 +130,25 @@ __global__ void controls_kernel(const AnalyticGpuPatch*patches,int count,const d
     double r=0,s=0,area=0;
     for(int i=0;i<count;++i)
     {
-        const AnalyticGpuPatch &patch=patches[i];double mu=dot3(patch.normal,u);if(mu<=AnalyticFacetAverage::GrazingTolerance)continue;
+        const AnalyticGpuPatch &patch=patches[i];
+        double mu=ReuseIncidence ? incidence[i].x : dot3(patch.normal,u);
+        if(mu<=AnalyticFacetAverage::GrazingTolerance)continue;
         area+=mu*patch.area;
         if(h2>0)
         {
-            double nu=dot3(patch.normal,v),weight=h2*fmax(0.,c2+mu*nu)*reflectance(mu,nr,ni);
-            r+=weight*fourier_norm(patch,xy,dot3(rq,patch.horizontal),dot3(rq,patch.vertical))/(wave*wave);
+            const double fresnel=ReuseIncidence ? incidence[i].y : reflectance(mu,nr,ni);
+            double nu=dot3(patch.normal,v),weight=h2*fmax(0.,c2+mu*nu)*fresnel;
+            if(!ReuseIncidence || weight>0.)
+                r+=weight*fourier_norm(patch,xy,dot3(rq,patch.horizontal),dot3(rq,patch.vertical),ReuseIncidence)/(wave*wave);
         }
         if(shadowMode==0 && c2>0 && h2>0)
-            s+=c2*c2*mu*mu*fourier_norm(patch,xy,dot3(sq,patch.horizontal),dot3(sq,patch.vertical))/(wave*wave);
+            s+=c2*c2*mu*mu*fourier_norm(patch,xy,dot3(sq,patch.horizontal),dot3(sq,patch.vertical),ReuseIncidence)/(wave*wave);
     }
     if(shadowMode!=2 && (h2==0 || shadowMode==1))
     {
         double x=k*radius*st,env;
-        if(fabs(x)<1e-3){double q=x*x;env=1-q/8+q*q/192-q*q*q/9216;}
+        if(ReuseIncidence)env=theta[rows+3*row+2];
+        else if(fabs(x)<1e-3){double q=x*x;env=1-q/8+q*q/192-q*q*q/9216;}
         else env=2*j1(x)/x;
         s=c2*c2*env*env*area*area/(wave*wave);
     }
@@ -186,13 +238,15 @@ struct FacetWorkspace
     Memory<double>sampleReflection,sampleShadow;
     std::vector<AnalyticGpuPatch>hostPatches;
     std::vector<double>hostXY,hostTheta;
+    int tablePhi=0;
+    double tableWave=0.,tableRadius=0.;
     size_t reportedCount=0,reportedCells=0,reportedTile=0;
     bool reportedGpuSamples=false;
     size_t Allocations()const{return patch.allocations+xy.allocations+angles.allocations+frames.allocations+weights.allocations
         +reflection.allocations+shadow.allocations+sumReflection.allocations+sumShadow.allocations+sampleReflection.allocations+sampleShadow.allocations;}
     size_t Releases()const{return patch.releases+xy.releases+angles.releases+frames.releases+weights.releases
         +reflection.releases+shadow.releases+sumReflection.releases+sumShadow.releases+sampleReflection.releases+sampleShadow.releases;}
-    bool Bind(const AnalyticGpuModel &model,const std::vector<double> &theta)
+    bool Bind(const AnalyticGpuModel &model,const std::vector<double> &theta,int phi)
     {
         const bool same=hostPatches.size()==model.patches.size()
             && (hostPatches.empty() || std::memcmp(hostPatches.data(),model.patches.data(),hostPatches.size()*sizeof(AnalyticGpuPatch))==0)
@@ -202,9 +256,30 @@ struct FacetWorkspace
             if(!patch.Load(model.patches.data(),model.patches.size()) || !xy.Load(model.verticesXY.data(),model.verticesXY.size()))return false;
             hostPatches=model.patches;hostXY=model.verticesXY;
         }
-        if(hostTheta!=theta)
+        // The circular shadow envelope, sin/cos(theta) and sin/cos(phi)
+        // depend on the grid, never on a pose. Bound the extended table
+        // to 3 MiB and retain the original theta block for small tail tiles.
+        const int usePhi=model.reducedApertures && model.patches.size()<=32
+            && theta.size()<=65536 && phi<=65536 ? phi : 0;
+        if(hostTheta!=theta||usePhi!=tablePhi||
+           (usePhi && (tableWave!=model.wave || tableRadius!=model.circleRadius)))
         {
-            if(!angles.Load(theta.data(),theta.size()))return false;
+            if(usePhi){
+                auto table=theta;
+                table.reserve(4*theta.size()+2*phi);
+                for(double angle:theta){
+                    const double st=angle==0.||angle==pi ? 0. : std::sin(angle);
+                    const double x=2*pi/model.wave*model.circleRadius*st,q=x*x;
+                    const double envelope=std::fabs(x)<1.e-3 ? 1-q/8+q*q/192-q*q*q/9216 : 2*::j1(x)/x;
+                    table.push_back(st);table.push_back(std::cos(angle));table.push_back(envelope);
+                }
+                for(int p=0;p<phi;++p){
+                    table.push_back(std::sin(2*pi*p/phi));table.push_back(std::cos(2*pi*p/phi));
+                }
+                if(!angles.Load(table.data(),table.size()))return false;
+                tableWave=model.wave;tableRadius=model.circleRadius;
+            }else if(!angles.Load(theta.data(),theta.size()))return false;
+            tablePhi=usePhi;
             hostTheta=theta;
         }
         return true;
@@ -250,7 +325,10 @@ cudaError_t LaunchFacetTile(FacetWorkspace&cache,const AnalyticGpuModel&model,
 {
     const size_t elements=count*length;
     if(profile)profile->Mark(0);
-    controls_kernel<<<(elements+127)/128,128>>>(cache.patch.pointer,model.patches.size(),cache.xy.pointer,
+    const bool reuse=cache.tablePhi>0 && length>=128 && count<=65535;
+    const auto kernel=reuse ? controls_kernel<true> : controls_kernel<false>;
+    const dim3 grid(reuse ? (length+127)/128 : (elements+127)/128,reuse ? count:1);
+    kernel<<<grid,128>>>(cache.patch.pointer,model.patches.size(),cache.xy.pointer,
         cache.frames.pointer,cache.angles.pointer,rows,phi,count,first,length,model.indexReal,model.indexImag,
         model.wave,model.circleRadius,model.shadowMode,cache.reflection.pointer,cache.shadow.pointer);
     operation="launch analytic controls";cudaError_t status=cudaGetLastError();
@@ -345,7 +423,7 @@ static bool EvaluateAnalyticFacetGpuImpl(const AnalyticGpuModel &model,
     auto &cache=*entry;
     if(cache.pending)return invalid("analytic workspace already has a pending operation");
     const size_t allocationsBefore=cache.Allocations(),releasesBefore=cache.Releases();
-    if(!cache.Bind(model,theta)){
+    if(!cache.Bind(model,theta,phi)){
         if(cache.patch.status!=cudaSuccess)return failure("upload facet patches",cache.patch.status);
         if(cache.xy.status!=cudaSuccess)return failure("upload facet vertices",cache.xy.status);
         return failure("upload theta",cache.angles.status);

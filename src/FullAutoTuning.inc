@@ -10,10 +10,32 @@ mutable bool executionRecipePhiPilot=false,executionRecipeDispatchPipeline=false
 mutable std::vector<std::string> executionRecipeGpus,executionRecipeBase;
 mutable std::string executionRecipeAnglePilot,executionRecipeHash,executionRecipeCutoffBase;
 bool StagedCutoff()const{return cutoffPolicy=="staged"||cutoffPolicy=="staged-trace"||cutoffUpgrade;}
+std::vector<int> EstimatorDepths()const{
+    // At a shared prefix, (D6-D4)+(D8-D6) is simply D8-D4. Use this
+    // telescoping schedule from round zero so its variance and prefix
+    // stability are measured on the actual two terms. D8 is unchanged.
+    if(!config.hollowFocus.empty() && target==8 && !depthSharing)return {4,8};
+    std::vector<int> levels;
+    for(int d:{std::max(1,target-4),std::max(1,target-2),target})
+        if(levels.empty()||levels.back()!=d)levels.push_back(d);
+    return levels;
+}
+bool HollowCorrection()const{
+    return !config.hollowFocus.empty() && cutoffPolicy=="auto"
+        && !StagedCutoff() && config.useGpu && !go && coherent && target==8
+        && args.IsCatched("p") && args.GetIntValue("p",0)==10 && !UsesIntegratedPhi(args)
+        && !depthSharing;
+}
+const char* HollowThreshold()const{return eps<=.01?"1e-6":"1e-5";}
+int CutoffBlockMinimum()const{return HollowCorrection()?128:512;}
+int CorrectionMinimum()const{return HollowCorrection()?16:64;}
+int CorrectionSamples(int count)const{return std::max(CorrectionMinimum(),count/8);}
 std::string CutoffEstimator()const{
+    if(HollowCorrection())return CutoffBaseProfile()+"_paired_off_min16_v1";
     if(cutoffPolicy=="staged-trace")return "staged_fast_trace_balanced_off";
     return StagedCutoff()?"staged_fast_balanced_off":CutoffBaseProfile()+"_with_paired_off_correction";}
 std::string CutoffBaseProfile()const{
+    if(HollowCorrection())return std::string("importance-")+HollowThreshold();
     if(cutoffPolicy=="staged-trace")return "fast-trace";
     return (cutoffPolicy=="fast"||StagedCutoff())?"fast":"balanced";}
 const std::string& ExecutionHash()const{
@@ -31,6 +53,7 @@ const std::string& ExecutionHash()const{
     if(cutoffPolicy=="staged")s<<"staged-cutoff-v1 N N/8 N/64 min64\n";
     if(cutoffPolicy=="fast"||cutoffPolicy=="staged")s<<"cutoff-base "<<"fast"<<"-v1\n";
     if(cutoffPolicy=="staged-trace")s<<"staged-trace-v1 base-importance=1e-6 N N/8 N/64 min64\n";
+    if(HollowCorrection())s<<"conditional-importance "<<CutoffEstimator()<<'\n';
     if(!angleBatchPilotRecipe.empty())s<<"angle-batch-pilot "<<angleBatchPilotRecipe<<'\n';
     executionRecipeThreads=workerThreads;executionRecipeChunk=workerChunk;executionRecipePhiPilot=phiCutoffPilot;executionRecipeDispatchPipeline=dispatchPipeline;
     executionRecipeGpus=gpus;executionRecipeBase=base;executionRecipeAnglePilot=angleBatchPilotRecipe;
@@ -229,7 +252,7 @@ void TuneRotations(const std::vector<double>& x){
         <<",\"scope\":\"oriented-facet bijection plus all16 per-block relative equivalence and ratio perturbation bound; no production-convergence gate; fixed axes only\"}";Record(root+"/rotation_verification.json",report.str());
 }
 Samples ProfilePilot(const std::vector<double>& x,int n,const unsigned* seeds,double& cost){
-    std::vector<int> depths;for(int d:{std::max(1,target-4),std::max(1,target-2),target})if(depths.empty()||depths.back()!=d)depths.push_back(d);
+    const auto depths=EstimatorDepths();
     std::vector<Job> final;cost=0;
     for(size_t l=0;l<depths.size();++l){std::vector<Job> upper;
         if(l&&depthSharing&&selectedCutoff=="off"){
@@ -255,7 +278,7 @@ void TuneCutoffs(const std::vector<double>& input){
     // bias; uncertainty is measured from the complete eight combined replicas.
     tuneCutoffs=false;SetCutoff("off");cutoffError=0;
     balancedCorrection=!go;
-    Record(root+"/cutoff_calibration.json","{\"enabled\":true,\"selected\":"+Quoted(CutoffEstimator())+",\"physical_target\":\"off\",\"profile_search\":false,\"correction_fraction\":0.125,\"minimum_block\":512,\"supported\":"+std::string(balancedCorrection?"true":"false")+"}");
+    Record(root+"/cutoff_calibration.json","{\"enabled\":true,\"selected\":"+Quoted(CutoffEstimator())+",\"physical_target\":\"off\",\"profile_search\":false,\"correction_fraction\":0.125,\"minimum_block\":"+Number(CutoffBlockMinimum())+",\"supported\":"+std::string(balancedCorrection?"true":"false")+"}");
 }
 void TuneTracing(const std::vector<double>& x){
 #ifdef MBS_GPU_FP32

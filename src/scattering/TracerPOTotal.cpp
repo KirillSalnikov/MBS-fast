@@ -26,9 +26,11 @@
 #include "cuda/GpuAnalyticFacet.h"
 #include <array>
 #include "Sobol.h"
+#include "HollowHaar.h"
 #include "cuda/GpuSupport.h"
 #ifdef USE_CUDA
 #include "cuda/GpuConvexQueue.h"
+#include "cuda/GpuBeamReuse.h"
 #include "cuda/GpuTraceCapacity.h"
 #include "BigIntegerUtils.hh"
 #endif
@@ -5412,6 +5414,116 @@ TracerPOTotal::BuildEulerOrientations(int nBeta, int nGamma,
     return result;
 }
 
+// Use a reserved scramble, separate from all eight production replicas.
+// Fit two second moments: the paired depth increment at exact backscatter
+// and the shallow intensity in the rear band. Both use the same D4 traces.
+// No production observations or external reference enter the fit.
+std::string TracerPOTotal::HollowPilot(Particle *particle,double wave,int shift)
+{
+    constexpr int count=1024,block=64,azimuths=8,angles=16;
+    TracerPOTotal probe(particle,6,"");
+    HandlerPOTotal handler(particle,&probe.m_incidentLight,1,wave);
+    HandlerPOTotal rear(particle,&probe.m_incidentLight,angles-1,wave);
+    for(auto *h:{&handler,&rear}) {
+        h->isCoh=true;
+        h->SetFullOnly(true);
+        h->m_cutoffProfileName="off";
+        h->m_beamCutoffJRel=h->m_beamCutoffAreaRel=h->m_beamCutoffImportanceRel=0.;
+    }
+    handler.SetScatteringSphere(ScatteringRange(0,M_PI,1,1));
+    rear.SetScatteringSphere(ScatteringRange(DegToRad(110.),DegToRad(170.),azimuths,angles-1));
+    probe.SetHandler(&handler);
+    auto& scatter=*probe.m_scattering;
+    rear.SetScattering(&scatter);
+    scatter.m_wave=wave;
+    scatter.m_cutoffProfileName="off";
+    scatter.restriction=std::numeric_limits<double>::infinity();
+    scatter.m_traceCutoffJRel=scatter.m_traceCutoffAreaRel=scatter.m_traceCutoffImportanceRel=0.;
+
+    Sobol3D sobol(9001);
+    std::vector<double> u(count),v(count),delta(count),band(count);
+    std::vector<std::array<double,angles>> intensity(count);
+    const auto m11=[](Arr2DC& f,int p,int t) {
+        return .5*(norm(f(p,t,0,0))+norm(f(p,t,0,1))+norm(f(p,t,1,0))+norm(f(p,t,1,1)));
+    };
+    std::vector<WeightedOrientation> poses(block);
+    for(int start=0;start<count;start+=block) {
+        for(int i=0;i<block;++i) {
+            double w;
+            const int j=start+i;
+            sobol.next(u[j],v[j],w);
+            poses[i]=WeightedOrientation(std::acos(1-u[j]),M_PI*v[j]/6,1.);
+            poses[i].alpha=2*M_PI*w;
+        }
+        for(int depth:{4,6}) {
+            scatter.SetMaxReflections(depth);
+            double incoming=0,outgoing=0;
+            std::vector<PreparedOrientation> prepared;
+            probe.PrepareOrientationProbe(poses,prepared,incoming,outgoing);
+            ParallelExceptionState error;
+            #pragma omp parallel
+            {
+                Arr2D m(2,2,4,4),rearM(azimuths+1,angles,4,4);
+                m.ClearArr();
+                rearM.ClearArr();
+                std::vector<Arr2DC> field(1,Arr2DC(2,2,2,2));
+                std::vector<Arr2DC> rearField(1,Arr2DC(azimuths+1,angles,2,2));
+                #pragma omp for schedule(dynamic,4)
+                for(int i=0;i<block;++i) {
+                    if(error.Failed()) continue;
+                    try {
+                        auto& f=field[0];
+                        f.ClearArr();
+                        handler.HandleBeamsToLocal(prepared[i],m,field,nullptr);
+                        const double power=m11(f,0,1);
+                        delta[start+i]+=depth==6 ? power : -power;
+                        if(depth==4) {
+                            auto& g=rearField[0];
+                            g.ClearArr();
+                            rear.HandleBeamsToLocal(prepared[i],rearM,rearField,nullptr);
+                            for(int t=0;t<angles;++t) {
+                                double sum=0.;
+                                for(int p=0;p<azimuths;++p)sum+=m11(g,p,t);
+                                intensity[start+i][t]=sum/azimuths;
+                            }
+                        }
+                    } catch(...) {error.Capture();}
+                }
+            }
+            error.Rethrow();
+        }
+    }
+    // Fixed reduction order makes the recipe reproducible across thread counts.
+    // Scale each band direction by its own pilot mean to avoid selecting
+    // only the brightest scattering angle.
+    for(int t=0;t<angles;++t) {
+        double mean=0.;
+        for(const auto& row:intensity)mean+=row[t];
+        mean/=count;
+        if(!(mean>0.)||!std::isfinite(mean))continue;
+        for(int i=0;i<count;++i) {
+            const double x=intensity[i][t]/mean;
+            band[i]+=x*x;
+        }
+    }
+    for(double& x:delta)x*=x;
+    const auto fit=[&](const std::vector<double>& x,const std::vector<double>& weights) {
+        double mass=0.,mean=0.,variance=0.;
+        for(int i=0;i<count;++i) {
+            const double w=weights[i];
+            mass+=w;mean+=w*x[i];
+        }
+        if(!(mass>0.)||!std::isfinite(mass))return HollowHaar::Focus{.5,.5};
+        mean/=mass;
+        for(int i=0;i<count;++i) {
+            const double a=x[i]-mean;
+            variance+=a*a*weights[i];
+        }
+        return HollowHaar::Focus{std::max(0.,std::min(1.,mean)),std::max(.001,std::sqrt(variance/mass))};
+    };
+    return HollowHaar::Proposal{fit(u,delta),fit(v,delta),fit(u,band),fit(v,band),shift}.encode();
+}
+
 void TracerPOTotal::PrepareOrientationProbe(
     const std::vector<WeightedOrientation> &orientations,
     std::vector<PreparedOrientation> &prepared,
@@ -5651,6 +5763,7 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
 
     const double cosBetaSym = cos(betaSym),weight = 1.0 / nOrient;
     std::vector<WeightedOrientation> orientations(nOrient);
+    bool weightedHaar=false, useLattice=false;
     if(!m_haarAlpha)
     {
         Sobol2D sobol(seed);std::vector<double> su,sv;
@@ -5671,13 +5784,33 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
             if(nOrient>std::numeric_limits<int>::max()/2)throw std::invalid_argument("Haar mirror audit count overflows");
             nOrient*=2;orientations.resize(nOrient);}
         const double sampledGamma=(m_haarMirrorAudit||m_mirrorGamma)?.5*gammaSym:gammaSym;
+        // A paired mirror audit must draw exactly the same base as the
+        // reconstructed half, then reflect its partner with the same weight.
+        const bool sector=(m_mirrorGamma || m_haarMirrorAudit) && !rotationAudit
+            && std::abs(cosBetaSym)<1.e-12 && std::abs(6*sampledGamma-M_PI)<1.e-12
+            && dynamic_cast<const ConcaveHexagonal*>(m_particle);
+        weightedHaar=sector && !m_hollowFocus.empty();
+        useLattice=weightedHaar && HollowHaar::isLattice(m_hollowFocus);
+        HollowHaar::ShiftedLattice lattice;
+        HollowHaar::Joint density{};
+        int bits=0;
+        if(weightedHaar) {
+            const auto proposal=HollowHaar::Proposal::decode(m_hollowFocus);
+            density=proposal.density(m_scattering->m_wave/(2*M_PI*m_particle->LongRadius()));
+            bits=proposal.bits;
+            if(useLattice)lattice.reset(seed);
+        }
         Sobol3D haar(seed);
         haar.seek(m_sobolOffset);
         for (int i=0;i<baseCount;++i)
         {
-            double u,v,w;haar.next(u,v,w);
+            double u,v,w;
+            if(useLattice)lattice.get(std::uint32_t(m_sobolOffset)+std::uint32_t(i),u,v,w);
+            else haar.next(u,v,w);
             const int index=pairs?2*i:i;
-            orientations[index]=WeightedOrientation(std::acos(1-(1-cosBetaSym)*u),sampledGamma*v,1./nOrient);
+            const double jacobian=weightedHaar ? density(u,v) : 1.;
+            if(bits>0&&bits<32)w=HollowHaar::shift(w,bits);
+            orientations[index]=WeightedOrientation(std::acos(1-(1-cosBetaSym)*u),sampledGamma*v,jacobian/nOrient);
             orientations[index].alpha=2*M_PI*w;
             if(m_haarMirrorAudit){orientations[index+1]=orientations[index];
                 orientations[index+1].gamma=gammaSym-orientations[index].gamma;
@@ -5695,7 +5828,8 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
             }
         }
         if(m_mpiRank==0)
-            std::cout << "Full Haar alpha: third Owen-Sobol dimension, uniform alpha in [0,360) deg" << std::endl;
+            std::cout << "Full Haar alpha: third " << (useLattice?"shifted rank-one lattice":"Owen-Sobol")
+                      << " dimension, uniform alpha in [0,360) deg" << std::endl;
         if(m_mpiRank==0&&(m_mirrorGamma||m_haarMirrorAudit))
             std::cout<<"Haar mirror: "<<baseCount<<" base points, sampled gamma=0.."<<RadToDeg(sampledGamma)
                      <<" deg; partners (beta,Gamma-gamma,-alpha), "
@@ -5703,9 +5837,9 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
     }
 
     std::ostringstream label;
-    label << "Sobol Owen(seed=" << seed << ")";
+    label << (useLattice?"Shifted rank-one lattice(seed=":"Sobol Owen(seed=") << seed << ")";
     if(m_sobolOffset)label<<" offset="<<m_sobolOffset;
-    TraceWeightedOrientations(orientations, label.str(), betaSym,gammaSym);
+    TraceWeightedOrientations(orientations, label.str(), betaSym,gammaSym,weightedHaar);
 }
 
 void TracerPOTotal::TraceFromSobolRing(int nBeta, int nGamma,
@@ -6079,7 +6213,7 @@ static bool PrepareIndependentLowerIfNeeded(HandlerPO &handler, Range &beams,
 
 void TracerPOTotal::TraceWeightedOrientations(
     const std::vector<WeightedOrientation> &orientations,
-    const std::string &label, double betaSym, double gammaSym)
+    const std::string &label, double betaSym, double gammaSym, bool weightedHaar)
 {
     DevTimeline::Mark("t_begin");
     int nOrient = (int)orientations.size();
@@ -6115,8 +6249,11 @@ void TracerPOTotal::TraceWeightedOrientations(
         if(m_mpiSize!=1||lastPrefix>=nOrient||computeNoShadow||m_analyticBackscatter
             ||m_analyticFacetSamples||m_analyticAzimuthGaussian)
             throw std::runtime_error("orientation prefix output requires one-rank native PO without diagnostic or no-shadow outputs");
+        // A Sobol change of variables contributes J(point)/N. The Jacobian
+        // is independent of count and offset. A prefix of m points is
+        // exactly rescaled by N/m as in the equal-weight path.
         for(const auto& orientation:orientations)
-            if(std::fabs(orientation.weight-1./nOrient)>1e-14/nOrient)
+            if(!weightedHaar && std::fabs(orientation.weight-1./nOrient)>1e-14/nOrient)
                 throw std::runtime_error("orientation prefix output requires equally weighted orientations");
     }
     const bool pairedHollow = m_pairedDepth && dynamic_cast<const ConcaveHexagonal *>(m_particle)
@@ -6189,6 +6326,7 @@ void TracerPOTotal::TraceWeightedOrientations(
     }
 
     std::unique_ptr<AnalyticFacetAverage::Control> facetControl;
+    AnalyticGpuModel facetModel;
     std::vector<std::array<AnalyticBackscatter::Vec,3>> bodyFrames;
     std::vector<double> facetReflectionCells,facetShadowCells,facetRawSamples,facetRawNS;
     std::vector<AnalyticFacetAverage::Components> facetSampleControls;
@@ -6242,6 +6380,10 @@ void TracerPOTotal::TraceWeightedOrientations(
         const ::complex ri=geometry.GetRefractiveIndex();
         facetControl.reset(new AnalyticFacetAverage::Control(faces,std::complex<double>(real(ri),imag(ri)),
             m_scattering->m_wave,facetTheta,shadowOff ? "off":m_analyticShadowControl,m_analyticMeanCache,m_analyticMeanReferenceGrid,m_analyticMeanThreads,handlerPO->IsGpuEnabled()));
+        if(handlerPO->IsGpuEnabled()){
+            facetModel=facetControl->GpuModel();
+            facetModel.reducedApertures=!m_hollowFocus.empty();
+        }
         if(!facetControl->SupportsDomain(betaSym,gammaSym))
             throw std::runtime_error("analytic facet control cannot verify this orientation symmetry.\n  Fix: use --symmetry 1 1.");
         facetReflectionCells.assign(static_cast<size_t>(facetAz)*facetRows,0);
@@ -6302,6 +6444,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         int end=0, collected=0;
         double incoming=0,outgoing=0,extinction=0;
         std::unique_ptr<Arr2D> matrix;
+        std::vector<double> reflection,shadow;
     };
     std::vector<PartialPrefix> extraPrefixes;
     // Disjoint intervals allow orientation producers to finish out of order.
@@ -6312,6 +6455,8 @@ void TracerPOTotal::TraceWeightedOrientations(
         part.end=count;
         part.matrix.reset(new Arr2D(nAz+1,nZen+1,4,4));
         part.matrix->ClearArr();
+        part.reflection.assign(facetReflectionCells.size(),0.);
+        part.shadow.assign(facetShadowCells.size(),0.);
         extraPrefixes.push_back(std::move(part));
     }
     if(lastPrefix){
@@ -6432,14 +6577,40 @@ void TracerPOTotal::TraceWeightedOrientations(
     double prepareCpuSeconds = 0.0;
     std::vector<Beam> outBeams;
     long long count = 0;
+    const bool reuseHost=!m_preparedReuseKey.empty() && PreparedReuse::Cache().limit>0;
     const auto parallelSetupStarted=std::chrono::steady_clock::now();
     m_scattering->PrepareForParallelTrace();
     const double parallelSetupSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-parallelSetupStarted).count();
 
+#ifdef USE_CUDA
+    // Only the first refinement intervals of the coarse hollow-column
+    // level recur with new theta rows. Keep independent pilots and large
+    // one-shot intervals out of the resident working set.
+    GpuBeamReuse::Session gpuReplay;
+    if(handlerPO->IsGpuEnabled() && handlerPO->isCoh && !handlerPO->IsFftEnabled()
+       && !m_hollowFocus.empty() && !m_preparedReuseKey.empty() && m_haarAlpha && m_mpiSize==1 && !m_pairedDepth
+       && !m_phiBandlimit && !m_phiFourier && !computeNoShadow && !analyticControl
+       && !m_analyticFacetSamples && !m_analyticAzimuthGaussian
+       && !m_scattering->m_gpuTracePrefilter && !EnvEnabled("MBS_GPU_OVERLAP_ANALYTIC_PACK")
+       && !EnvEnabled("MBS_GPU_TRACE_HYBRID") && !EnvEnabled("MBS_GPU_TRACE_CONVEX_DIRECT")
+       && dynamic_cast<const ConcaveHexagonal*>(m_particle)
+       && m_scattering->GetMaxReflections()==4 && nOrient<=1024
+       && m_sobolOffset>0 && m_sobolOffset<2048) {
+        std::string recipe=m_preparedReuseKey;
+        recipe.append(reinterpret_cast<const char*>(&nOrient),sizeof(nOrient));
+        for(const auto& q:orientations) {
+            const double pose[]={q.beta,q.gamma,q.alpha,q.qx,q.qy,q.qz,q.qw,q.weight};
+            recipe.append(reinterpret_cast<const char*>(pose),sizeof(pose));
+            recipe.push_back(q.useQuaternion?'q':'e');
+        }
+        gpuReplay.Open(recipe);
+    }
+#endif
     struct PreparedBlock
     {
         int start=0,count=0;
         bool memoryAccounted=false;
+        bool replay=false;
         std::vector<PreparedOrientation> prepared;
         std::vector<PreparedOrientation> lower;
         std::vector<double> energies,outputEnergies;
@@ -6467,13 +6638,14 @@ void TracerPOTotal::TraceWeightedOrientations(
         && dynamic_cast<const Hexagonal *>(m_particle);
     const bool compactConvex = dynamic_cast<ScatteringConvex *>(m_scattering)
         && (compactSetting ? std::strcmp(compactSetting, "1") == 0 : deepFaceted || deepPrism);
-    const bool compactRosette = !m_pairedDepth && handlerPO->isCoh
-        && dynamic_cast<const BulletRosette *>(m_particle)
+    const bool compactNonConvex = !m_pairedDepth && handlerPO->isCoh
+        && (dynamic_cast<const BulletRosette *>(m_particle)
+            || (!m_hollowFocus.empty() && dynamic_cast<const ConcaveHexagonal *>(m_particle)))
         && (!compactSetting || std::strcmp(compactSetting, "0") != 0);
     const bool automaticRootSplit = !std::getenv("MBS_ROSETTE_ROOT_SPLIT") &&
         handlerPO->IsGpuEnabled() && !m_scattering->m_gpuTracePrefilter &&
         !EnvEnabled("MBS_GPU_TRACE_HYBRID");
-    const bool useRootSplit = compactRosette && heavyRosette &&
+    const bool useRootSplit = compactNonConvex && heavyRosette &&
         (automaticRootSplit || EnvEnabled("MBS_ROSETTE_ROOT_SPLIT"));
     auto prepareBlock = [&](int iStart,int thisChunk,bool allowResident,int prepareThreads)
     {
@@ -6504,6 +6676,12 @@ void TracerPOTotal::TraceWeightedOrientations(
         ParallelExceptionState parallelError;
 
 #ifdef USE_CUDA
+        if(gpuReplay.Restore(iStart,chunkPrepared,block.energies,block.outputEnergies)) {
+            // Do not feed empty host lists into the RAM predictor.
+            block.replay=block.memoryAccounted=true;
+            block.seconds=std::chrono::duration<double>(std::chrono::high_resolution_clock::now()-tp1).count();
+            return block;
+        }
         const bool directRequested=allowResident && EnvEnabled("MBS_GPU_TRACE_CONVEX_DIRECT");
         const bool directModeEligible=!m_phiBandlimit && (!facetControl||residentFacetControl) && !analyticControl
             && !m_analyticFacetSamples && !m_analyticAzimuthGaussian
@@ -6718,7 +6896,7 @@ void TracerPOTotal::TraceWeightedOrientations(
             packed.shareTeam = shareRootTeam;
             ScatteringConvex *convex = compactConvex
                 ? dynamic_cast<ScatteringConvex *>(localScatter) : nullptr;
-            ScatteringNonConvex *nonconvex = compactRosette
+            ScatteringNonConvex *nonconvex = compactNonConvex
                 ? dynamic_cast<ScatteringNonConvex *>(localScatter) : nullptr;
             double localRotationSeconds = 0.0;
             double localTraceSeconds = 0.0;
@@ -6737,7 +6915,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 const WeightedOrientation &orientation = orientations[idx];
                 double weight = orientation.weight;
                 std::string reuseKey;
-                if(!m_preparedReuseKey.empty()){
+                if(reuseHost){
                     reuseKey=m_preparedReuseKey;
                     const double pose[]={orientation.beta,orientation.gamma,orientation.alpha,orientation.qx,orientation.qy,orientation.qz,orientation.qw,weight};
                     reuseKey.append(reinterpret_cast<const char*>(pose),sizeof(pose));reuseKey.push_back(orientation.useQuaternion?'q':'e');
@@ -6902,14 +7080,16 @@ void TracerPOTotal::TraceWeightedOrientations(
 #else
                 block.energies[i] = localScatter->GetIncedentEnergy() * weight;
 #endif
-                const size_t reuseBytes=sizeof(PreparedReuse::Value)+PreparedReuse::Value::PreparedBytes(chunkPrepared[i])
-                    +(m_pairedDepth?PreparedReuse::Value::PreparedBytes(block.lower[i]):0);
-                if(ok&&!reuseKey.empty()&&reuseBytes*size_t(nOrient)<=PreparedReuse::Cache().limit){
-                    PreparedReuse::Value value;value.upper=chunkPrepared[i];if(m_pairedDepth)value.lower=block.lower[i];
-                    value.incoming=block.energies[i];value.outgoing=block.outputEnergies[i];
+                if(ok && reuseHost){
                     // Avoid streaming large production sets through a cache
                     // that cannot hold even one complete per-seed job.
-                    PreparedReuse::Put(reuseKey,std::move(value));
+                    const size_t bytes=sizeof(PreparedReuse::Value)+PreparedReuse::Value::PreparedBytes(chunkPrepared[i])
+                        +(m_pairedDepth?PreparedReuse::Value::PreparedBytes(block.lower[i]):0);
+                    if(bytes<=PreparedReuse::Cache().limit/size_t(nOrient)){
+                        PreparedReuse::Value value;value.upper=chunkPrepared[i];if(m_pairedDepth)value.lower=block.lower[i];
+                        value.incoming=block.energies[i];value.outgoing=block.outputEnergies[i];
+                        PreparedReuse::Put(reuseKey,std::move(value));
+                    }
                 }
                 localBeams.clear();
                 if (profileOrientation)
@@ -6965,7 +7145,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 <<" thread_cpu_sum_s="<<(s.cpuAvailable?s.cpu+(shareRootTeam?0:helperCpuSeconds+rayPrepareCpu):-1)
                 <<" rss_before_MiB="<<rssBefore/1024.<<" rss_after_MiB="<<ReadProcessRssKb()/1024.
                 <<" hwm_MiB="<<ReadProcessStatusKb("VmHWM:")/1024.
-                <<" compact_returned_beams="<<((compactRosette||compactConvex)?1:0)
+                <<" compact_returned_beams="<<((compactNonConvex||compactConvex)?1:0)
                 <<" scratch_estimate_MiB="<<scratchEstimate/1048576.<<" scratch_budget_MiB="<<scratchBudget/1048576.
                 <<" task_semantics=assigned_including_cache_or_failed_skip cpu_clock_scope=thread_region_including_barrier"
                 <<" scratch_policy="<<(fineSchedule?"admission_estimate_not_growth_limit":"legacy");
@@ -7074,7 +7254,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 std::vector<double>& reflection, std::vector<double>& shadow,
                 std::vector<AnalyticFacetAverage::Components>* samples) {
             std::string error;
-            if (!EvaluateAnalyticFacetGpu(facetControl->GpuModel(), bodyFrames, weights,
+            if (!EvaluateAnalyticFacetGpu(facetModel, bodyFrames, weights,
                     facetTheta, nAz, reflection, shadow, samples, &error))
                 throw std::runtime_error("CUDA analytic aperture kernel failed: " + error);
         };
@@ -7082,6 +7262,9 @@ void TracerPOTotal::TraceWeightedOrientations(
                                                   const std::vector<double>& shadow) {
             ResidentFacetControl::Accumulate(reflection, shadow,
                 facetReflectionCells, facetShadowCells, prefixReflection, prefixShadow, collectPrefix);
+            if(part)for(size_t cell=0;cell<reflection.size();++cell){
+                part->reflection[cell]+=reflection[cell];part->shadow[cell]+=shadow[cell];
+            }
         };
         // Paired depth on the CPU: one diffraction pass per orientation gives
         // both depths (docs/PAIRED_DEPTH_SHARED_PASS.md). The upper loop below
@@ -7179,7 +7362,7 @@ void TracerPOTotal::TraceWeightedOrientations(
                 if(EnvEnabled("MBS_GPU_OVERLAP_ANALYTIC_PACK")&&!m_analyticFacetSamples&&!analyticControl
                     &&!m_analyticAzimuthGaussian&&!computeNoShadow&&!handlerPO->IsFftEnabled()){
                     AnalyticFacetGpuPending pending;bool supported=false;
-                    if(!pending.Prepare(facetControl->GpuModel(),poses,weights,facetTheta,nAz,supported,&analyticError))
+                    if(!pending.Prepare(facetModel,poses,weights,facetTheta,nAz,supported,&analyticError))
                         throw std::runtime_error("CUDA analytic overlap preparation failed: "+analyticError);
                     const double preflightSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-controlStarted).count();
                     if(supported){
@@ -7223,7 +7406,7 @@ void TracerPOTotal::TraceWeightedOrientations(
             const auto diffractionStarted=std::chrono::steady_clock::now();
             for (int gpuStart = usedAnalyticPackOverlap?thisChunk:0; gpuStart < thisChunk; )
             {
-                int gpuBatchSize = handlerPO->SelectGpuOrientationBatchSize(
+                int gpuBatchSize = block.replay ? thisChunk : handlerPO->SelectGpuOrientationBatchSize(
                     chunkPrepared, gpuStart, thisChunk - gpuStart);
                 // Per-orientation raw diagnostics require a single-orientation
                 // batch. Normal production aggregation keeps the optimized batch
@@ -7254,6 +7437,12 @@ void TracerPOTotal::TraceWeightedOrientations(
                         if(pairedUsed)for(int i=gpuStart;i<gpuEnd;++i)sharedGpu[i]=1;
                     }
                 }
+#endif
+#ifdef USE_CUDA
+                if(gpuReplay.Active() && gpuStart==0 && gpuEnd==thisChunk)
+                    ok=gpuReplay.Evaluate(*handlerPO,iStart,chunkPrepared,chunkEnergies,chunkOutputEnergies,
+                                          localM,localM_ns);
+                else
 #endif
                 if (ok && !pairedUsed)
                     ok = handlerPO->IsFftEnabled()
@@ -7440,7 +7629,8 @@ void TracerPOTotal::TraceWeightedOrientations(
                     if(facetControl)
                         for(size_t cell=0;cell<facetReflectionCells.size();++cell)
                         {facetReflectionCells[cell]+=localFacetRef[cell];facetShadowCells[cell]+=localFacetShadow[cell];
-                            if(collectPrefix){prefixReflection[cell]+=localFacetRef[cell];prefixShadow[cell]+=localFacetShadow[cell];}}
+                            if(collectPrefix){prefixReflection[cell]+=localFacetRef[cell];prefixShadow[cell]+=localFacetShadow[cell];}
+                            if(part){part->reflection[cell]+=localFacetRef[cell];part->shadow[cell]+=localFacetShadow[cell];}}
                     for (int p = 0; p < nAz; ++p)
                         for (int t = 0; t <= nZen; ++t) {
                             handlerPO->M.insert(p, t, localM(p, t));
@@ -7792,7 +7982,10 @@ void TracerPOTotal::TraceWeightedOrientations(
         PreparedBlock block=prepareBlock(start,size,true,preparationThreads);processBlock(block);start+=size;
         releasePreparedBlock(block,consumerReleaseSeconds);
     }
-    if(!m_preparedReuseKey.empty()){
+#ifdef USE_CUDA
+    gpuReplay.Commit();
+#endif
+    if(reuseHost){
         const auto& reuse=PreparedReuse::Cache();
         std::ostringstream log;log<<"Prepared trace reuse: hits="<<reuse.hits<<" misses="<<reuse.misses
             <<" cached_MiB="<<reuse.bytes/1048576.<<" limit_MiB="<<reuse.limit/1048576.;
@@ -7809,14 +8002,20 @@ void TracerPOTotal::TraceWeightedOrientations(
     if(lastPrefix){
         if(prefixCollected!=lastPrefix)
             throw std::runtime_error("orientation prefix accumulator count mismatch");
-        const double scale=double(nOrient)/lastPrefix;
-        for(size_t cell=0;cell<prefixReflection.size();++cell){prefixReflection[cell]*=scale;prefixShadow[cell]*=scale;}
-        if(m_mirrorGamma&&m_haarAlpha&&facetControl){
-            const auto oldRef=prefixReflection,oldShadow=prefixShadow;
-            for(int p=0;p<nAz;++p)for(int t=0;t<facetRows;++t){const size_t cell=size_t(p)*facetRows+t,other=size_t((nAz-p)%nAz)*facetRows+t;
-                prefixReflection[cell]=.5*(oldRef[cell]+oldRef[other]);prefixShadow[cell]=.5*(oldShadow[cell]+oldShadow[other]);}
-        }
-        const auto writePrefix=[&](Arr2D& matrix,double extinction,const std::string& suffix,int length,double incoming,double outgoing){
+        const auto normalizeControls=[&](std::vector<double>& ref,std::vector<double>& shadow,int length){
+            const double scale=double(nOrient)/length;
+            for(size_t cell=0;cell<ref.size();++cell){ref[cell]*=scale;shadow[cell]*=scale;}
+            if(m_mirrorGamma&&m_haarAlpha&&facetControl){
+                for(int p=1;p<nAz-p;++p)for(int t=0;t<facetRows;++t){
+                    const size_t cell=size_t(p)*facetRows+t,other=size_t(nAz-p)*facetRows+t;
+                    ref[cell]=ref[other]=.5*(ref[cell]+ref[other]);
+                    shadow[cell]=shadow[other]=.5*(shadow[cell]+shadow[other]);
+                }
+            }
+        };
+        const auto writePrefix=[&](Arr2D& matrix,double extinction,const std::string& suffix,int length,
+                                   double incoming,double outgoing,const std::vector<double>& refCells,
+                                   const std::vector<double>& shadowCells){
             const double scale=double(nOrient)/length;
             for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)for(int i=0;i<4;++i)for(int j=0;j<4;++j)matrix(p,t,i,j)*=scale;
             if(m_mirrorGamma)ApplyMirrorGammaMueller(matrix,nAz,nZen);
@@ -7825,8 +8024,8 @@ void TracerPOTotal::TraceWeightedOrientations(
                 std::ofstream summary((name+"_analytic_facets.tsv").c_str());summary<<std::setprecision(17)
                     <<"theta_deg\traw_M11\treflection_mean\tshadow_mean\tsampled_reflection\tsampled_shadow\tresidual_mean\thybrid_M11\trefinement\tsetup_seconds\treflection_weight\tshadow_weight"<<boundColumn;
                 for(int t=0;t<facetRows;++t){const auto known=facetControl->Mean(t);const double wr=facetWeights[t][0],ws=facetWeights[t][1];double raw=0,ref=0,shadow=0;
-                    for(int p=0;p<nAz;++p){const size_t cell=size_t(p)*facetRows+t;raw+=matrix(p,t,0,0)/nAz;ref+=prefixReflection[cell]/nAz;shadow+=prefixShadow[cell]/nAz;
-                        matrix(p,t,0,0)+=wr*(known.reflection-prefixReflection[cell])+(shadowOff?0:ws*(known.shadow-prefixShadow[cell]));}
+                    for(int p=0;p<nAz;++p){const size_t cell=size_t(p)*facetRows+t;raw+=matrix(p,t,0,0)/nAz;ref+=refCells[cell]/nAz;shadow+=shadowCells[cell]/nAz;
+                        matrix(p,t,0,0)+=wr*(known.reflection-refCells[cell])+(shadowOff?0:ws*(known.shadow-shadowCells[cell]));}
                     summary<<RadToDeg(facetTheta[t])<<'\t'<<raw<<'\t'<<known.reflection<<'\t'<<(shadowOff?0:known.shadow)<<'\t'<<ref<<'\t'<<(shadowOff?0:shadow)
                         <<'\t'<<raw-wr*ref-(shadowOff?0:ws*shadow)<<'\t'<<raw+wr*(known.reflection-ref)+(shadowOff?0:ws*(known.shadow-shadow))
                         <<'\t'<<facetControl->RefinementError()<<'\t'<<facetSetupSeconds<<'\t'<<wr<<'\t'<<ws<<'\t'<<facetControl->RowRefinementError(t)<<'\n';}
@@ -7845,13 +8044,20 @@ void TracerPOTotal::TraceWeightedOrientations(
             if(j+1<extraPrefixes.size()){
                 auto& next=extraPrefixes[j+1];
                 for(int p=0;p<nAz;++p)for(int t=0;t<=nZen;++t)next.matrix->insert(p,t,(*current.matrix)(p,t));
+                for(size_t cell=0;cell<current.reflection.size();++cell){
+                    next.reflection[cell]+=current.reflection[cell];next.shadow[cell]+=current.shadow[cell];
+                }
                 next.incoming+=current.incoming;next.outgoing+=current.outgoing;
                 next.extinction+=current.extinction;next.collected+=current.collected;
             }
-            writePrefix(*current.matrix,current.extinction,"",current.end,current.incoming,current.outgoing);
+            normalizeControls(current.reflection,current.shadow,current.end);
+            writePrefix(*current.matrix,current.extinction,"",current.end,current.incoming,current.outgoing,
+                        current.reflection,current.shadow);
         }
-        writePrefix(*prefixMatrices,prefixExtinction,"",lastPrefix,prefixIncoming,prefixOutgoing);
-        if(m_pairedDepth)writePrefix(*prefixLowerMatrices,prefixLowerExtinction,"_depth"+std::to_string(m_pairedDepth),lastPrefix,prefixIncoming,prefixOutgoing);
+        normalizeControls(prefixReflection,prefixShadow,lastPrefix);
+        writePrefix(*prefixMatrices,prefixExtinction,"",lastPrefix,prefixIncoming,prefixOutgoing,prefixReflection,prefixShadow);
+        if(m_pairedDepth)writePrefix(*prefixLowerMatrices,prefixLowerExtinction,"_depth"+std::to_string(m_pairedDepth),
+                                     lastPrefix,prefixIncoming,prefixOutgoing,prefixReflection,prefixShadow);
         std::cout<<"Orientation prefix: "<<prefixCollected<<" of "<<nOrient<<" orientations saved from the same native pass; no repeated trace or diffraction"<<std::endl;
     }
 

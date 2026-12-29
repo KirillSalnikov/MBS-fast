@@ -12,6 +12,8 @@ def main():
  out=a.output.resolve();out.mkdir(parents=True,exist_ok=True)
  particle=out/'rotated_box.particle';rotated_box(particle)
  base=[str(a.binary.resolve()),'--method','po','--backend',a.backend,'--particle-file',str(particle),'--ri','1.31','0','--wavelength-um','1','--max-reflections','2','--fullauto','.01','--symmetry','1','1','--fullauto-mirror','off','--fullauto-resources','auto','--fullauto-pilot','64','--fullauto-initial','256','--fullauto-min-correction','64','--threads','2','--orientation-chunk','32','--fullauto-orientation-block','256','--max-orientations','65536','--scattering-grid','0','180','7','32','--fullauto-theta-start','5','--cutoff-profile','off','--close']
+ # Inspect command.args and completion markers of actual worker jobs.
+ base+=['--fullauto-storage','legacy']
  if a.backend=='cuda':base+=['--fullauto-gpus','0','--orientation-pipeline','--allow-experimental-environment']
  records=[]
  def calculate(name,extra,phi):
@@ -45,8 +47,10 @@ def main():
  cache=str(out/'specified_mean.cache')
  calculate('embedded_phi',['--analytic-mean-cache',cache,'--analytic-mean-threads','4','--analytic-shadow-control','circular','--checkpoint','--convergence-passes','1'],7)
  assert Path(cache).exists()
- coherent=calculate('coherent_reference',['--phi-points','3','--fullauto-analytic-controls','off'],3)
- incoherent=calculate('incoherent',['--phi-points','3','--incoherent','--fullauto-final-audit','on'],3)
+ # Keep the estimator and final validation identical in both modes.
+ matched=['--phi-points','3','--fullauto-analytic-controls','off','--fullauto-final-audit','on']
+ coherent=calculate('coherent_reference',matched,3)
+ incoherent=calculate('incoherent',matched+['--incoherent'],3)
  state=records[-1]['state'];assert not state['coherent'] and not state['analytic_controls']
  sharing=out/'incoherent/depth_sharing_verification.json'
  report=json.loads(sharing.read_text());assert report['enabled']

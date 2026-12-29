@@ -4,6 +4,18 @@ This guide describes the integrated code prepared for MBS-fast 2.0. For the
 extended Russian explanation and worked parameter definitions, see
 [FULLAUTO_RU.md](FULLAUTO_RU.md) or [HTML](FULLAUTO_ADAPTIVE_RU.html).
 
+For coherent CUDA PO on particle type 10, use `--fullauto-hollow` with
+`--max-reflections 8` to fit a sampling density on a separate pilot, combine
+depths 4 and 8, and reuse prepared GPU packets on compatible requests.
+The default `--fullauto-hollow-rule auto` selects a randomized 3D rank-one
+lattice for explicit `--phi-points 16` and `--phi-points 64`. Other azimuth
+rules use Owen-scrambled Sobol points. To fix the sampling rule, select
+`--fullauto-hollow-rule lattice` or `--fullauto-hollow-rule sobol`.
+Check `hollow_sampling_rule` in `fullauto_status.json` for the active rule.
+The [worked example](../README.md#accelerated-fullauto-and-a-separate-t-matrix-mode)
+and [mathematical description](FULLAUTO_HOLLOW_RU.md) explain the scope of
+the numerical tolerance and how to inspect the paired cutoff correction.
+
 For coherent PO the [optional contour build](../gpu/README.md#double-single-contour-profile)
 uses the same FullAuto controls. For a reusable operator on a homogeneous
 faceted particle see [T-matrix mode](MANUAL.md#t-matrix-mode).

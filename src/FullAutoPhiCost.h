@@ -7,6 +7,23 @@
 
 namespace FullAutoPhiCost {
 
+// The common trace reaches the longest prefix in whole budget doublings.
+// Rows that need less work save diffraction only. Charge their measured
+// wall time, then price only the excess trace, without counting the part
+// already overlapped with diffraction twice. This is a ranking heuristic.
+inline double TraceMultiplier(double peak,double minimum,double maximum) {
+    if(!(peak>minimum) || !(minimum>0.))return minimum;
+    return std::min(maximum,minimum*std::exp2(std::ceil(std::log2(peak/minimum))));
+}
+
+inline double TraceAwareSeconds(double seconds,double rows,double peak,
+                                double traceSeconds) {
+    const double mean=seconds*rows;
+    if(!(traceSeconds>0.)||!std::isfinite(traceSeconds)||!std::isfinite(peak))
+        return mean;
+    return mean+std::min(seconds,traceSeconds)*std::max(0.,peak-rows);
+}
+
 // Timings for two standalone validation seeds fluctuate on a shared GPU.
 // In a narrow band around the *lowest* predicted cost, prefer a material
 // reduction of row samples if the peak prediction is no worse. Bounding

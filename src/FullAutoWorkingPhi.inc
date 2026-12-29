@@ -146,7 +146,7 @@ WorkingPhiPilot EvaluateWorkingPhi(Engine& e,const std::vector<int>& depths,cons
         // Match that row/level too, rather than extrapolating a corrected pilot.
         std::map<bool,std::vector<size_t>> groups;
         for(size_t r=0;r<ids.size();++r){const int leaf=e.incremental?std::min(e.orientationBlock,current[l][ids[r]]):current[l][ids[r]];
-            groups[e.balancedCorrection&&depths[l]>=6&&leaf>=512].push_back(r);}
+            groups[e.balancedCorrection&&depths[l]>=6&&leaf>=e.CutoffBlockMinimum()].push_back(r);}
         double seconds=0;
         for(const auto& group:groups){PhiCutoffPilotScope scope(e,group.first);
             Require(!group.first||std::min(n,e.incremental?e.orientationBlock:n)>=512,"phi pilot too small for the production cutoff estimator");
