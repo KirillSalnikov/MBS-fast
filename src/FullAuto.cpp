@@ -948,7 +948,7 @@ struct Engine {
     bool shortPacketVerifying=false;std::map<std::string,bool> shortPacketChecks;
     std::string angleBatchPilotRecipe;
     bool forbidNativeWork=false; // read-only checkpoint/planning probes only
-    int dispatchThreads=0;bool dispatchPipeline=false;
+    int dispatchThreads=0,dispatchHostMiB=0;bool dispatchPipeline=false;
     std::vector<std::string> dispatchGpus;
     const std::vector<std::string>& WorkerGpus()const{return dispatchGpus.empty()?gpus:dispatchGpus;}
     size_t WorkersOnGpu(const std::string& gpu)const{return std::count(WorkerGpus().begin(),WorkerGpus().end(),gpu);}
@@ -956,7 +956,17 @@ struct Engine {
         const char* value=getenv("MBS_GPU_MEM_FRACTION");
         return value&&*value?std::strtod(value,nullptr):.88/WorkersOnGpu(gpu);
     }
+    void ValidateDispatchHost(const HostMemoryReserve::Snapshot& live)const{
+        if(!dispatchHostMiB)return;
+        Require(config.useGpu&&!go&&dispatchThreads>0&&dispatchGpus.size()==1,
+                "worker RAM override requires one explicit CUDA PO worker");
+        Require(dispatchHostMiB>=64&&dispatchHostMiB<=1048576&&dispatchHostMiB<=hostBudgetMb,
+                "worker RAM override exceeds the FullAuto per-worker budget or is invalid");
+        Require(live.totalKb>0&&live.availableKb>=1024LL*dispatchHostMiB+HostMemoryReserve::ReserveKb(live.totalKb),
+                "insufficient available RAM above the host reserve for the requested worker allowance");
+    }
     void ValidateDispatchResources()const{
+        if(dispatchHostMiB)ValidateDispatchHost(HostMemoryReserve::Read());
         Require(!WorkerGpus().empty()&&WorkerGpus().size()<=8,"dispatch list must contain 1..8 worker slots");
         for(const auto& gpu:WorkerGpus()){
             const size_t copies=WorkersOnGpu(gpu);
@@ -1070,7 +1080,8 @@ struct Engine {
         return decide(2,"enough physical cores, host memory and free GPU memory");
     }
     std::string WorkerIdentity(const std::string& gpu)const{
-        return exe+"\n"+gpu+"\n"+Number(hostBudgetMb)+"\n"+Number(WorkersOnGpu(gpu))+"\n"+Number(WorkerGpuFraction(gpu));
+        return exe+"\n"+gpu+"\n"+Number(hostBudgetMb)+"\n"+Number(WorkersOnGpu(gpu))+"\n"+Number(WorkerGpuFraction(gpu))
+            +(dispatchHostMiB?"\ndispatch_host_mib="+Number(dispatchHostMiB):"");
     }
     void ConfigureWorkerEnvironment(const std::string& gpu)const{
         if(config.useGpu){setenv("CUDA_VISIBLE_DEVICES",gpu.c_str(),1);unsetenv("MBS_GPU_DEVICE");
@@ -1082,11 +1093,18 @@ struct Engine {
             // tracing threads on a busy machine; sleeping threads change no result.
             // An explicit user setting is kept.
             if(!getenv("OMP_WAIT_POLICY"))setenv("OMP_WAIT_POLICY","PASSIVE",1);}
-        if(!getenv("MBS_HOST_MEM_BUDGET_MB"))setenv("MBS_HOST_MEM_BUDGET_MB",Number(hostBudgetMb).c_str(),1);
+        // Called only after fork. Keep the controller environment, saved inputs
+        // and admission check intact. The child still enforces the live reserve.
+        if(dispatchHostMiB){
+            if(setenv("MBS_HOST_MEM_BUDGET_MB",Number(dispatchHostMiB).c_str(),1)!=0)_exit(125);
+        }else if(!getenv("MBS_HOST_MEM_BUDGET_MB"))setenv("MBS_HOST_MEM_BUDGET_MB",Number(hostBudgetMb).c_str(),1);
+    }
+    std::string DispatchHostField()const{
+        return dispatchHostMiB?",\"dispatch_host_mib\":"+Number(dispatchHostMiB):"";
     }
     std::string WorkerResourceFields(const std::string& gpu)const{
         return ",\"workers_on_gpu\":"+Number(WorkersOnGpu(gpu))+",\"host_budget_mb\":"+Number(hostBudgetMb)
-            +",\"gpu_memory_fraction\":"+Number(WorkerGpuFraction(gpu));
+            +DispatchHostField()+",\"gpu_memory_fraction\":"+Number(WorkerGpuFraction(gpu));
     }
     std::vector<std::string> base,gpus;std::vector<double> theta,weightTheta;
     std::vector<std::array<double,2>> weights;std::vector<unsigned> seeds;
@@ -1354,7 +1372,7 @@ struct Engine {
             <<",\"initial_model\":"<<Quoted(initialModel)<<",\"estimated_final_orientation_count\":"<<Number(empiricalFinal)<<",\"depth_pilot_count\":"<<depthPilot<<",\"depth_search_order\":"<<Quoted(depthOrder)<<",\"initial_source\":"<<Quoted(initialSource)<<",\"maximum_edge_um\":"<<Number(maximumEdge)<<",\"maximum_diameter_um\":"<<Number(maximumDiameter)<<",\"oldauto_N_beta_estimate\":"<<Number(estimatedBeta)<<",\"oldauto_N_gamma_estimate\":"<<Number(estimatedGamma)<<",\"oldauto_orientation_estimate\":"<<Number(estimatedOrientations)<<",\"initial_count\":"<<initial<<",\"minimum_correction_count\":"<<minimum<<",\"max_count\":"<<maxCount<<",\"max_rounds\":"<<roundLimit
             <<",\"initial_theta_support\":"<<startTheta<<",\"max_theta_evaluations\":"<<maxTheta<<",\"min_phi\":"<<minPhi<<",\"max_phi\":"<<maxPhi
             <<",\"stable_passes\":"<<stablePasses<<",\"automatic_depth\":"<<(autoDepth?"true":"false")<<",\"depth_start\":"<<depthStart<<",\"depth_maximum\":"<<depthMaximum<<",\"depth_budget\":"<<Number(depthBudget)<<",\"physical_target_depth\":"<<target<<",\"phi\":"<<phi
-            <<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
+            <<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<DispatchHostField()<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
             <<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"selected_gpus\":[";
         for(size_t i=0;i<gpus.size();++i)out<<(i?",":"")<<Quoted(gpus[i]);
         out<<"],\"dispatch_gpus\":[";for(size_t i=0;i<WorkerGpus().size();++i)out<<(i?",":"")<<Quoted(WorkerGpus()[i]);
@@ -1404,6 +1422,11 @@ struct Engine {
         shortPacketPolicy=args.IsCatched("fullauto_short_packets")?args.GetStringValue("fullauto_short_packets"):"auto";
         angularAuditPolicy=args.IsCatched("fullauto_audit_angular")?args.GetStringValue("fullauto_audit_angular"):"auto";
         dispatchThreads=Int("fullauto_dispatch_threads",0);
+        dispatchHostMiB=Int("fullauto_dispatch_host_mib",0);
+        if(args.IsCatched("fullauto_dispatch_host_mib"))
+            Require(dispatchHostMiB>=64&&dispatchHostMiB<=1048576&&args.IsCatched("fullauto_resume_compatible")&&
+                    args.IsCatched("fullauto_dispatch_gpus")&&dispatchThreads>0&&config.useGpu&&!go,
+                    "worker RAM override requires compatible CUDA PO resume with explicit dispatch");
         dispatchPipeline=args.IsCatched("fullauto_dispatch_pipeline");
         if(dispatchPipeline)Require(config.useGpu&&!go&&args.GetStringValue("fullauto_dispatch_pipeline")=="on"&&args.IsCatched("fullauto_resume_compatible"),
             "dispatch pipeline override requires CUDA PO, on, and certified compatible resume");
@@ -1765,6 +1788,9 @@ struct Engine {
             // can keep or discard its own snapshot independently of the first launch.
             if(argv[i][0]=='-'&&fingerprintMemory&&(option=="checkpoint"||
                     option=="fullauto-delete-checkpoint"||option=="fullauto_delete_checkpoint"))continue;
+            // Physical placement only. The original controller memory policy,
+            // including MBS_HOST_MEM_BUDGET_MB, remains bound to the checkpoint.
+            if(argv[i][0]=='-'&&(option=="fullauto-dispatch-host-mib"||option=="fullauto_dispatch_host_mib")){++i;continue;}
             if(argv[i][0]=='-' && (option=="fullauto-dispatch-pipeline"||option=="fullauto_dispatch_pipeline"||option=="fullauto-cutoff-upgrade"||option=="fullauto_cutoff_upgrade"||option=="fullauto-resume-compatible"||option=="fullauto_resume_compatible"||option=="fullauto-dispatch-gpus"||option=="fullauto_dispatch_gpus"||option=="fullauto-dispatch-threads"||option=="fullauto_dispatch_threads"||option=="fullauto-final-checks"||option=="fullauto_final_checks")){++i;continue;}
             if(argv[i][0]=='-'&&(option=="fullauto-refine-window"||option=="fullauto_refine_window")){i+=3;continue;}
             if(argv[i][0]=='-'&&(option=="fullauto-relocate"||option=="fullauto_relocate")){++i;continue;}
@@ -1902,7 +1928,7 @@ struct Engine {
             <<",\"mirror_budget\":"<<(mirror?eps/256:0)<<",\"max_mirror_residual95_scaled_M11\":"<<(pairedMirrorAudit&&mirror?Number(mirrorError):"null")
             <<",\"final_checks\":"<<(finalChecks?"true":"false")<<",\"final_physics_audit\":"<<(PhysicalAuditEnabled()?"true":"false")<<",\"prepare_thread_cap\":"<<prepareThreadCap<<",\"accuracy_scope\":"<<Quoted(depthFallback?"production at fixed depth; depth adequacy unverified":"production")<<",\"adaptive_schema\":2,\"local_orientations\":"<<(local?"true":"false")<<",\"ratio_accuracy\":"<<(ratios?"true":"false")<<",\"max_pointwise_ratio95\":"<<lastRatio<<",\"independent_final_validation\":"<<(independentPassed?"true":"false")<<",\"saved_orientation_blocks_this_invocation\":"<<savedOrientationBlocks
             <<",\"analytic_mean_budget\":"<<(controls?eps/64:0)<<",\"max_estimated_analytic_mean_error_scaled_M11\":"<<lastAnalyticError
-            <<",\"execution_budget\":"<<((resourcePolicy=="auto"||config.useGpu)?eps/1024:0)<<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
+            <<",\"execution_budget\":"<<((resourcePolicy=="auto"||config.useGpu)?eps/1024:0)<<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<DispatchHostField()<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
             <<",\"rotation_beta_factor\":"<<rotationBeta<<",\"rotation_gamma_factor\":"<<rotationGamma<<",\"rotation_budget\":"<<((rotationBeta>1||rotationGamma>1)?eps/256:0)
             <<(config.hollowFocus.empty() ? "" : ",\"hollow_sampling_rule\":" +
                 Quoted(!mirror || rotationBeta!=2 || rotationGamma!=6 ? "ordinary-haar" :

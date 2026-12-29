@@ -40,6 +40,29 @@ int main(int argc,const char* argv[]){try{
     Job plain;std::vector<std::string> bare={"--threads","1"};e.ApplyDispatchThreads(plain,bare);
     Require(bare==std::vector<std::string>({"--threads","1","--po-prepare-threads","16"}),"controls were introduced into raw PO");
     Require(FullAutoOptionPolicy("fullauto_dispatch_threads")==FullAutoOptionPolicy("fullauto_gpus"),"dispatch threads leaked into native physics");
+    Require(FullAutoOptionPolicy("fullauto_dispatch_host_mib")=="controller","worker RAM option leaked into native physics");
+    {
+        const auto budget=e.hostBudgetMb;
+        e.dispatchGpus={"0"};e.hostBudgetMb=4096;
+        const auto initial=e.WorkerIdentity("0");
+        HostMemoryReserve::Snapshot live;live.totalKb=64LL*1024*1024;
+        live.availableKb=HostMemoryReserve::ReserveKb(live.totalKb)+4096LL*1024;
+        e.dispatchHostMiB=4096;e.ValidateDispatchHost(live);
+        const pid_t child=fork();Require(child>=0,"cannot test worker environment");
+        if(child==0){
+            setenv("MBS_HOST_MEM_BUDGET_MB","2048",1);e.ConfigureWorkerEnvironment("0");
+            _exit(std::string(getenv("MBS_HOST_MEM_BUDGET_MB"))=="4096"?0:1);
+        }
+        int status=0;Require(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0,"child RAM allowance not set");
+        Require(e.ExecutionHash()==originalRecipe&&e.WorkerIdentity("0")!=initial,"dispatch memory changed saved physics");
+        auto rejected=[&](){try{e.ValidateDispatchHost(live);return false;}catch(const std::exception&){return true;}};
+        --live.availableKb;Require(rejected(),"host reserve not enforced");++live.availableKb;
+        e.hostBudgetMb=4095;Require(rejected(),"controller budget not enforced");e.hostBudgetMb=4096;
+        e.dispatchGpus.push_back("0");Require(rejected(),"multiple workers accepted a single RAM override");
+        e.dispatchGpus.pop_back();e.dispatchHostMiB=0;
+        Require(e.WorkerIdentity("0")==initial&&e.DispatchHostField().empty(),"default worker identity changed");
+        e.dispatchGpus.clear();e.hostBudgetMb=budget;
+    }
     e.dispatchThreads=0;
     Job shortJob;shortJob.count=8192;shortJob.phi=64;shortJob.inputAngles.resize(7);e.kernel.pipeline=true;
     // Pipeline workers cap every packet at 1/8 of the request themselves; the

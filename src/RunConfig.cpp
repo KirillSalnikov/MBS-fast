@@ -1325,6 +1325,16 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
             ||!args.IsCatched("fullauto_dispatch_gpus")||!args.IsCatched("fullauto_dispatch_threads")||!args.IsCatched("checkpoint"))
             Fail("Invalid certified relocation.","Use check or run with compatible fullauto, checkpoint and explicit dispatch resources.");
     }
+    if(args.IsCatched("fullauto_dispatch_host_mib")){
+        const int mb=IntValue(args,"fullauto_dispatch_host_mib");
+        if(mb<64||mb>1048576)
+            Fail("Invalid FullAuto worker RAM allowance.","Choose an integer from 64 to 1048576 MiB.");
+        if(!args.IsCatched("fullauto")||!config.useGpu||config.method!=RunMethod::PhysicalOptics||
+           !args.IsCatched("fullauto_resume_compatible")||!args.IsCatched("fullauto_dispatch_threads")||
+           !args.IsCatched("fullauto_dispatch_gpus")||args.GetStringValue("fullauto_dispatch_gpus").find(',')!=std::string::npos)
+            Fail("--fullauto-dispatch-host-mib requires a compatible CUDA PO resume.",
+                 "Specify a single GPU with --fullauto-dispatch-gpus and set --fullauto-dispatch-threads.");
+    }
     if(args.IsCatched("fullauto_dispatch_threads")){
         RequirePositiveInt(args,"fullauto_dispatch_threads");
         if(!args.IsCatched("fullauto")||!config.useGpu||config.method!=RunMethod::PhysicalOptics)
