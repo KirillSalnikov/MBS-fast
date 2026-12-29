@@ -2298,8 +2298,26 @@ static void CachedProductionPairs(const std::string& root){
     e.phi=2;test(false);e.phi=1;
     e.workQueuePolicy="off";test(false);
 }
+void CheckColumnLimit(const std::string& root,double timing){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.nonconvexGeometry=false;e.executionRound=12;e.roundLimit=512;e.coherent=true;
+    Coverage(e,timing);
+    std::vector<size_t> ids;Statistics stats;
+    stats.interval.resize(32);stats.ratioInterval.resize(32);
+    for(size_t i=0;i<32;++i){ids.push_back(i);stats.interval[i][0]=.1-.001*i;}
+    Budgets base(1,std::vector<int>(32,2048)),wanted(1,std::vector<int>(32,4096)),chosen=wanted;
+    AdditionalWork work(e,e.seeds.data());
+    BoundRoundWork(e,work,base,chosen,{6},ids,stats);
+    CheckBounds(base,wanted,chosen);
+    auto one=base;one[0][0]=4096;
+    const auto minimum=work.Forecast(BudgetRequests(e,{6},one,ids));
+    const auto actual=work.Forecast(BudgetRequests(e,{6},chosen,ids));
+    Require(chosen[0][0]==4096&&minimum.profiled&&actual.profiled&&
+        actual.seconds<=std::max(1800.,minimum.seconds),"column work exceeded the priced prefix cap");
+}
 int main(int argc,char** argv){try{
     Require(argc==2||argc==3,"OUTPUT [rosette timings]");const std::string root=argv[1];
+    Directory(root);CheckColumnLimit(root+"/column",280);CheckColumnLimit(root+"/column_large",840);
     CheckMatchedSlopes(root+"/paired_slopes");
     CheckUniformSlopes(root+"/uniform_slopes");
     CachedProductionPairs(root+"/cached_production_pairs");

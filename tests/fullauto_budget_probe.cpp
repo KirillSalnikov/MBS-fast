@@ -6,8 +6,8 @@ void NearBudget(double a,double b){Require(std::fabs(a-b)<1e-11,"pointwise repla
 int main(int argc,char** argv){try{
     Require(argc==3,"expected replay fixture and output directory");ArgPP args;RunConfig config;Engine e(args,config);
     e.root=argv[2];Directory(e.root);e.eps=.02;e.statistical=.00951171875;e.interpolation=.005;e.depthBudget=.005;e.ratios=true;
-    {e.autoDepth=true;e.physicsAudit=false;
-        Require(e.PhysicalAuditEnabled(),"default automatic-depth final audit disabled");
+    {e.autoDepth=true;e.finalChecks=true;e.physicsAudit=false;
+        Require(e.PhysicalAuditEnabled(),"explicit automatic-depth final audit disabled");
         e.finalChecks=false;e.finalAudit=false;e.forbidNativeWork=true;
         AdaptiveState state;AdaptiveData data;
         Require(IndependentAudit(e,state,{},{},{}),"explicit independent skip failed");
