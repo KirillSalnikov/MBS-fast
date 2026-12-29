@@ -78,15 +78,33 @@ def streamed(paths, workers):
 
 def relative_error(reference, trial, workers=4):
     paths = (Path(reference), Path(trial))
-    left, right = (json.loads((p / "matrix.json").read_text()) for p in paths)
+    def read_header(p):
+        header = p / "matrix.json"
+        if header.is_file() or not (p / "T.npz").is_file():
+            return json.loads(header.read_text())
+        # CPU direct projection writes run.json alongside its dense T.npz.
+        metadata = json.loads((p / "run.json").read_text())
+        if metadata.get("backend") != "cpu" or metadata.get("mean_only"):
+            raise ValueError(f"missing matrix header in {p}")
+        return metadata
+
+    left, right = (read_header(p) for p in paths)
     if any(stream_symmetry(c) != D6H for c in (left, right)):
         raise ValueError("requires two D6h matrices")
-    if left.get("shape", DEFAULT_SHAPE.info()) != right.get("shape", DEFAULT_SHAPE.info()):
+    # Thresholds are part of the stream identity but can be varied in an
+    # accuracy comparison. Keep every geometric and material check.
+    def particle(config):
+        settings = (config.get("optical_shape") or config.get("shape") or DEFAULT_SHAPE.info()).copy()
+        settings.pop("trace_jones", None)
+        return settings
+
+    if particle(left) != particle(right):
         raise ValueError("different particles")
     for option in (
         "ka",
         "index",
         "wavelength_um",
+        "wavelength",
         "depth",
         "lin",
         "lout",

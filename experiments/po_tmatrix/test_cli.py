@@ -55,6 +55,16 @@ class CliTests(unittest.TestCase):
         self.assertEqual(run.returncode, 2 if fail else 0, run.stdout + run.stderr)
         return run.stdout
 
+    def test_trace_cutoff(self):
+        opt = ["--ka", "10", "--depth", "24", "--dry-run", "--trace-cutoff-jones"]
+        for backend in ("cpu", "cuda"):
+            args = ["--backend", backend, *opt]
+            self.assertEqual(json.loads(self.invoke(*args, "1e-8"))["trace_jones"], 1e-8)
+            for value in ("nan", "-0.1", "inf", "1"):
+                self.invoke(*args, value, fail=True)
+            self.invoke(*args, "1e-8", "--diffraction", "surface-paired", fail=True)
+        self.invoke(*opt, "1e-8", "--diffraction", "volume", fail=True)
+
     def test_cuda_surface_options(self):
         opt = ["--ka", "20", "--backend", "cuda", "--dry-run", "--outgoing-eps", "1e-6"]
         for law in ("surface", "surface-strict", "surface-paired"):

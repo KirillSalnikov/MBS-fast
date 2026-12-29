@@ -1907,7 +1907,7 @@ struct Engine {
             <<(config.hollowFocus.empty() ? "" : ",\"hollow_sampling_rule\":" +
                 Quoted(!mirror || rotationBeta!=2 || rotationGamma!=6 ? "ordinary-haar" :
                        HollowHaar::isLattice(config.hollowFocus) ? "lattice" : "sobol"))
-            <<",\"cutoff_estimator\":"<<Quoted(balancedCorrection?CutoffEstimator():"direct")<<",\"cutoff_correction_fraction\":"<<(balancedCorrection?.125:0)<<",\"cutoff_off_correction_nominal_fraction\":"<<(balancedCorrection?(StagedCutoff()?1./64:.125):0)
+            <<",\"cutoff_estimator\":"<<Quoted(balancedCorrection?CutoffEstimator():"direct")<<",\"cutoff_correction_fraction\":"<<(balancedCorrection?CorrectionFraction():0)<<",\"cutoff_off_correction_nominal_fraction\":"<<(balancedCorrection?(StagedCutoff()?1./64:CorrectionFraction()):0)
             <<",\"cutoff_correction_minimum_count\":"<<CorrectionMinimum()
             <<",\"selected_cutoff\":"<<Quoted(selectedCutoff)<<",\"cutoff_budget\":"<<(selectedCutoff!="requested"&&selectedCutoff!="off"?eps/8:0)<<",\"max_cutoff_residual95\":"<<cutoffError
             <<PhiIntegrationFields()<<angularSamplingStatus<<",\"coherent\":"<<(coherent?"true":"false")<<",\"fixed_phi\":"<<fixedPhi<<",\"scope\":\"eight-seed pointwise intervals; interpolation guards on requested grid; mirror paired pilot when enabled; current target physics; final audit policy is reported separately; no global simultaneous confidence claim\"}\n";
@@ -3483,7 +3483,9 @@ struct Engine {
         if(phiCandidates.empty())phiCandidates.push_back(std::max(1,minPhi));
         if(fixedPhi)phiCandidates.assign(1,fixedPhi);
         std::ostringstream candidatesJson;candidatesJson<<'[';bool first=true;
-        const int depth=working?target:std::max(1,target-4);
+        // Tune the first-stage control weights on the actual base level.
+        // In the two-level hollow estimator D-4 is not a production level.
+        const int depth=working?target:EstimatorDepths().front();
         // With no control coefficients to fit and a single allowed phi, the
         // validation score cannot affect this choice. Keep the angular,
         // symmetry and production checks, all of which use different seeds.

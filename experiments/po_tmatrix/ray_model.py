@@ -85,6 +85,7 @@ def calibrated(a, shape):
     return (
         reference_column(shape, a.ka, a.ri[0])
         and (a.depth == 8 or shape.kind == 1 and a.depth == 34)
+        and not shape.trace_jones
         and a.beam_importance <= 1e-8
     )
 

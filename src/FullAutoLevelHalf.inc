@@ -5,7 +5,7 @@ bool HollowHalfEnabled(int depth)const{
 #if defined(MBS_GPU_PHASE_DS) && defined(MBS_GPU_BUILD_ARCH) && MBS_GPU_BUILD_ARCH==86
     return !config.hollowFocus.empty() && config.useGpu && !go && coherent && nonconvexGeometry && !automaticJoinedRosette
         && args.IsCatched("p") && args.GetIntValue("p",0)==10 && !UsesIntegratedPhi(args)
-        && depth>=4 && depth<=8 && !(depth&1) && incremental && angularCache
+        && ((depth>=4 && depth<=8 && !(depth&1)) || (DeepHollow() && depth==target)) && incremental && angularCache
         && !depthSharing && thetaPhi.empty() && kernel.pipeline && seeds.size()==8
         && (!controls || (sharedMeans && AnalyticFacetAverage::IndependentRefinementRows()));
 #else
@@ -32,9 +32,20 @@ bool LevelHalfEnabled(int depth)const{
            !depthSharing&&thetaPhi.empty()&&(!config.useGpu||kernel.pipeline)&&seeds.size()==8&&
            (!controls||(sharedMeans&&AnalyticFacetAverage::IndependentRefinementRows()));
 }
+// Depth 9+ commonly reaches several thousand orientations, but only
+// for a few detector rows. A saved prefix costs one matrix, independent
+// of the size of the orientation batch. Keep the usual memory guard.
+bool DeepHalfSource(int count,int depth)const{
+    return DeepHollow() && HollowHalfEnabled(depth) && count>=256 &&
+           count<=65536 && (count&(count-1))==0;
+}
+bool SupportsHalf(int count,int depth,size_t rows)const{
+    if(DeepHalfSource(count,depth))return rows!=0;
+    return rows>=64 && (count==256 || (count==512 && HollowHalfEnabled(depth)));
+}
 bool SaveLevelHalf(const Job& j,const std::vector<std::string>& command,bool corrected=false)const{
-    if((j.count!=256 && !(j.count==512 && HollowHalfEnabled(j.depth)))||
-       j.offset||j.paired||j.pairedDepth||j.assembled||j.inputAngles.size()<64||
+    if(!SupportsHalf(j.count,j.depth,j.inputAngles.size())||
+       j.offset||j.paired||j.pairedDepth||j.assembled||
        !NativeWorkerCapabilities::OrientationPrefixOutput()||executionPhase!="evaluating"||
        !kernelTrialNonce.empty()||measuringPhiMemory||phiCutoffPilot||shortPacketVerifying||
        !LevelHalfEnabled(j.depth)||CorrectCutoffJob(j)!=corrected||j.folder!=root+"/jobs/j"+j.identity||
@@ -60,18 +71,22 @@ bool SaveLevelHalf(const Job& j,const std::vector<std::string>& command,bool cor
 }
 
 // Never use just the fast child as a validation observation. A half of
-// C_N + O_m - C_m must contain all three signed halves, including scalar
+// C_N + O_m - C_m must contain all three terms at their prescribed counts, including scalar
 // integral provenance, the identical control weights and the same scramble.
 bool PromoteHollowHalf(const Job& level){
     if(!HollowCorrection() || !HollowHalfEnabled(level.depth) || !CorrectCutoffJob(level)
-       || level.offset || level.pairedDepth || (level.count!=256 && level.count!=512))return false;
+       || level.offset || level.pairedDepth || !SupportsHalf(level.count,level.depth,level.inputAngles.size()))return false;
     const int m=CorrectionSamples(level.count);
-    if(2*CorrectionSamples(level.count/2)!=m)return false;
+    // At the lower limit the two validation samples are exactly the same
+    // for N and N/2. Keep both signed terms intact, including their provenance.
+    const int halfM=CorrectionSamples(level.count/2);
+    if(2*halfM!=m && halfM!=m)return false;
     std::vector<Job> sources;
     std::ostringstream signedSources;
     for(int i=0;i<3;++i){
         const int n=i==0?level.count:m;
-        const auto id=CutoffChildIdentity(level,n,level.depth,0,i!=1,n/2);
+        const int prefix=i==0 || halfM<m ? n/2 : 0;
+        const auto id=CutoffChildIdentity(level,n,level.depth,0,i!=1,prefix);
         const auto found=cache.find(id);
         if(found==cache.end())return false;
         const auto& child=found->second;
@@ -79,7 +94,7 @@ bool PromoteHollowHalf(const Job& level){
            ||child.weightHash!=level.weightHash||child.count!=n||child.seed!=level.seed
            ||child.depth!=level.depth||child.offset||child.pairedDepth)return false;
         const auto stem=child.folder+"/result/result_prefix"+Number(n/2);
-        if(!Exists(stem+".dat"))return false;
+        if(prefix && !Exists(stem+".dat"))return false;
         signedSources<<level.depth<<' '<<(i==2?-1:1)<<' '<<child.folder<<'\n';
         sources.push_back(child);
     }
@@ -88,7 +103,9 @@ bool PromoteHollowHalf(const Job& level){
     std::set<std::string> seen;
     ValidateStoredJob(level.folder,seen);
     std::vector<Job> parts;
-    for(const auto& child:sources)parts.push_back(CutoffPrefixView(child,child.count/2));
+    parts.push_back(CutoffPrefixView(sources[0],level.count/2));
+    for(size_t i=1;i<sources.size();++i)
+        parts.push_back(halfM==m ? Materialize(sources[i]) : CutoffPrefixView(sources[i],halfM));
     Job half=level;
     half.count/=2;
     half.identity=Hash(level.identity+"\nhollow corrected half v1");
@@ -115,7 +132,7 @@ bool PromoteHollowHalf(const Job& level){
         Atomic(path,terms.str());Atomic(half.folder+"/integral_outputs.fnv",integrity);
         Atomic(half.folder+"/angular_sources.tsv",links.str());
         Atomic(half.folder+"/command.args",command.str());
-        Atomic(half.folder+"/stdout.log","C_N + O_m - C_m from three saved prefixes.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
+        Atomic(half.folder+"/stdout.log","C_N + O_m - C_m from saved source windows.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");
         PublishDerivedComplete(half,half.identity+" "+Number(half.seconds)+" "+FileHash(half.data)+" "+
             (half.hasControls?FileHash(half.summary):"none")+" "+Hash(links.str())+" "+Hash(integrity)+"\n",files);
     }
@@ -127,7 +144,8 @@ bool PromoteHollowHalf(const Job& level){
 // The side output and its integral table are in the parent's authenticated
 // native manifest. Views are materialized only for the needed seeds.
 void UseLevelHalves(int n,int depth,const std::vector<double>& x){
-    if((n!=128 && !(n==256 && HollowHalfEnabled(depth)))||x.empty()||!LevelHalfEnabled(depth))return;
+    if(n<128 || n>32768 || x.empty() || !LevelHalfEnabled(depth) ||
+       (n!=128 && !(n==256 && HollowHalfEnabled(depth)) && !DeepHalfSource(2*n,depth)))return;
     size_t views=0,rows=0;
     for(unsigned seed:seeds){
         std::set<double> missing(x.begin(),x.end());
@@ -142,7 +160,7 @@ void UseLevelHalves(int n,int depth,const std::vector<double>& x){
         for(const auto& hit:SamplingCandidates(parent,seed,depth)){
             const auto& j=*hit.second;
             if(j.pairedDepth||!SameSampling(j,parent,seed,depth)||
-               j.folder!=root+"/jobs/j"+j.identity||j.inputAngles.size()<64)continue;
+               j.folder!=root+"/jobs/j"+j.identity||!SupportsHalf(parent,depth,j.inputAngles.size()))continue;
             bool needed=false;
             MatchingAngularRows(j.inputAngles,x,[&](size_t k){needed|=missing.count(j.inputAngles[k])!=0;});
             if(!needed)continue;

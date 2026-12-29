@@ -28,6 +28,7 @@
 // Set before any OpenMP worker starts. Only the opt-in surface-strict
 // mode and the two internal-field probes keep all nondegenerate fragments.
 static bool keepFragments = false;
+static double traceJones = 0.;
 #ifdef PO_FRESNEL
 static bool edgePower = false;
 #endif
@@ -68,6 +69,7 @@ struct Worker {
           field(particle.get(), &tracer.m_incidentLight, 0, std::atof(argv[4])),
           matched(po_particle::matched(argc, argv, 6)) {
         field.isCoh = true;
+        tracer.m_scattering->m_traceCutoffJRel = traceJones;
         po_particle::absorption(field, argc, argv, 6);
         if (argc >= 7)
             field.m_beamCutoffImportanceRel = std::atof(argv[6]);
@@ -84,6 +86,7 @@ struct Worker {
         tracer.SetHandler(&field);
 #ifdef PO_PATH_PAIRS
         if (pairOrder) {
+            if (traceJones) throw std::invalid_argument("Paired paths require an uncut trace");
             // The compact protocol describes the regular hexagonal prism.
             // Extended requests carry the native --particle type and kappa.
             const bool extended = argc > 7;
@@ -476,6 +479,10 @@ static int writeFacets(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) try {
+    traceJones = po_particle::takeTraceJones(argc, argv);
+#ifdef PO_INTERIOR
+    if (traceJones) throw std::invalid_argument("Volume and Fresnel workers require uncut paths");
+#endif
     if (argc > 1 && !std::strcmp(argv[1], "--facets"))
         return writeFacets(argc - 1, argv + 1);
 #ifdef PO_PATH_PAIRS

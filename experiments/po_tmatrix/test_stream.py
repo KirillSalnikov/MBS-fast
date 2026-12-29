@@ -126,6 +126,23 @@ class DiskTest(unittest.TestCase):
         self.assertLess(choose_block(816, 610, 714, 23 << 30, 50 << 30), 714)
         self.assertEqual(choose_block(816, 610, 714, 1, 1), 1)
 
+    def test_trace_cutoff_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "job"
+            base = [str(root), "--ka", "10", "--depth", "24"]
+            def settings(value):
+                args = stream.parser().parse_args([*base, "--trace-cutoff-jones", value])
+                return stream.settings(args)
+            self.assertNotIn("optical_shape", settings("0")[0])
+            self.assertEqual(settings("1e-8")[0]["optical_shape"]["trace_jones"], 1e-8)
+            with (
+                patch.object(stream, "acquire"),
+                patch.object(torch.cuda, "reset_peak_memory_stats"),
+            ):
+                self.assertFalse(stream.run(root, *settings("1e-8"), passes=1, sector_ram_gib=0))
+                with self.assertRaisesRegex(ValueError, "incompatible"):
+                    stream.run(root, *settings("1e-7"), passes=1, sector_ram_gib=0)
+
     def test_geometry_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "shape.dat"

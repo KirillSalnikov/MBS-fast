@@ -6638,14 +6638,18 @@ void TracerPOTotal::TraceWeightedOrientations(
         && dynamic_cast<const Hexagonal *>(m_particle);
     const bool compactConvex = dynamic_cast<ScatteringConvex *>(m_scattering)
         && (compactSetting ? std::strcmp(compactSetting, "1") == 0 : deepFaceted || deepPrism);
+    const bool hollowPrism = dynamic_cast<const ConcaveHexagonal *>(m_particle) != nullptr;
+    const bool deepHollow = deep && hollowPrism && handlerPO->IsGpuEnabled()
+        && !m_pairedDepth && handlerPO->isCoh && !m_scattering->m_gpuTracePrefilter
+        && !EnvEnabled("MBS_GPU_TRACE_HYBRID");
     const bool compactNonConvex = !m_pairedDepth && handlerPO->isCoh
         && (dynamic_cast<const BulletRosette *>(m_particle)
-            || (!m_hollowFocus.empty() && dynamic_cast<const ConcaveHexagonal *>(m_particle)))
+            || (!m_hollowFocus.empty() && hollowPrism) || deepHollow)
         && (!compactSetting || std::strcmp(compactSetting, "0") != 0);
     const bool automaticRootSplit = !std::getenv("MBS_ROSETTE_ROOT_SPLIT") &&
         handlerPO->IsGpuEnabled() && !m_scattering->m_gpuTracePrefilter &&
         !EnvEnabled("MBS_GPU_TRACE_HYBRID");
-    const bool useRootSplit = compactNonConvex && heavyRosette &&
+    const bool useRootSplit = compactNonConvex && (heavyRosette || deepHollow) &&
         (automaticRootSplit || EnvEnabled("MBS_ROSETTE_ROOT_SPLIT"));
     auto prepareBlock = [&](int iStart,int thisChunk,bool allowResident,int prepareThreads)
     {
@@ -6799,7 +6803,11 @@ void TracerPOTotal::TraceWeightedOrientations(
             throw GpuChunkRetry::Required(size_t(thisChunk),
                 "resident GPU packet unavailable; wide CPU preparation refused");
 
-        const bool fineSchedule=CpuTraceSchedule::Fine(std::getenv("MBS_CPU_TRACE_FINE_SCHEDULE"));
+        // An unpruned correction commonly contains only two orientations.
+        // Keep the worker budget, let other threads take separate ray trees.
+        const char* fineOverride=std::getenv("MBS_CPU_TRACE_FINE_SCHEDULE");
+        const bool fineSchedule=fineOverride ? CpuTraceSchedule::Fine(fineOverride)
+            : deepHollow && thisChunk<=2*prepareThreads;
         const int scheduleGrain=CpuTraceSchedule::Grain(fineSchedule);
         size_t scratchEstimate=0,scratchBudget=0;
         int cpuPrepareThreads=prepareThreads;
@@ -6833,7 +6841,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         const long long rssBefore=profileOrientation?ReadProcessRssKb():0;
         size_t traceLanes = 1;
         bool shareRootTeam=false;
-        if (useRootSplit && fineSchedule) {
+        if (useRootSplit && fineSchedule && (!deepHollow || thisChunk<prepareThreads)) {
             int threadBudget = prepareThreads;
 #ifdef _OPENMP
             threadBudget = std::min(threadBudget, omp_get_thread_limit());

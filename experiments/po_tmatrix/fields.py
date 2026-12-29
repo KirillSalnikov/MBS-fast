@@ -49,6 +49,8 @@ def _command(
     pair_order=None,
     split_pair=False,
 ):
+    if shape.trace_jones and diffraction not in ("surface", "surface-strict"):
+        raise ValueError("early trace cutoffs need unpaired surface PO")
     if diffraction not in WORKERS:
         raise ValueError("Unknown diffraction formula")
     if diffraction == "surface-strict" and shape.kind not in (1, 10):

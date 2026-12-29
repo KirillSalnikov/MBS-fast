@@ -64,6 +64,7 @@ class Shape:
     kappa: float = 0.0
     samples: int = 1
     full: bool = False
+    trace_jones: float = 0.0
 
     @property
     def kind(self):
@@ -84,7 +85,10 @@ class Shape:
         return self.particle[1] / self.particle[2] * 2 / math.sqrt(3) if self.kind == 1 else None
 
     def info(self):
-        return {**asdict(self), "particle": list(self.particle)}
+        info = {**asdict(self), "particle": list(self.particle)}
+        if not self.trace_jones:
+            del info["trace_jones"]  # Keep old uncut headers and resume keys.
+        return info
 
     def valid_mean(self, index, entries):
         import numpy as np
@@ -94,6 +98,10 @@ class Shape:
         return np.isfinite(entries).all() and entries[:, 0].min() > 0
 
     def extend(self, cmd, ka, importance):
+        if self.trace_jones:
+            if not 0.0 < self.trace_jones < 1.0:
+                raise ValueError("relative trace Jones threshold must be in (0,1)")
+            cmd[1:1] = ["--trace-cutoff-jones", str(self.trace_jones)]
         legacy = (
             not self.filename and tuple(self.particle) == DEFAULT_SHAPE.particle and not self.kappa
         )
@@ -118,7 +126,13 @@ def stream_symmetry(conf):
     return Shape(**(conf.get("optical_shape") or conf.get("shape") or {})).symmetry
 
 
-def add_options(p):
+def add_options(p, *, allow_trace_cutoff=False):
+    if allow_trace_cutoff:
+        p.add_argument(
+            "--trace-cutoff-jones", dest="trace_jones", type=float, default=0.0, metavar="EPS",
+            help="Experimental early path cutoff by relative squared Jones norm in surface PO. "
+                 "Zero disables it. Check convergence separately. Included in stream keys.",
+        )
     group = p.add_mutually_exclusive_group()
     group.add_argument(
         "--particle",
@@ -192,4 +206,10 @@ def shape_from_args(a):
             v = (*v[:3], 2)
     if a.rosette_joined and (not v or v[0] != 3):
         raise ValueError("--rosette-joined requires type 3")
-    return Shape(v, f, a.rosette_joined, k, pts, getattr(a, "symmetry", "auto") == "none")
+    trace = getattr(a, "trace_jones", 0.0)
+    if not 0.0 <= trace < 1.0:
+        raise ValueError("--trace-cutoff-jones must be in [0,1)")
+    if trace and (getattr(a, "diffraction", "surface") not in ("surface", "surface-strict")
+                  or getattr(a, "hybrid", None) is not None):
+        raise ValueError("--trace-cutoff-jones needs direct surface PO or a surface stream")
+    return Shape(v, f, a.rosette_joined, k, pts, getattr(a, "symmetry", "auto") == "none", trace)

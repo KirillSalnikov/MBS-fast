@@ -1271,11 +1271,11 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
         if(!args.IsCatched("fullauto") || !config.useGpu || config.useFft
            || config.method!=RunMethod::PhysicalOptics || args.IsCatched("incoh")
            || !args.IsCatched("p") || args.GetIntValue("p",0)!=10
-           || !args.IsCatched("n") || args.GetIntValue("n")!=8
+           || !args.IsCatched("n") || args.GetIntValue("n")<8
            || (args.IsCatched("fullauto_symmetry_checks") && args.GetStringValue("fullauto_symmetry_checks")=="off")
            || (args.IsCatched("fullauto_mirror") && args.GetStringValue("fullauto_mirror")=="off")
            || (args.IsCatched("fullauto_rotation") && args.GetStringValue("fullauto_rotation")=="off"))
-            Fail("--fullauto-hollow requires coherent CUDA PO fullauto on type 10 with --max-reflections 8.",
+            Fail("--fullauto-hollow requires coherent CUDA PO fullauto on type 10 with --max-reflections 8 to 30.",
                  "use direct diffraction and enable the verified rotation and mirror sectors.");
     }
     if(args.IsCatched("haar_focus")){

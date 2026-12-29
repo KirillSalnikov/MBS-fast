@@ -5,8 +5,10 @@ extended Russian explanation and worked parameter definitions, see
 [FULLAUTO_RU.md](FULLAUTO_RU.md) or [HTML](FULLAUTO_ADAPTIVE_RU.html).
 
 For coherent CUDA PO on particle type 10, use `--fullauto-hollow` with
-`--max-reflections 8` to fit a sampling density on a separate pilot, combine
-depths 4 and 8, and reuse prepared GPU packets on compatible requests.
+a fixed `--max-reflections` from 8 through 30 to fit a sampling density on
+a separate pilot. With default automatic cutoffs, the two levels are depth 4
+and the requested depth. Beyond 8, the deep level uses a Jones norm threshold
+and matched unpruned corrections. Verify depth convergence separately.
 The default `--fullauto-hollow-rule auto` selects a randomized 3D rank-one
 lattice for explicit `--phi-points 16` and `--phi-points 64`. Other azimuth
 rules use Owen-scrambled Sobol points. To fix the sampling rule, select

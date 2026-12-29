@@ -72,7 +72,7 @@ def parser(default_backend):
     )
     p.add_argument("--method", choices=("po",), default="po")
     threads(p)
-    add_options(p)
+    add_options(p, allow_trace_cutoff=True)
     add_ray_options(p)
     p.add_argument(
         "--symmetry",

@@ -196,6 +196,21 @@ class MetricTests(unittest.TestCase):
                     data[f"s{s}p{h}"] = a
                 np.savez(root / "T.npz", **data)
             self.assertAlmostEqual(relative_error(*paths), np.sqrt(8.0 / 3.0))
+            # A different trace threshold is legitimate for comparisons.
+            # A different refractive index or shape is not.
+            for j, root in enumerate(paths):
+                (root / "matrix.json").unlink()
+                particle = dict(particle=[10, 1, .7, 48.814])
+                if j:
+                    particle["trace_jones"] = 1e-7
+                metadata = dict(backend="cpu", lin=3, lout=3, ka=1, shape=particle)
+                (root / "run.json").write_text(json.dumps(metadata))
+            self.assertAlmostEqual(relative_error(*paths), np.sqrt(8.0 / 3.0))
+            metadata["shape"]["kappa"] = .1
+            (paths[1] / "run.json").write_text(json.dumps(metadata))
+            with self.assertRaisesRegex(ValueError, "different particles"):
+                relative_error(*paths)
+            (paths[0] / "matrix.json").write_text(json.dumps(dict(lin=3, lout=3, ka=1)))
             (paths[1] / "matrix.json").write_text(json.dumps(dict(lin=3, lout=3, ka=2)))
             with self.assertRaisesRegex(ValueError, "ka"):
                 relative_error(*paths)
@@ -209,6 +224,27 @@ class CudaPackets(unittest.TestCase):
 
         if not torch.cuda.is_available():
             raise unittest.SkipTest("requires CUDA")
+
+    def test_deep_trace_stream(self):
+        grid = ("--lin 12 --lout 10 --nt 16 --nphi 36 --nout 12 --max-m 8 --batch 3 "
+                "--panel 7 --depth 12 --width 4 --reserve-gib 0 --beam-importance 0 "
+                "--ray-model po " + HOLLOW)
+
+        def build(folder, threshold, **limits):
+            args = stream_args(folder, grid + " --trace-cutoff-jones " + threshold, size=10)
+            return stream.run(folder, *stream.settings(args), passes=1, sector_ram_gib=0,
+                              build_only=True, **limits)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ref, trial = Path(tmp) / "uncut", Path(tmp) / "threshold"
+            self.assertTrue(build(ref, "0"))
+            self.assertFalse(build(trial, "1e-7", ring_limit=1))
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                build(trial, "1e-6")
+            self.assertTrue(build(trial, "1e-7"))
+            header = json.loads((trial / "matrix.json").read_text())
+            self.assertEqual(header["shape"]["trace_jones"], 1e-7)
+            self.assertLess(relative_error(ref, trial), .01)
 
     def test_stream_restart_and_operator_metric(self):
         from bands import apply_matrix
