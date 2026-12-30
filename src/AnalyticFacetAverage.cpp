@@ -157,17 +157,43 @@ std::vector<double> Cumulative(const std::vector<double>&f,double step)
 struct Green
 {
     double step;
-    std::vector<double>g,d,integral,moment;
-    Green(double s,std::vector<double>values,std::vector<double>derivatives)
-        :step(s),g(std::move(values)),d(std::move(derivatives)),integral(g.size(),0),moment(g.size(),0)
+    std::vector<double>g,d;
+    // The local polynomial is needed at all edge quadrature points, but the
+    // antiderivatives are queried only at coincident edges. Retain one pair
+    // of partial sums per block. Replay the last block in the original order.
+    struct Prefix { double integral,moment; };
+    static constexpr size_t block=512;
+    std::vector<Prefix> sums;
+    void Accumulate(size_t i,Prefix& sum)const
     {
-        for(size_t i=0;i+1<g.size();++i)
-        {
-            double a,b,c,e;Polynomial(i,a,b,c,e);
-            double h=a+b/2+c/3+e/4;
-            integral[i+1]=integral[i]+step*h;
-            moment[i+1]=moment[i]+step*(i*step)*h+step*step*(a/2+b/3+c/4+e/5);
+        double a,b,c,e;Polynomial(i,a,b,c,e);
+        const double h=a+b/2+c/3+e/4;
+        sum.integral+=step*h;
+        sum.moment=sum.moment+step*(i*step)*h+step*step*(a/2+b/3+c/4+e/5);
+    }
+    void BuildPrefixes()
+    {
+        const size_t count=(g.size()-2)/block+1;
+        sums.resize(count);sums[0]={0.,0.};
+        Prefix sum=sums[0];
+        for(size_t k=1;k<count;++k){
+            for(size_t i=(k-1)*block;i<k*block;++i)Accumulate(i,sum);
+            sums[k]=sum;
         }
+    }
+    void Reset(double s,size_t n,size_t core)
+    {
+        step=s;
+        // Bound each growing worker to one pair of contiguous tables. Only
+        // the core is accumulated. Tail cells are all assigned by Combine.
+        if(n>g.capacity() || n>d.capacity()){
+            const size_t tile=65536;
+            const size_t count=n<tile?n:((n+tile-1)/tile)*tile;
+            std::vector<double>(count).swap(g);
+            std::vector<double>(count).swap(d);
+        }
+        g.resize(n);d.resize(n);
+        std::fill_n(g.begin(),core,0.);std::fill_n(d.begin(),core,0.);
     }
     void Polynomial(size_t i,double&a,double&b,double&c,double&e)const
     {a=g[i];b=step*d[i];c=3*(g[i+1]-g[i])-step*(2*d[i]+d[i+1]);e=2*(g[i]-g[i+1])+step*(d[i]+d[i+1]);}
@@ -183,7 +209,9 @@ struct Green
         Polynomial(i,a,b,c,e);
         double h=t*(a+t*(b/2+t*(c/3+t*e/4)));
         double j=t*t*(a/2+t*(b/3+t*(c/4+t*e/5)));
-        double H=integral[i]+step*h,J=moment[i]+step*(i*step)*h+step*step*j;
+        Prefix sum=sums[i/block];
+        for(size_t r=i/block*block;r<i;++r)Accumulate(r,sum);
+        double H=sum.integral+step*h,J=sum.moment+step*(i*step)*h+step*step*j;
         return 2/z*(H-J/z);
     }
 };
@@ -270,11 +298,17 @@ struct Basis
     }
     Green Combine(const std::vector<double>&a,double maxz,int gpuDevice=-1)const
     {
+        Green green;CombineInto(green,a,maxz,gpuDevice);return green;
+    }
+    void CombineInto(Green& green,const std::vector<double>&a,double maxz,int gpuDevice)const
+    {
         const double required=std::max(4.,std::ceil(maxz/step)+2);
         if(!std::isfinite(required)||required>8388608)
             throw std::runtime_error("analytic combined radial kernel exceeds memory budget");
         const size_t n=size_t(required),core=std::min(count,n);
-        std::vector<double>values(n,0),derivatives(n,0),factor(terms);
+        green.Reset(step,n,core);
+        auto& values=green.g;auto& derivatives=green.d;
+        std::vector<double> factor(terms);
         double p=1;
         for(size_t l=0;l<terms;++l)
         {
@@ -309,7 +343,7 @@ struct Basis
                 derivatives[i]=primitive[1]+fluxOffset/z;
             }
         }
-        return Green(step,std::move(values),std::move(derivatives));
+        green.BuildPrefixes();
     }
 };
 // Geometry-only quadrature distances, shared by all theta rows of this pass.
@@ -692,7 +726,8 @@ void Control::PrepareMeans(const std::vector<double>&theta,const std::vector<dou
             +measure.diagonal.capacity()*sizeof(std::pair<double,double>);
         edgeBudget-=std::min(edgeBudget,measureBytes);
         const char* shareRadial=std::getenv("MBS_ANALYTIC_SHARED_RADIAL");
-        if(shareRadial ? std::string(shareRadial)=="1" : !measure.bins.empty()){
+        const bool useCommonCore=meanDevice>=0 && pendingRows>=16 && radialIntervals>16384.;
+        if(shareRadial ? std::string(shareRadial)=="1" : useCommonCore||!measure.bins.empty()){
             std::vector<size_t> ends;
             for(size_t row=0;row<radialGrid.size();++row)if(reference||!converged[row]){
                 double h2,c2;Angles(radialGrid[row],h2,c2);
@@ -704,7 +739,7 @@ void Control::PrepareMeans(const std::vector<double>&theta,const std::vector<dou
                 if(meanDevice>=0 && end>gpuFirst+16384)end=gpuFirst;
                 if(end>basis.count)ends.push_back(end);
             }
-            basis.PrepareExactTable(ends,measure.bins.empty()?edgeBudget/4:edgeBudget);
+            basis.PrepareExactTable(ends,useCommonCore||!measure.bins.empty()?edgeBudget:edgeBudget/4);
             edgeBudget-=basis.exactTable.size()*sizeof(double);
         }
         std::vector<EdgeDistances> edgeGeometry;edgeGeometry.reserve(representatives.size());
@@ -713,6 +748,7 @@ void Control::PrepareMeans(const std::vector<double>&theta,const std::vector<dou
 
         double worst=0;
         std::vector<std::exception_ptr> errors(theta.size());
+        std::vector<Green> radialScratch(size_t(setupThreads),Green{});
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic,1) num_threads(setupThreads) if(theta.size()>=8)
 #endif
@@ -724,7 +760,12 @@ void Control::PrepareMeans(const std::vector<double>&theta,const std::vector<dou
             double h2,c2;Angles(theta[row],h2,c2);double reflection=0,shadow=0,Q=4*pi/wave*std::sqrt(h2);
             if(Q>0)
             {
-                Green green=basis.Combine(moments.At(theta[row]),Q*maxDiameter+step,meanDevice);
+                int thread=0;
+#ifdef _OPENMP
+                thread=omp_get_thread_num();
+#endif
+                auto& green=radialScratch[thread];
+                basis.CombineInto(green,moments.At(theta[row]),Q*maxDiameter+step,meanDevice);
                 if(measure.Evaluate(green,Q,reflection)){reflection/=(wave*wave);}
                 else for(size_t g=0;g<representatives.size();++g)
                 {
