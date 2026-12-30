@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--azimuth", action="store_true", help="Also test the conditional detector rule")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -33,6 +34,13 @@ def main():
         common += (["--fullauto-gpus", "0", "--fullauto-gpu-workers", "1", "--orientation-pipeline"]
                    if gpu else ["--fullauto-cpu-workers", "1"])
 
+        if args.azimuth:
+            # A single level isolates restoration from the cost-based
+            # allocation between several depths. Pairing is checked at 6/8
+            # in test_prism_sampling.py, using identical sample counts.
+            common[common.index("--max-reflections")+1] = "1"
+            common.extend(["--prism-azimuth", "--fullauto-local-orientations", "off"])
+
         def invoke(cmd, expected=""):
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, timeout=360)
@@ -43,15 +51,21 @@ def main():
             status = json.loads((out / "fullauto_status.json").read_text())
             assert status["status"] == "converged" and status["combined_error95"] <= .15
             assert status["prism_incidence"]["version"] == 1
+            if args.azimuth:
+                assert status["prism_azimuth"] == "axial-pairs-v1"
             return np.loadtxt(out / "mueller_evaluated.dat", skiprows=1)
 
         continuous, split = root / "continuous", root / "split"
-        assert invoke(common + ["--output", str(continuous)]).returncode == 0
+        live = invoke(common + ["--output", str(continuous)])
+        assert live.returncode == 0, live.stdout[-1500:]
         interrupted = common + ["--output", str(split), "--fullauto-max-rounds", "1"]
         invoke(interrupted, "requires_further_sampling")
         assert (split / "fullauto_checkpoint.bin").stat().st_size > 0
         audit = interrupted + ["--fullauto-check-resume"]
         assert invoke(audit, "resume configuration verified").returncode == 0
+        if args.azimuth:
+            no_azimuth = [v for v in audit if v != "--prism-azimuth"]
+            assert invoke(no_azimuth, "resume configuration differs").returncode != 0
         audit.remove("--prism-backscatter")
         assert invoke(audit, "resume configuration differs").returncode != 0
         resumed = invoke(interrupted + ["--fullauto-extend-rounds", "32"], "restored cached index")

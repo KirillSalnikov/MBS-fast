@@ -1665,7 +1665,8 @@ int RunCalculation(int argc, const char* argv[])
         ConfigureOpenMPThreads(config.threads);
     }
 
-    const std::string traceMode=args.IsCatched("po_trace_backend")?args.GetStringValue("po_trace_backend"):"";
+    const std::string traceMode=args.IsCatched("po_trace_backend")?args.GetStringValue("po_trace_backend"):
+        (args.IsCatched("prism_azimuth")?"cpu":"");
     const bool packetHybrid=traceMode=="packet-hybrid";
     const bool hybridTrace=packetHybrid||traceMode=="hybrid";
     const bool explicitCache = args.IsCatched("trace_cache_mb");
@@ -2921,6 +2922,8 @@ int RunCalculation(int argc, const char* argv[])
             if(args.IsCatched("haar_focus"))tracer->m_hollowFocus=args.GetStringValue("haar_focus");
             if(args.IsCatched("prism_backscatter"))
                 tracer->m_prismAspect=args.GetDoubleValue("p",2)/args.GetDoubleValue("p",1);
+            if(args.IsCatched("prism_azimuth"))
+                tracer->m_azimuthAspect=args.GetDoubleValue("p",2)/args.GetDoubleValue("p",1);
             tracer->m_sobolOffset = args.IsCatched("sobol_offset")
                 ? static_cast<unsigned int>(args.GetIntValue("sobol_offset")) : 0;
             tracer->m_analyticFacetAverage = args.IsCatched("analytic_facet_average");

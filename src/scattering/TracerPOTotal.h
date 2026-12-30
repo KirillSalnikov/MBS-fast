@@ -16,6 +16,7 @@ public:
     void SetPreparedMemoryKey(const std::string& key){m_preparedMemoryKey=key;}
     static std::string HollowPilot(Particle *particle, double wave, int shift);
     std::string m_hollowFocus;
+    double m_azimuthAspect=0.; // D/H for --prism-azimuth
     double m_prismAspect=0.; // physical D/H for --prism-backscatter
 	bool m_analyticBackscatter = false;
 	int m_analyticReturnOrder = 1;

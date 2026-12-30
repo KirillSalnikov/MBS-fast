@@ -2983,6 +2983,56 @@ void HandlerPO::HandleBeamsToLocal(const PreparedOrientation &prepared,
         fast_sincos(phi_rad, sinPhi[i], cosPhi[i]);
     }
 
+    if (prepared.prismFrame)
+    {
+        if (!isCoh || localJ_noshadow)
+            throw std::logic_error("conditional prism azimuth requires coherent full output");
+        // All apertures of a coherent sum must share a detector and a
+        // basis. Rotate the two incident columns after adding the fields.
+        for(int p=0;p<nAz_global;++p)for(int t=0;t<=nZen_global;++t)
+        {
+            const auto v=prepared.prismFrame->draw(cosTheta[t],sinTheta[t],
+                                                   double(p)/nAz_global,cosPhi[p],sinPhi[p]);
+            const Point3d d(sinTheta[t]*v.c,sinTheta[t]*v.s,-cosTheta[t]);
+            const Point3d f=v.densityInv==1. && v.rs==0. && v.rc==1.
+                ? m_sphere.vf[p][t] : Point3d(-v.s,v.c,0.);
+            double tx,ty,tz;
+            compute_transverse_basis_inline(f.x,f.y,f.z,d.x,d.y,d.z,tx,ty,tz);
+            complex a(0.,0.),b(0.,0.),c(0.,0.),e(0.,0.);
+            for(const auto& beam:prepared.beams) {
+                if(select!=PairedDepthSelect::All &&
+                    (beam.nActs<=pairedDepth || beam.isExternal)!=(select==PairedDepthSelect::Lower))continue;
+                const auto& edge=beam.edgeData;
+                if(!edge.valid) {
+                    const auto h=ApplyPreparedFallback(beam,d,f);
+                    a+=h[0][0];b+=h[0][1];c+=h[1][0];e+=h[1][1];
+                    continue;
+                }
+                const complex amplitude=diffract_inline(
+                    edge.x,edge.y,edge.nVertices,edge.slope_yx,edge.edge_valid_x,
+                    edge.slope_xy,edge.edge_valid_y,beam.horAx,beam.horAy,beam.horAz,
+                    beam.verAx,beam.verAy,beam.verAz,beam.bdx,beam.bdy,beam.bdz,
+                    d.x,d.y,d.z,beam.beam_area,m_waveIndex,m_wi2,m_eps1,m_eps2,
+                    m_complWave,m_legacySign?m_invComplWave:-m_invComplWave);
+                if(std::isnan(real(amplitude)))continue;
+                const auto field=amplitude*exp_im(-m_waveIndex*(d.x*beam.cenx+d.y*beam.ceny+d.z*beam.cenz));
+                double r00,r01,r10,r11;
+                rotate_jones_precomputed_inline(
+                    beam.pNTx,beam.pNTy,beam.pNTz,beam.pNPx,beam.pNPy,beam.pNPz,
+                    beam.pnxDTx,beam.pnxDTy,beam.pnxDTz,beam.pnxDPx,beam.pnxDPy,beam.pnxDPz,
+                    f.x,f.y,f.z,tx,ty,tz,r00,r01,r10,r11);
+                const complex j00(beam.jp00r,beam.jp00i),j01(beam.jp01r,beam.jp01i);
+                const complex j10(beam.jp10r,beam.jp10i),j11(beam.jp11r,beam.jp11i);
+                a+=field*(r00*j00+r01*j10);b+=field*(r00*j01+r01*j11);
+                c+=field*(r10*j00+r11*j10);e+=field*(r10*j01+r11*j11);
+            }
+            v.rotate(a,b);v.rotate(c,e);
+            const double r=std::sqrt(v.densityInv);
+            localJ[0].insert_2x2(p,t,a*r,b*r,c*r,e*r);
+        }
+        return;
+    }
+
     int maxPreparedVertices = 0;
     for (const PreparedBeam &pb : prepared.beams)
     {

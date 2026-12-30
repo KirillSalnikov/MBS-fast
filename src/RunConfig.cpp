@@ -1278,21 +1278,33 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
             Fail("--fullauto-hollow requires coherent CUDA PO fullauto on type 10 with --max-reflections 8 to 30.",
                  "use direct diffraction and enable the verified rotation and mirror sectors.");
     }
-    if(args.IsCatched("prism_backscatter")){
+    if(args.IsCatched("prism_azimuth")){
+        for(const char* key:{"po_trace_backend","fullauto_trace"})
+            if(args.IsCatched(key) && args.GetStringValue(key)!="cpu" && args.GetStringValue(key)!="auto")
+                Fail("--prism-azimuth requires host beam preparation.","use --fullauto-trace-backend cpu.");
+        if(args.IsCatched("noshadow_output") || args.IsCatched("gpu_trace"))
+            Fail("--prism-azimuth requires ordinary coherent output and host beam preparation.",
+                 "remove --no-shadow-output and --gpu-trace-prefilter.");
+    }
+    if(args.IsCatched("prism_backscatter") || args.IsCatched("prism_azimuth")){
         if(config.method!=RunMethod::PhysicalOptics || args.IsCatched("incoh") ||
            !args.IsCatched("p") || args.GetIntValue("p",0)!=1 ||
            (!args.IsCatched("fullauto") && (!args.IsCatched("sobol_seed") || !args.IsCatched("haar_alpha"))))
-            Fail("--prism-backscatter requires coherent PO for particle 1.",
+            Fail("Prism importance sampling requires coherent PO for particle 1.",
                  "use --fullauto or --sobol-seed N SEED --haar-alpha for a solid hexagonal column.");
+        if(args.IsCatched("extinction_only") || args.IsCatched("multigrid") ||
+           args.IsCatched("multikeq") || args.IsCatched("multikeq_list"))
+            Fail("Prism importance sampling needs a single size and an angular output grid.",
+                 "submit a separate coherent PO request per size.");
         if(args.IsCatched("analytic_facet_samples") || args.IsCatched("analytic_backscatter") ||
            args.IsCatched("analytic_azimuth_gaussian") || args.IsCatched("phi_fourier") ||
            args.IsCatched("phi_bandlimit") || config.useFft)
-            Fail("--prism-backscatter requires a direct scattering grid without individual sample diagnostics.",
+            Fail("Prism importance sampling requires a direct scattering grid without individual sample diagnostics.",
                  "remove FFT, Fourier and per-sample diagnostic options.");
         if(args.IsCatched("sym")){
             const int b=args.GetIntValue("sym",0),g=args.GetIntValue("sym",1);
             if((b!=1 && b!=2) || g<=0 || 6%g)
-                Fail("--prism-backscatter requires whole body symmetry sectors.",
+                Fail("Prism importance sampling requires whole body symmetry sectors.",
                      "use --symmetry 2 6 or omit the symmetry override.");
         }
     }
@@ -1415,7 +1427,7 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
             Fail("--orientation-prefix-output requires a native PO seeded Haar Sobol worker.","use --sobol-seed N SEED --haar-alpha.");
         config.orientationPrefixCounts=OrientationPrefixCounts(args.GetStringValue("orientation_prefix_output"),IntValue(args,"sobol_seed"));
         if(config.orientationPrefixCounts.size()>1&&(args.IsCatched("paired_depth")||args.IsCatched("incoh")||
-           (args.IsCatched("analytic_facet_average")&&!args.IsCatched("haar_focus")&&!args.IsCatched("prism_backscatter"))))
+           (args.IsCatched("analytic_facet_average")&&!args.IsCatched("haar_focus")&&!args.IsCatched("prism_backscatter")&&!args.IsCatched("prism_azimuth"))))
             Fail("Multiple prefixes require coherent PO without paired depth. Multiple facet controls require a hollow or solid prism proposal.","request a single prefix for this worker mode.");
     }
     if(args.IsCatched("phi_subrules")){

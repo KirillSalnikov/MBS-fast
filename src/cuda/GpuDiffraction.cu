@@ -296,6 +296,9 @@ struct GpuWorkspace
     GpuReal *vf = nullptr;
     GpuReal *j = nullptr, *jNoShadow = nullptr;
     GpuReal *weights = nullptr;
+    PrismAzimuth::Frame *prismFrames = nullptr;
+    size_t prismFrameCap = 0;
+    std::vector<PrismAzimuth::Frame> hPrismFrames;
     GpuReal *scales = nullptr;
     GpuPhasedJones *phasedJones = nullptr;
     size_t phasedJonesCap = 0;
@@ -377,6 +380,7 @@ struct GpuWorkspace
         cudaFree(j);
         cudaFree(jNoShadow);
         cudaFree(weights);
+        cudaFree(prismFrames);
         cudaFree(scales);
         cudaFree(absPaths);
         cudaFree(beamOffsets);
@@ -4177,6 +4181,8 @@ __device__ inline void accumulate_paired_range_gpu(
 // lower generic range (HasGeneric only); beamOffsets4Quad holds the first
 // lower quad. The Mueller matrix of the field after the lower ranges goes to
 // mLower, the one of the complete field to mFull.
+#include "PrismAzimuth.cuh"
+
 template <bool Grid3D, bool Fixed34, bool HasGeneric>
 __global__ void diffraction_grid_mueller_paired_kernel(const GpuBeam4 *__restrict__ beams4,
                                                        const int *__restrict__ beamOffsets4,
@@ -6256,6 +6262,11 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         return failDirect("invalid-azimuth-quadrature");
     const bool computeNoShadow = ComputeNoShadow();
 
+    const bool prism=prepared[start].prismFrame!=nullptr;
+    if(prism && (!isCoh || computeNoShadow || quadrature))return failDirect("invalid-prism-grid");
+    // The regular two-pass paired-depth fallback preserves the same
+    // incident and detector sample in both depths.
+    if(prism && paired)return true;
     if (!paired && !g_gpuMultiWorker && !g_gpuFftLowDirect)
     {
         const int nDevices = gpu_multi_device_count(nOrient);
@@ -6938,11 +6949,11 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         noAtomics = !preferAtomics;
     }
     const int fusedMuellerMode = gpu_fused_mueller_mode();
-    const bool fusedMueller = !isCoh || (noAtomics && ((fusedMuellerMode >= 0)
+    const bool fusedMueller = prism || !isCoh || (noAtomics && ((fusedMuellerMode >= 0)
         ? (fusedMuellerMode != 0)
         : true));
     const int stageMuellerMode = gpu_stage_mueller_mode();
-    const bool stageMueller = isCoh && fusedMueller && !computeNoShadow && ((stageMuellerMode >= 0)
+    const bool stageMueller = !prism && isCoh && fusedMueller && !computeNoShadow && ((stageMuellerMode >= 0)
         ? (stageMuellerMode != 0)
         : false);
     const int noVertexCacheMode = gpu_no_vertex_cache_mode();
@@ -6959,7 +6970,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     const bool preferWarpBeams = warpBeamsMode >= 0
         ? warpBeamsMode != 0
         : (isCoh ? warpBeamsEnabled : autoIncoherentWarp);
-    const bool useWarpBeams = (useBeam8 || useMixedBeam8)
+    const bool useWarpBeams = !prism && (useBeam8 || useMixedBeam8)
         && preferWarpBeams;
     t0 = timing ? gpu_now_ms() : 0.0;
     if (useBeam8)
@@ -6982,6 +6993,18 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
         if (!ensure_device_capacity(ws.beams, ws.beamCap, nBeamsLarge)) return failDirect("alloc-beams");
     }
     else if (!ensure_device_capacity(ws.beams, ws.beamCap, nBeams)) return failDirect("alloc-beams");
+    if(prism) {
+        ws.hPrismFrames.resize(nOrient);
+        for(int i=0;i<nOrient;++i) {
+            const auto* frame=prepared[start+i].prismFrame;
+            if(!frame)return failDirect("missing-prism-frame");
+            ws.hPrismFrames[i]=*frame;
+        }
+        if(!ensure_device_capacity(ws.prismFrames,ws.prismFrameCap,size_t(nOrient)))
+            return failDirect("alloc-prism");
+        if(cudaMemcpy(ws.prismFrames,ws.hPrismFrames.data(),sizeof(PrismAzimuth::Frame)*nOrient,
+                      cudaMemcpyHostToDevice)!=cudaSuccess)return failDirect("copy-prism");
+    }
     if (!ensure_device_capacity(ws.weights, ws.weightsCap, hWeights.size())) return failDirect("alloc-weights");
     if (!ensure_device_capacity(ws.beamOffsets, ws.beamOffsetsCap, hBeamOffsets.size())) return failDirect("alloc-offsets");
     if (splitBeam4 && !ensure_device_capacity(ws.beamOffsets4, ws.beamOffsets4Cap, hBeamOffsets4.size())) return failDirect("alloc-offsets4");
@@ -7206,7 +7229,7 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
     int segments=0;
     // A few directions leave the scalar fused kernel with only a few blocks,
     // even if one orientation contains tens of thousands of apertures.
-    if (segmentedFieldsSupported && denseCoherentGrid && (useBeam8 || useMixedBeam8)
+    if (!prism && segmentedFieldsSupported && denseCoherentGrid && (useBeam8 || useMixedBeam8)
         && splitBeam4 && fixedBeam34 && !stageMueller && !useWarpBeams) {
         const size_t cells=static_cast<size_t>(diffractionTotal);
         const size_t perOrientation=nBeams/nOrient;
@@ -7247,6 +7270,18 @@ bool HandlerPO::HandleOrientationsToLocalGpu(const std::vector<PreparedOrientati
                              "using two separate passes for this batch\n");
         return true;
     }
+    if(prism) {
+        const int* offsets4=splitBeam4?ws.beamOffsets4:nullptr;
+        const int* offsets8=(splitBeam4||useMixedBeam8)?ws.beamOffsets8:useBeam8?ws.beamOffsets:nullptr;
+        auto kernel=useBeam8 ? &prism_azimuth_kernel<false> : &prism_azimuth_kernel<true>;
+        kernel<<<diffractionGrid,block>>>(
+            ws.beams4,offsets4,ws.beams8,offsets8,ws.beams,ws.beamOffsets,
+            ws.prismFrames,ws.sinTheta,ws.cosTheta,gridSinPhi,ws.cosPhi,ws.vf,ws.weights,
+            nAz,nZen+1,nOrient,diffractionWaveIndex,diffractionWi2,
+            gpu_effective_eps1(m_eps1),m_eps2,real(m_complWave),imag(m_complWave),
+            real(m_invComplWave),imag(m_invComplWave),m_legacySign?1:0,ws.m);
+    }
+    else
     if (pairedPack)
     {
         const dim3 pairedGrid = useThreadGrid3D ? threadGrid3D : dim3((unsigned int)diffractionGrid);

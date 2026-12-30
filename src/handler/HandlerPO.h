@@ -4,6 +4,7 @@
 #include "BeamCache.h"
 #include "CutoffStatistics.h"
 #include "FftStatistics.h"
+#include "PrismAzimuth.h"
 #include <memory>
 #include <utility>
 #include <vector>
@@ -269,6 +270,8 @@ struct PreparedOrientation
     std::vector<IntegralRay> integralRays;
     std::vector<PreparedBeam> beams;
     double sinZenith;  // weight for this orientation
+    // Attached immediately before diffraction. Never retained by a cache.
+    const PrismAzimuth::Frame* prismFrame = nullptr;
     double extinctionOt = 0.0;
     // Set on the lower orientation of a paired-depth request when its beams
     // are exactly the upper orientation's beams with nActs <= paired depth or

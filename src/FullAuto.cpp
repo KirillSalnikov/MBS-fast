@@ -1477,6 +1477,7 @@ struct Engine {
         angularCache=!args.IsCatched("fullauto_angular_cache")||args.GetStringValue("fullauto_angular_cache")!="off";
         workerPolicy=args.IsCatched("fullauto_workers")?args.GetStringValue("fullauto_workers"):"auto";
         tracePolicy=args.IsCatched("po_trace_backend")?args.GetStringValue("po_trace_backend"):(args.IsCatched("fullauto_trace")?args.GetStringValue("fullauto_trace"):"auto");
+        if(args.IsCatched("prism_azimuth") && tracePolicy=="auto")tracePolicy="cpu";
         if(tracePolicy=="hybrid"||tracePolicy=="packet-hybrid")kernel.pipeline=fixedPipeline=true;
         workQueuePolicy=args.IsCatched("fullauto_work_queue")?args.GetStringValue("fullauto_work_queue"):"auto";
         incremental=!args.IsCatched("fullauto_incremental")||args.GetStringValue("fullauto_incremental")!="off";
@@ -1823,6 +1824,8 @@ struct Engine {
             }
             if(drop.count(spec.key)||spec.key.compare(0,9,"fullauto_")==0)continue;
             base.push_back("--"+spec.canonical);for(unsigned i=0;i<args.GetArgNumber(spec.key);++i)base.push_back(args.GetStringValue(spec.key,i));}
+        if(args.IsCatched("prism_azimuth"))
+            fingerprint<<"prism_azimuth=v1:axial-pairs:mirror-haar\n";
         if(args.IsCatched("prism_backscatter"))
             fingerprint<<"prism_incidence=v1:side-normal-sobol:12-20:6deg\n";
         if(!config.hollowFocus.empty()){
@@ -1932,7 +1935,9 @@ struct Engine {
         for(size_t i=0;i<counts.size();++i)s<<(i?",":"")<<counts[i];
         s<<"],\"seeds\":[";
         for(size_t i=0;i<seeds.size();++i)s<<(i?",":"")<<seeds[i];
-        s<<"],\"phi\":"<<phi<<",\"phi_scope\":"<<Quoted(thetaPhi.empty()?"uniform":"default with per-theta exceptions")<<",\"retained_phi_theta_rows\":"<<thetaPhi.size()<<",\"target_depth\":"<<target<<",\"requested_theta\":"<<theta.size()<<",\"evaluated_theta\":"<<nodes
+        s<<"],\"phi\":"<<phi<<",\"phi_scope\":"<<Quoted(args.IsCatched("prism_azimuth")?
+            (thetaPhi.empty()?"conditional azimuth, uniform count":"conditional azimuth with per-theta counts"):
+            (thetaPhi.empty()?"uniform":"default with per-theta exceptions"))<<",\"retained_phi_theta_rows\":"<<thetaPhi.size()<<",\"target_depth\":"<<target<<",\"requested_theta\":"<<theta.size()<<",\"evaluated_theta\":"<<nodes
             <<",\"extend_cutoff_windows\":"<<(extendCutoffChild?"true":"false")<<",\"reuse_cutoff_depth\":"<<(reuseCutoffDepth?"true":"false")
             <<",\"share_middle_depth\":"<<(shareMiddleDepth?"true":"false")<<",\"phi_score_floor\":"<<(phiScoreFloor?"true":"false")
             <<",\"round_timing_feedback\":"<<(unknownRoundFeedback?"true":"false")<<",\"priced_subround\":"<<(pricedSubround?"true":"false")
@@ -1946,6 +1951,7 @@ struct Engine {
             <<",\"analytic_mean_budget\":"<<(controls?eps/64:0)<<",\"max_estimated_analytic_mean_error_scaled_M11\":"<<lastAnalyticError
             <<",\"execution_budget\":"<<((resourcePolicy=="auto"||config.useGpu)?eps/1024:0)<<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<DispatchHostField()<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
             <<",\"rotation_beta_factor\":"<<rotationBeta<<",\"rotation_gamma_factor\":"<<rotationGamma<<",\"rotation_budget\":"<<((rotationBeta>1||rotationGamma>1)?eps/256:0)
+            <<(args.IsCatched("prism_azimuth")?",\"prism_azimuth\":\"axial-pairs-v1\"":"")
             <<(args.IsCatched("prism_backscatter")?
                ",\"prism_incidence\":{\"version\":1,\"rule\":\"side-normal-sobol\",\"inner_kD_delta\":12,\"outer_kD_delta\":20,\"cap_deg\":6}":"")
             <<(config.hollowFocus.empty() ? "" : ",\"hollow_sampling_rule\":" +

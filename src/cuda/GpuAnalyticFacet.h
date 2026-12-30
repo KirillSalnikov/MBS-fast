@@ -1,4 +1,5 @@
 #pragma once
+#include "PrismAzimuth.h"
 #include "AnalyticFacetAverage.h"
 #include "AnalyticAzimuthGaussian.h"
 #include <array>
@@ -67,7 +68,7 @@ bool EvaluateAnalyticFacetGpu(const AnalyticGpuModel &model,
     const std::vector<double>&weights,const std::vector<double>&theta,int nPhi,
     std::vector<double>&reflectedCells,std::vector<double>&shadowCells,
     std::vector<AnalyticFacetAverage::Components>*orientationRows,
-    std::string*error=nullptr);
+    std::string*error=nullptr,const PrismAzimuth::Frame*prism=nullptr);
 
 // Experimental one-tile submit/collect. All methods, including destruction,
 // belong to the same host thread/device. Prepare launches no optical kernels;

@@ -6515,9 +6515,9 @@ void TracerPOTotal::TraceWeightedOrientations(
 #ifdef USE_CUDA
     const auto* residentScattering=dynamic_cast<const ScatteringConvex*>(m_scattering);
     const bool directRequested=EnvEnabled("MBS_GPU_TRACE_CONVEX_DIRECT");
-    const bool directEligible=!m_phiBandlimit&&(!facetControl||residentFacetControl)&&!analyticControl&&!m_analyticFacetSamples
+    const bool directEligible=!m_azimuthAspect&&!m_phiBandlimit&&(!facetControl||residentFacetControl)&&!analyticControl&&!m_analyticFacetSamples
         &&!m_analyticAzimuthGaussian&&handlerPO->CanHandleResidentConvexGpu();
-    const bool queueEligible=handlerPO->IsGpuEnabled()&&EnvEnabled("MBS_GPU_TRACE_CONVEX_QUEUE")
+    const bool queueEligible=!m_azimuthAspect&&handlerPO->IsGpuEnabled()&&EnvEnabled("MBS_GPU_TRACE_CONVEX_QUEUE")
         &&residentScattering&&residentScattering->CanPrepareGpuInput()&&(!directRequested||directEligible);
     const bool residentEligible=queueEligible&&directRequested&&directEligible;
     orderedResidentFacet = residentEligible && residentFacetControl;
@@ -6639,6 +6639,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         bool replay=false;
         std::vector<PreparedOrientation> prepared;
         std::vector<PreparedOrientation> lower;
+        std::vector<PrismAzimuth::Frame> azimuthFrames;
         std::vector<double> energies,outputEnergies;
         std::vector<std::array<AnalyticBackscatter::Vec,3>> frames;
         std::unique_ptr<Arr2D> residentFull,residentNS,residentLower;
@@ -6647,6 +6648,9 @@ void TracerPOTotal::TraceWeightedOrientations(
     // Measure actual member destruction, not just the destructor's body.
     // The two callers use separate counters; producer updates are read only
     // after its future has joined. No CUDA work is launched by this operation.
+    const double prismKH=m_azimuthAspect>0. ? 2.*M_PI*m_particle->MaximalDimention()/
+        (m_scattering->m_wave*std::hypot(1.,m_azimuthAspect)) : 0.;
+    const double prismIndex=m_azimuthAspect>0. ? real(m_particle->GetRefractiveIndex()) : 0.;
     const auto releasePreparedBlock=[](PreparedBlock& block,double& seconds){
         const auto started=std::chrono::steady_clock::now();
         {PreparedBlock released=std::move(block);}
@@ -6713,10 +6717,10 @@ void TracerPOTotal::TraceWeightedOrientations(
             return block;
         }
         const bool directRequested=allowResident && EnvEnabled("MBS_GPU_TRACE_CONVEX_DIRECT");
-        const bool directModeEligible=!m_phiBandlimit && (!facetControl||residentFacetControl) && !analyticControl
+        const bool directModeEligible=!m_azimuthAspect&&!m_phiBandlimit && (!facetControl||residentFacetControl) && !analyticControl
             && !m_analyticFacetSamples && !m_analyticAzimuthGaussian
             && handlerPO->CanHandleResidentConvexGpu();
-        const bool residentQueue=allowResident && handlerPO->IsGpuEnabled()
+        const bool residentQueue=!m_azimuthAspect && allowResident && handlerPO->IsGpuEnabled()
             && EnvEnabled("MBS_GPU_TRACE_CONVEX_QUEUE")
             && dynamic_cast<ScatteringConvex*>(m_scattering)!=nullptr
             && (!directRequested||directModeEligible);
@@ -7222,6 +7226,16 @@ void TracerPOTotal::TraceWeightedOrientations(
         }
 
         auto &chunkPrepared=block.prepared;
+        if(m_azimuthAspect>0.) {
+            block.azimuthFrames.resize(thisChunk);
+            for(int i=0;i<thisChunk;++i) {
+                const auto& pose=orientations[iStart+i];
+                auto& frame=block.azimuthFrames[i];
+                frame=PrismAzimuth::Frame::make(pose.alpha,pose.beta,prismKH,prismKH*m_azimuthAspect,prismIndex);
+                chunkPrepared[i].prismFrame=&frame;
+                if(m_pairedDepth)block.lower[i].prismFrame=&frame;
+            }
+        }
         const auto &bodyFrames=block.frames;
         const auto &chunkEnergies=block.energies,&chunkOutputEnergies=block.outputEnergies;
         rotationCpuSeconds+=block.rotation;traceCpuSeconds+=block.trace;prepareCpuSeconds+=block.prepare;
@@ -7289,7 +7303,8 @@ void TracerPOTotal::TraceWeightedOrientations(
                 std::vector<AnalyticFacetAverage::Components>* samples) {
             std::string error;
             if (!EvaluateAnalyticFacetGpu(facetModel, bodyFrames, weights,
-                    facetTheta, nAz, reflection, shadow, samples, &error))
+                    facetTheta, nAz, reflection, shadow, samples, &error,
+                    block.azimuthFrames.empty()?nullptr:block.azimuthFrames.data()))
                 throw std::runtime_error("CUDA analytic aperture kernel failed: " + error);
         };
         const auto accumulateFacetControls = [&](const std::vector<double>& reflection,
@@ -7393,7 +7408,7 @@ void TracerPOTotal::TraceWeightedOrientations(
 #ifdef USE_CUDA
                 const auto &poses=bodyFrames;
                 std::string analyticError;
-                if(EnvEnabled("MBS_GPU_OVERLAP_ANALYTIC_PACK")&&!m_analyticFacetSamples&&!analyticControl
+                if(!m_azimuthAspect&&EnvEnabled("MBS_GPU_OVERLAP_ANALYTIC_PACK")&&!m_analyticFacetSamples&&!analyticControl
                     &&!m_analyticAzimuthGaussian&&!computeNoShadow&&!handlerPO->IsFftEnabled()){
                     AnalyticFacetGpuPending pending;bool supported=false;
                     if(!pending.Prepare(facetModel,poses,weights,facetTheta,nAz,supported,&analyticError))
@@ -7595,18 +7610,23 @@ void TracerPOTotal::TraceWeightedOrientations(
                         const double weight=chunkPrepared[i].sinZenith;
                         for(int p=0;p<nAz;++p)
                         {
-                            const double az=p*handlerPO->m_sphere.azinuthStep,cp=std::cos(az),sp=std::sin(az);
+                            const double az=p*handlerPO->m_sphere.azinuthStep,c0=std::cos(az),s0=std::sin(az);
                             for(int t=0;t<=nZen;++t)
                             {
                                 const double st=std::sin(facetTheta[t]),ct=std::cos(facetTheta[t]);
+                                const auto* prism=chunkPrepared[i].prismFrame;
+                                const auto draw=prism ? prism->draw(ct,st,double(p)/nAz,c0,s0)
+                                                      : PrismAzimuth::Sample{c0,s0,1.,1.,0.};
+                                const double cp=draw.c,sp=draw.s;
                                 const AnalyticBackscatter::Vec observer(
                                     st*(cp*frame[0].x+sp*frame[1].x)-ct*frame[2].x,
                                     st*(cp*frame[0].y+sp*frame[1].y)-ct*frame[2].y,
                                     st*(cp*frame[0].z+sp*frame[1].z)-ct*frame[2].z);
                                 const auto control=facetControl->Evaluate(frame[2],observer);
                                 const size_t cell=static_cast<size_t>(p)*facetRows+t;
-                                localFacetRef[cell]+=weight*control.reflection;
-                                localFacetShadow[cell]+=weight*control.shadow;
+                                localFacetRef[cell]+=weight*draw.densityInv*control.reflection;
+                                const double shadowWeight=prism&&m_analyticShadowControl!="circular"?draw.densityInv:1.;
+                                localFacetShadow[cell]+=weight*shadowWeight*control.shadow;
                                 if(m_analyticFacetSamples)
                                 {
                                     const size_t sample=static_cast<size_t>(index)*facetRows+t;
@@ -7738,7 +7758,7 @@ void TracerPOTotal::TraceWeightedOrientations(
     };
     bool hybrid=false;
 #ifdef USE_CUDA
-    hybrid=pipeline && preparationThreads>=2 && nThreads>=2 && EnvEnabled("MBS_GPU_TRACE_HYBRID")
+    hybrid=!m_azimuthAspect && pipeline && preparationThreads>=2 && nThreads>=2 && EnvEnabled("MBS_GPU_TRACE_HYBRID")
         && EnvEnabled("MBS_GPU_TRACE_CONVEX_QUEUE") && EnvEnabled("MBS_GPU_TRACE_CONVEX_DIRECT")
         && handlerPO->CanHandleResidentConvexGpu() && dynamic_cast<ScatteringConvex*>(m_scattering)
         && (!facetControl || residentFacetControl) && !analyticControl && !m_analyticFacetSamples && !m_analyticAzimuthGaussian

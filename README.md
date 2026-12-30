@@ -63,7 +63,9 @@ gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
 ```
 
 For **solid hexagonal columns** (type 1), add `--prism-backscatter` to a
-coherent PO run to sample the narrow backward peak on CPU or CUDA. The
+coherent PO run to sample the narrow backward peak on CPU or CUDA.
+Use `--prism-azimuth` for conditional detector sampling across scattering
+angles, alone or with the backward rule. Keep the same flags on resume. The
 [guide](docs/PRISM_BACKSCATTER_RU.md) covers the angular window and restart rules.
 
 For **hollow hexagonal columns** (type 10), opt into the coherent CUDA

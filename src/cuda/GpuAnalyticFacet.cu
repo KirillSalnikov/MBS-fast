@@ -83,10 +83,11 @@ __device__ double fourier_norm(const AnalyticGpuPatch &p,const double*xy,double 
     }
     double q2=qx*qx+qy*qy;return (sr*sr+si*si)/(q2*q2);
 }
-template<bool ReuseIncidence>
+template<bool ReuseIncidence,bool Prism>
 __global__ void controls_kernel(const AnalyticGpuPatch*patches,int count,const double*xy,
     const double*frames,const double*theta,int rows,int phi,int orientations,int firstCell,int tileCells,
-    double nr,double ni,double wave,double radius,int shadowMode,double*reflection,double*shadow)
+    double nr,double ni,double wave,double radius,int shadowMode,double*reflection,double*shadow,
+    const PrismAzimuth::Frame*prism)
 {
     const size_t j=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     const size_t index=ReuseIncidence ? size_t(blockIdx.y)*tileCells+j : j;
@@ -116,6 +117,11 @@ __global__ void controls_kernel(const AnalyticGpuPatch*patches,int count,const d
     }else{
         sincos(angle,&st,&ct);sincos(2*pi*p/phi,&sp,&cp);
         if(angle==0 || angle==pi)st=0;
+    }
+    double factor=1.;
+    if(Prism) {
+        const auto v=prism[pose].draw(ct,st,double(p)/phi,cp,sp);
+        cp=v.c;sp=v.s;factor=v.densityInv;
     }
     double v[3],rq[3],sq[3],k=2*pi/wave,h2=0,c2=0;
     for(int i=0;i<3;++i)
@@ -152,7 +158,9 @@ __global__ void controls_kernel(const AnalyticGpuPatch*patches,int count,const d
         else env=2*j1(x)/x;
         s=c2*c2*env*env*area*area/(wave*wave);
     }
-    reflection[index]=r;shadow[index]=s;
+    // A circular shadow has no azimuth dependence. Retain its exact
+    // conditional mean rather than multiplying it by an extra random weight.
+    reflection[index]=r*factor;shadow[index]=shadowMode==1?s:s*factor;
 }
 __global__ void sum_kernel(const double*r,const double*s,const double*weights,int orientations,int cells,double*sumR,double*sumS)
 {
@@ -234,6 +242,7 @@ struct FacetWorkspace
 {
     bool pending=false;
     Memory<AnalyticGpuPatch>patch;
+    Memory<PrismAzimuth::Frame>prism;
     Memory<double>xy,angles,frames,weights,reflection,shadow,sumReflection,sumShadow;
     Memory<double>sampleReflection,sampleShadow;
     std::vector<AnalyticGpuPatch>hostPatches;
@@ -242,9 +251,9 @@ struct FacetWorkspace
     double tableWave=0.,tableRadius=0.;
     size_t reportedCount=0,reportedCells=0,reportedTile=0;
     bool reportedGpuSamples=false;
-    size_t Allocations()const{return patch.allocations+xy.allocations+angles.allocations+frames.allocations+weights.allocations
+    size_t Allocations()const{return prism.allocations+patch.allocations+xy.allocations+angles.allocations+frames.allocations+weights.allocations
         +reflection.allocations+shadow.allocations+sumReflection.allocations+sumShadow.allocations+sampleReflection.allocations+sampleShadow.allocations;}
-    size_t Releases()const{return patch.releases+xy.releases+angles.releases+frames.releases+weights.releases
+    size_t Releases()const{return prism.releases+patch.releases+xy.releases+angles.releases+frames.releases+weights.releases
         +reflection.releases+shadow.releases+sumReflection.releases+sumShadow.releases+sampleReflection.releases+sampleShadow.releases;}
     bool Bind(const AnalyticGpuModel &model,const std::vector<double> &theta,int phi)
     {
@@ -321,16 +330,17 @@ struct FacetProfile
 // execute exactly the same kernels, arguments and orientation reduction.
 cudaError_t LaunchFacetTile(FacetWorkspace&cache,const AnalyticGpuModel&model,
     size_t rows,int phi,size_t count,size_t first,size_t length,
-    FacetProfile*profile,const char*&operation)
+    FacetProfile*profile,const char*&operation,bool prism=false)
 {
     const size_t elements=count*length;
     if(profile)profile->Mark(0);
     const bool reuse=cache.tablePhi>0 && length>=128 && count<=65535;
-    const auto kernel=reuse ? controls_kernel<true> : controls_kernel<false>;
+    const auto kernel=prism ? (reuse ? controls_kernel<true,true>:controls_kernel<false,true>)
+                            : (reuse ? controls_kernel<true,false>:controls_kernel<false,false>);
     const dim3 grid(reuse ? (length+127)/128 : (elements+127)/128,reuse ? count:1);
     kernel<<<grid,128>>>(cache.patch.pointer,model.patches.size(),cache.xy.pointer,
         cache.frames.pointer,cache.angles.pointer,rows,phi,count,first,length,model.indexReal,model.indexImag,
-        model.wave,model.circleRadius,model.shadowMode,cache.reflection.pointer,cache.shadow.pointer);
+        model.wave,model.circleRadius,model.shadowMode,cache.reflection.pointer,cache.shadow.pointer,cache.prism.pointer);
     operation="launch analytic controls";cudaError_t status=cudaGetLastError();
     if(status!=cudaSuccess)return status;
     if(profile)profile->Mark(1);
@@ -376,7 +386,7 @@ static bool EvaluateAnalyticFacetGpuImpl(const AnalyticGpuModel &model,
     const std::vector<double>&weights,const std::vector<double>&theta,int phi,
     std::vector<double>&reflected,std::vector<double>&shadow,
     std::vector<AnalyticFacetAverage::Components>*samples,std::string*error,
-    AnalyticFacetGpuPending::State*pending=nullptr)
+    AnalyticFacetGpuPending::State*pending=nullptr,const PrismAzimuth::Frame*prism=nullptr)
 {
     if(error)error->clear();
     FacetProfile profile;
@@ -411,6 +421,7 @@ static bool EvaluateAnalyticFacetGpuImpl(const AnalyticGpuModel &model,
         }
         return false;
     };
+    if(pending && prism)return invalid("prism controls require synchronous submission");
     std::vector<double>packed(count*9);
     for(size_t i=0;i<count;++i)for(int a=0;a<3;++a)
     {packed[i*9+a*3]=poses[i][a].x;packed[i*9+a*3+1]=poses[i][a].y;packed[i*9+a*3+2]=poses[i][a].z;}
@@ -422,6 +433,7 @@ static bool EvaluateAnalyticFacetGpuImpl(const AnalyticGpuModel &model,
     auto &entry=workspaces[device];if(!entry)entry.reset(new FacetWorkspace);
     auto &cache=*entry;
     if(cache.pending)return invalid("analytic workspace already has a pending operation");
+    if(prism && !cache.prism.Load(prism,count))return failure("upload prism controls",cache.prism.status);
     const size_t allocationsBefore=cache.Allocations(),releasesBefore=cache.Releases();
     if(!cache.Bind(model,theta,phi)){
         if(cache.patch.status!=cudaSuccess)return failure("upload facet patches",cache.patch.status);
@@ -502,7 +514,7 @@ static bool EvaluateAnalyticFacetGpuImpl(const AnalyticGpuModel &model,
     for(size_t first=0;first<cells;first+=tile){
         const size_t length=std::min(tile,cells-first),elements=count*length;
         const char*operation=nullptr;
-        status=LaunchFacetTile(cache,model,rows,phi,count,first,length,&profile,operation);
+        status=LaunchFacetTile(cache,model,rows,phi,count,first,length,&profile,operation,prism!=nullptr);
         if(status!=cudaSuccess)return failure(operation,status);
         if(gpuSamples){
             sample_rows_kernel<<<(sampleElements+127)/128,128>>>(r.pointer,s.pointer,count,rows,phi,first,length,samplesR.pointer,samplesS.pointer);
@@ -551,9 +563,9 @@ bool EvaluateAnalyticFacetGpu(const AnalyticGpuModel&model,
     const std::vector<std::array<AnalyticBackscatter::Vec,3>>&frames,
     const std::vector<double>&weights,const std::vector<double>&theta,int phi,
     std::vector<double>&reflection,std::vector<double>&shadow,
-    std::vector<AnalyticFacetAverage::Components>*samples,std::string*error)
+    std::vector<AnalyticFacetAverage::Components>*samples,std::string*error,const PrismAzimuth::Frame*prism)
 {
-    return EvaluateAnalyticFacetGpuImpl(model,frames,weights,theta,phi,reflection,shadow,samples,error);
+    return EvaluateAnalyticFacetGpuImpl(model,frames,weights,theta,phi,reflection,shadow,samples,error,nullptr,prism);
 }
 
 AnalyticFacetGpuPending::AnalyticFacetGpuPending()=default;

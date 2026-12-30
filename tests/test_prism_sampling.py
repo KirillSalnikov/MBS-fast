@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--tolerance", type=float)
+    parser.add_argument("--azimuth", action="store_true", help="Also sample detector azimuth")
     args = parser.parse_args()
     tol = args.tolerance or (3.e-10 if args.backend == "cpu" else 3.e-6)
     with tempfile.TemporaryDirectory() as work:
@@ -25,6 +26,8 @@ def main():
                 "--wavelength-um", ".532", "--symmetry", "2", "6", "--threads", "2",
                 "--max-reflections", "8", "--cutoff-profile", "off", "--close",
                 "--haar-alpha", "--orientation-chunk", "13"]
+        if args.azimuth:
+            base.append("--prism-azimuth")
         if args.backend == "cuda":
             base.append("--orientation-pipeline")
 
@@ -49,7 +52,7 @@ def main():
 
         def matrix(stem):
             data = np.loadtxt(stem + ".dat", skiprows=1)
-            assert np.isfinite(data).all() and (data[:, 2] > 0).all()
+            assert np.isfinite(data).all() and (data[:, 2] > 0).all(), (stem,data[:, 2])
             return data
 
         def check(a, b, limit=tol):
