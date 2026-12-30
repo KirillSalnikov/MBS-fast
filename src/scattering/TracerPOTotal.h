@@ -3,6 +3,7 @@
 #include "TracerPO.h"
 #include "BeamCache.h"
 #include "AdaptiveConfig.h"
+#include <functional>
 #include <vector>
 #include <string>
 
@@ -15,6 +16,7 @@ public:
     void SetPreparedMemoryKey(const std::string& key){m_preparedMemoryKey=key;}
     static std::string HollowPilot(Particle *particle, double wave, int shift);
     std::string m_hollowFocus;
+    double m_prismAspect=0.; // physical D/H for --prism-backscatter
 	bool m_analyticBackscatter = false;
 	int m_analyticReturnOrder = 1;
 	bool m_haarAlpha = false;
@@ -183,7 +185,8 @@ private:
 
     void TraceWeightedOrientations(
         const std::vector<WeightedOrientation> &orientations,
-        const std::string &label, double betaSym, double gammaSym, bool weightedHaar=false);
+        const std::string &label, double betaSym, double gammaSym, bool weightedHaar=false,
+        const std::function<void()>& fillPrismTail={},double prismDiameter=0.);
     std::vector<WeightedOrientation> BuildSobolOrientations(
         int nOrient, double betaSym, double gammaSym, unsigned int seed) const;
     std::vector<WeightedOrientation> BuildEulerOrientations(

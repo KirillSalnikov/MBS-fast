@@ -62,6 +62,10 @@ gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
     --k-eq 40 --ri 1.3116 0 --wavelength-um 0.532 --fullauto 0.04 --output results/FA40
 ```
 
+For **solid hexagonal columns** (type 1), add `--prism-backscatter` to a
+coherent PO run to sample the narrow backward peak on CPU or CUDA. The
+[guide](docs/PRISM_BACKSCATTER_RU.md) covers the angular window and restart rules.
+
 For **hollow hexagonal columns** (type 10), opt into the coherent CUDA
 profile with `--fullauto-hollow` and a fixed depth from 8 to 30. This example uses
 the material-volume radius, a cavity depth of 0.4 times the height at each

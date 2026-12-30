@@ -27,6 +27,7 @@
 #include <array>
 #include "Sobol.h"
 #include "HollowHaar.h"
+#include "PrismBands.h"
 #include "cuda/GpuSupport.h"
 #ifdef USE_CUDA
 #include "cuda/GpuConvexQueue.h"
@@ -5764,6 +5765,8 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
     const double cosBetaSym = cos(betaSym),weight = 1.0 / nOrient;
     std::vector<WeightedOrientation> orientations(nOrient);
     bool weightedHaar=false, useLattice=false;
+    std::function<void()> fillPrismTail;
+    double prismDiameter=0.;
     if(!m_haarAlpha)
     {
         Sobol2D sobol(seed);std::vector<double> su,sv;
@@ -5800,33 +5803,54 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
             bits=proposal.bits;
             if(useLattice)lattice.reset(seed);
         }
-        Sobol3D haar(seed);
-        haar.seek(m_sobolOffset);
-        for (int i=0;i<baseCount;++i)
-        {
-            double u,v,w;
-            if(useLattice)lattice.get(std::uint32_t(m_sobolOffset)+std::uint32_t(i),u,v,w);
-            else haar.next(u,v,w);
-            const int index=pairs?2*i:i;
-            const double jacobian=weightedHaar ? density(u,v) : 1.;
-            if(bits>0&&bits<32)w=HollowHaar::shift(w,bits);
-            orientations[index]=WeightedOrientation(std::acos(1-(1-cosBetaSym)*u),sampledGamma*v,jacobian/nOrient);
-            orientations[index].alpha=2*M_PI*w;
-            if(m_haarMirrorAudit){orientations[index+1]=orientations[index];
-                orientations[index+1].gamma=gammaSym-orientations[index].gamma;
-                orientations[index+1].alpha=-orientations[index].alpha;}
-            if(rotationAudit){
-                auto& partner=orientations[partnerOnly?index:index+1];
-                if(!partnerOnly)partner=orientations[index];
-                if(m_haarRotationAudit=="gamma"||m_haarRotationAudit=="gamma-partner")
-                    partner.gamma+=gammaSym;
-                else{
-                    partner.beta=M_PI-partner.beta;
-                    partner.gamma=-partner.gamma;
-                    partner.alpha+=M_PI;
+        bool focusAll=false,split=false;
+        PrismHaar::Proposal prismLaw{};
+        if(m_prismAspect>0.) {
+            // Use the physical coordinates after --resize / --k-eq.
+            const double height=m_particle->MaximalDimention()/std::hypot(1.,m_prismAspect);
+            prismDiameter=height*m_prismAspect;
+            const auto band=PrismHaar::Band::make(prismDiameter,m_scattering->m_wave);
+            const auto& grid=m_handler->m_sphere;
+            focusAll=band.weight(grid.GetZenith(0))==1.;
+            split=!focusAll && band.weight(grid.GetZenith(grid.nZenith))>0.;
+            prismLaw=PrismHaar::Proposal::make(height,prismDiameter,m_scattering->m_wave,
+                                               cosBetaSym,sampledGamma);
+            if(m_mpiRank==0)
+                std::cout<<"Prism Haar incidence v1: "<<(split?"split":focusAll?"focused":"ordinary")
+                         <<" widths="<<prismLaw.s<<","<<prismLaw.t
+                         <<" sectors="<<prismLaw.uCells<<"x"<<prismLaw.vCells<<std::endl;
+        }
+        const auto fill=[=,&orientations](bool focused) {
+            Sobol3D haar(seed);
+            haar.seek(m_sobolOffset);
+            for (int i=0;i<baseCount;++i)
+            {
+                double u,v,w;
+                if(useLattice)lattice.get(std::uint32_t(m_sobolOffset)+std::uint32_t(i),u,v,w);
+                else haar.next(u,v,w);
+                const int index=pairs?2*i:i;
+                const double jacobian=focused ? prismLaw(u,v) : weightedHaar ? density(u,v) : 1.;
+                if(bits>0&&bits<32)w=HollowHaar::shift(w,bits);
+                orientations[index]=WeightedOrientation(std::acos(1-(1-cosBetaSym)*u),sampledGamma*v,jacobian/nOrient);
+                orientations[index].alpha=2*M_PI*w;
+                if(m_haarMirrorAudit){orientations[index+1]=orientations[index];
+                    orientations[index+1].gamma=gammaSym-orientations[index].gamma;
+                    orientations[index+1].alpha=-orientations[index].alpha;}
+                if(rotationAudit){
+                    auto& partner=orientations[partnerOnly?index:index+1];
+                    if(!partnerOnly)partner=orientations[index];
+                    if(m_haarRotationAudit=="gamma"||m_haarRotationAudit=="gamma-partner")
+                        partner.gamma+=gammaSym;
+                    else{
+                        partner.beta=M_PI-partner.beta;
+                        partner.gamma=-partner.gamma;
+                        partner.alpha+=M_PI;
+                    }
                 }
             }
-        }
+        };
+        fill(focusAll);
+        if(split)fillPrismTail=[fill](){fill(true);};
         if(m_mpiRank==0)
             std::cout << "Full Haar alpha: third " << (useLattice?"shifted rank-one lattice":"Owen-Sobol")
                       << " dimension, uniform alpha in [0,360) deg" << std::endl;
@@ -5839,7 +5863,8 @@ void TracerPOTotal::TraceFromSobolSeed(int nOrient, unsigned int seed,
     std::ostringstream label;
     label << (useLattice?"Shifted rank-one lattice(seed=":"Sobol Owen(seed=") << seed << ")";
     if(m_sobolOffset)label<<" offset="<<m_sobolOffset;
-    TraceWeightedOrientations(orientations, label.str(), betaSym,gammaSym,weightedHaar);
+    TraceWeightedOrientations(orientations, label.str(), betaSym,gammaSym,weightedHaar || m_prismAspect>0.,
+                              fillPrismTail,prismDiameter);
 }
 
 void TracerPOTotal::TraceFromSobolRing(int nBeta, int nGamma,
@@ -6213,7 +6238,8 @@ static bool PrepareIndependentLowerIfNeeded(HandlerPO &handler, Range &beams,
 
 void TracerPOTotal::TraceWeightedOrientations(
     const std::vector<WeightedOrientation> &orientations,
-    const std::string &label, double betaSym, double gammaSym, bool weightedHaar)
+    const std::string &label, double betaSym, double gammaSym, bool weightedHaar,
+    const std::function<void()>& fillPrismTail,double prismDiameter)
 {
     DevTimeline::Mark("t_begin");
     int nOrient = (int)orientations.size();
@@ -6335,7 +6361,7 @@ void TracerPOTotal::TraceWeightedOrientations(
     std::vector<AnalyticAzimuthGaussian::Values> gaussianSamples;
     double gaussianSeconds=0;
     double facetSetupSeconds=0;
-    const int facetRows=handlerPO->m_sphere.nZenith+1;
+    int facetRows=handlerPO->m_sphere.nZenith+1;
     const char* boundColumn=AnalyticFacetAverage::IndependentRefinementRows()
         ? "\trow_refinement\n" : "\tgrid_dependent_row_refinement\n";
     const int facetAz=handlerPO->m_sphere.nAzimuth;
@@ -7718,6 +7744,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         && (!facetControl || residentFacetControl) && !analyticControl && !m_analyticFacetSamples && !m_analyticAzimuthGaussian
         && imag(m_particle->GetRefractiveIndex())==0;
 #endif
+    const auto traceWindow=[&](){
     if(hybrid && myStart<myEnd)
     {
         // A bounded CPU producer runs beside the resident GPU path. With its
@@ -7989,6 +8016,48 @@ void TracerPOTotal::TraceWeightedOrientations(
         const int size=prefixBoundedChunk(start,memoryChunks.Next(myEnd-start));
         PreparedBlock block=prepareBlock(start,size,true,preparationThreads);processBlock(block);start+=size;
         releasePreparedBlock(block,consumerReleaseSeconds);
+    }
+    };
+    if(!fillPrismTail)traceWindow();
+    else {
+        // Keep the worker, the Sobol storage and the analytic reference
+        // grid. All producers join before the next incidence law is drawn.
+        PrismBands windows(handlerPO->m_sphere,PrismHaar::Band::make(prismDiameter,m_scattering->m_wave));
+        windows.bind(&handlerPO->M);
+        if(computeNoShadow)windows.bind(&handlerPO->M_noshadow);
+        windows.bind(pairedMatrices.get());
+        windows.bind(prefixMatrices.get());
+        windows.bind(prefixLowerMatrices.get());
+        windows.bind(facetReflectionCells);windows.bind(facetShadowCells);
+        windows.bind(prefixReflection);windows.bind(prefixShadow);
+        for(double* x:{&m_incomingEnergy,&handlerPO->m_outputEnergy,
+                      &handlerPO->m_extinctionCrossSectionOt,&pairedExtinctionOt,
+                      &prefixIncoming,&prefixOutgoing,&prefixExtinction,&prefixLowerExtinction})
+            windows.energy(*x);
+        for(auto& part:extraPrefixes) {
+            windows.bind(part.matrix.get());windows.bind(part.reflection);windows.bind(part.shadow);
+            windows.energy(part.incoming);windows.energy(part.outgoing);windows.energy(part.extinction);
+        }
+        for(bool focused:{false,true}) {
+            if(focused)fillPrismTail();
+            windows.start(*handlerPO,focused,facetTheta);
+            nZen=handlerPO->m_sphere.nZenith;
+            facetRows=nZen+1;
+            count=prefixCollected=0;
+            for(auto& part:extraPrefixes)part.collected=0;
+            traceWindow();
+            if(count!=myCount || prefixCollected!=lastPrefix)
+                throw std::runtime_error("incomplete prism angular pass");
+            int total=0;
+            for(const auto& part:extraPrefixes) {
+                total+=part.collected;
+                if(total!=part.end)throw std::runtime_error("incomplete prism prefix");
+            }
+            windows.collect(focused);
+        }
+        windows.finish(*handlerPO,facetTheta);
+        nZen=handlerPO->m_sphere.nZenith;
+        facetRows=nZen+1;
     }
 #ifdef USE_CUDA
     gpuReplay.Commit();

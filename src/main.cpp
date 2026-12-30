@@ -2919,6 +2919,8 @@ int RunCalculation(int argc, const char* argv[])
             tracer->m_haarMirrorAudit = args.IsCatched("haar_mirror_audit");
             tracer->m_haarRotationAudit = args.IsCatched("haar_rotation_audit")?args.GetStringValue("haar_rotation_audit"):"";
             if(args.IsCatched("haar_focus"))tracer->m_hollowFocus=args.GetStringValue("haar_focus");
+            if(args.IsCatched("prism_backscatter"))
+                tracer->m_prismAspect=args.GetDoubleValue("p",2)/args.GetDoubleValue("p",1);
             tracer->m_sobolOffset = args.IsCatched("sobol_offset")
                 ? static_cast<unsigned int>(args.GetIntValue("sobol_offset")) : 0;
             tracer->m_analyticFacetAverage = args.IsCatched("analytic_facet_average");
