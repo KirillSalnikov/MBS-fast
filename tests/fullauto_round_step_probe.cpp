@@ -2256,6 +2256,39 @@ void MeasuredCutoffPartition(const std::string& root,const std::string& path){
 #include "fullauto_matched_slopes_probe.inc"
 #include "fullauto_uniform_slopes_probe.inc"
 #include "fullauto_output_checks_probe.inc"
+// A high pair has already supplied D1, so the two scalar D0/D1
+// prefixes exist but there is no native timing for a D1-D0 command.
+static void DenseCachedMiddle(const std::string& root,bool intact){
+    ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
+    e.go=false;e.coherent=true;e.depthSharing=true;e.forbidNativeWork=true;
+    e.target=18;e.executionRound=4;e.sharedMeans=e.controls=true;
+    e.initial=128;e.orientationBlock=256;
+    std::vector<size_t> ids;Statistics stats;
+    stats.interval.resize(e.theta.size());stats.ratioInterval.resize(e.theta.size());
+    for(size_t i=0;i<e.theta.size();++i){ids.push_back(i);stats.interval[i][0]=.11;}
+    int serial=0;
+    for(unsigned seed:e.seeds)for(int depth:{14,16,18}){
+        if(!intact&&depth==16&&seed==e.seeds.back())continue;
+        Job j;e.SetSampling(j,256,seed,depth,e.theta,false);
+        j.identity="index"+Number(++serial);j.folder=root+"/"+j.identity;
+        j.seconds=.15;j.traceSeconds=.1;j.diffractionSeconds=.05;
+        e.CacheJob(j);
+    }
+    const Budgets before(3,std::vector<int>(ids.size(),256));
+    Budgets wanted=before;std::fill(wanted[0].begin(),wanted[0].end(),512);
+    auto selected=wanted;
+    AdditionalWork work(e,e.seeds.data());
+    BoundRoundWork(e,work,before,selected,{14,16,18},ids,stats,ids);
+    const auto receipt=Read(root+"/round_work_limit.json");
+    if(intact){
+        Require(selected==wanted&&receipt.find("\"production_depth_pairs_cached\":2")!=std::string::npos,
+                "cached D0/D1 and D1/D2 were charged on a fully direct grid");
+    }else{
+        Require(selected!=wanted&&receipt.find("\"unknown_cost_fallback\":true")!=std::string::npos,
+                "missing cached middle scramble was skipped");
+    }
+    CheckBounds(before,wanted,selected);
+}
 static void CachedProductionPairs(const std::string& root){
     ArgPP args;RunConfig config;config.useGpu=true;Engine e(args,config);Init(e,root);
     e.go=false;e.coherent=true;e.depthSharing=true;e.forbidNativeWork=true;
@@ -2321,6 +2354,8 @@ int main(int argc,char** argv){try{
     CheckMatchedSlopes(root+"/paired_slopes");
     CheckUniformSlopes(root+"/uniform_slopes");
     CachedProductionPairs(root+"/cached_production_pairs");
+    DenseCachedMiddle(root+"/dense_cached_all",true);
+    DenseCachedMiddle(root+"/dense_incomplete",false);
     QuarterBaseTraces(root+"/quarter_base");
     CheckOutputAngles(root+"/output_checks");
     Run(root+"/wide",280,false,true);Run(root+"/paired",280,true,true);

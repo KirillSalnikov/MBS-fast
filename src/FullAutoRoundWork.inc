@@ -39,7 +39,13 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
     if(separatePhi){ResidualPhiScope scope(e,true);AdditionalWork residualWork(e,e.seeds.data());
         residualForecast=residualWork.Forecast(AuditRequests(e,depths,*residualCounts,ids,knots));}
     auto computePrice=[&](const Budgets& counts,bool packets){
-        if(!knots.empty()&&!residualCounts)
+        // When every requested angle is a knot, AuditRequests is exactly
+        // BudgetRequests (there are no interpolation stencils). Apply the same
+        // eight-seed paired-depth cache checks as the production dispatcher.
+        // Otherwise a previously shared D1 can require a fictitious unprofiled
+        // D1-D0 job and collapse a complete D0 batch to a single angle.
+        const bool direct=!e.go && FullAutoAuditPlan::AllRowsAreKnots(knots,e.theta.size());
+        if(!knots.empty()&&!residualCounts&&!direct)
             return work.Forecast(AuditRequests(e,depths,counts,ids,knots),packets);
         auto requests=BudgetRequests(e,depths,counts,ids);
         const auto reused=work.RemoveCachedProductionPairs(requests);
@@ -656,6 +662,8 @@ void BoundRoundWork(Engine& e,AdditionalWork& work,const Budgets& current,Budget
         +",\"leading_cohort_split\":"+((accepted&&latencySplit)?"true":"false")
         +",\"within_forecast_budget\":"+((accepted?forecast.profiled:original.profiled)?((accepted?forecast.seconds:original.seconds)<=budget?"true":"false"):"null")
         +",\"unknown_cost_fallback\":"+(original.profiled?"false":"true")
+        +",\"unpriced_native_jobs\":"+Number(original.unknownJobs)
+        +",\"unpriced_min_depth\":"+(original.firstUnknown==INT_MAX?"null":Number(original.firstUnknown))
         +",\"priced_stencil_shortened\":"+(pricedStencilShortened?"true":"false")
         +",\"repacked_base_stencil_rows\":"+Number(repackedBaseRows)
         +",\"preserved_mixed_stencil_rows\":"+Number(preservedMixedRows)
