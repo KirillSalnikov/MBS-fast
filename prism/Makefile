@@ -17,9 +17,9 @@ verify:
 	python3 prepare.py "$(FEM_DIR)" build/fem
 build/main-$(REV).o: Controller.cpp Publish.h Control.h Diagnostics.h Transport.h | verify
 	$(HOST) $(CFLAGS_HOST) $(TAG) -c $< -o $@
-build/cpu.o: Transport.cu Transport.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py Loss.h | verify
+build/cpu.o: Transport.cu Transport.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py compact.py FacetBin.h Loss.h | verify
 	$(HOST) $(CFLAGS_HOST) -Ibuild/fem/src -x c++ -c $< -o $@
-build/transport%.o: Transport.cu Transport.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py Loss.h | verify
+build/transport%.o: Transport.cu Transport.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py compact.py FacetBin.h Loss.h | verify
 	$(NVCC) -x cu -Ibuild/fem/src $(GPUFLAGS) -arch=sm_$* -ccbin $(HOST) -Xcompiler -fopenmp -c $< -o $@
 bin/mbs_prism_fem_cpu: $(OBJS) build/cpu.o
 	$(HOST) -fopenmp $^ -o $@
@@ -36,7 +36,10 @@ build/coupling_gpu$(ARCH): build/coupling.o build/transport$(ARCH).o
 test-gpu: cuda build/coupling_gpu$(ARCH)
 	./build/coupling_gpu$(ARCH)
 	python3 test_prism.py bin/mbs_prism_fem_sm$(ARCH) cuda
-test: cpu build/test_depth build/coupling_cpu
+build/test_facet_bin: TestFacetBin.cpp fem-source.sha256 prepare.py overlay.py paired.py compact.py FacetBin.h | verify
+	$(HOST) $(CFLAGS_HOST) -Ibuild/fem/src $< -o $@
+test: cpu build/test_depth build/coupling_cpu build/test_facet_bin
+	./build/test_facet_bin
 	OMP_NUM_THREADS=3 ./build/coupling_cpu cpu
 	./build/test_depth
 	python3 test_prism.py bin/mbs_prism_fem_cpu cpu

@@ -1,4 +1,4 @@
-"""GPU regression with a convex multi-panel file whose pair pilot requires angular tiling."""
+"""GPU regression with a convex multi-panel file whose pair pilot can use angular tiling."""
 import argparse
 import json
 import math
@@ -49,7 +49,13 @@ def main():
               "--threads 3 --fullauto-checkpoint-seconds 0 --prism-precision mixed").split()
         for name, more in [("auto", []), ("fixed", ["--prism-tile","64"])]:
             subprocess.run(opt+more+["--output", str(root/name)], check=True)
-        assert "split_angle_tile" in (root/"auto"/"fullauto_history.jsonl").read_text()
+        # Sparse charts can fit a full sweep. Still compare with the
+        # deliberately narrow grid, including the partially filled last tile.
+        for name in ("auto","fixed"):
+            r=json.loads((root/name/"fullauto_status.json").read_text())
+            assert r["theta_tile_limit"] >= (65 if name=="auto" else 1)
+            if name=="fixed":
+                assert r["theta_tile_limit"]==64 and r["requested_theta"]>64
         compare(root/"auto", root/"fixed")
 
 
