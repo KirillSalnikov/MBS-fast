@@ -1125,6 +1125,34 @@ int main()
     ExpectFailure("mirror policy requires fullauto",orphanPolicy,"requires --fullauto");
     auto localAuto=std::vector<std::string>{"--method","po","--backend","cpu","--particle","1","1","1","--ri","1.3116","0","--wavelength-um","1","--max-reflections","4","--fullauto",".01","--fullauto-local-orientations","auto"};
     ExpectSuccess("cost gated local native fullauto",localAuto);
+    {
+        auto check=localAuto;
+        check.insert(check.end(),{"--fullauto-go-check-range","150","180"});
+        ExpectFailure("GO angular gate requires GO",check,"GO check range requires GO");
+        auto pair=localAuto;
+        pair.insert(pair.end(),{"--pair-control","64"});
+        ExpectFailure("pair pilot requires prism azimuth",pair,"--pair-control needs --prism-azimuth");
+        pair.insert(pair.end(),{"--prism-azimuth","--prism-backscatter"});
+        ExpectSuccess("direct prism sampling with pair correction",pair);
+        auto relocate=localAuto;
+        relocate.insert(relocate.end(),{"--fullauto-relocate","check"});
+        ExpectFailure("relocation needs explicit checkpoint resources",relocate,"Invalid certified relocation");
+        for(const auto& option:std::vector<std::vector<std::string>>{
+                {"--fullauto-extend-rounds","32"},{"--fullauto-check-resume"}}){
+            auto mode=localAuto;
+            mode.insert(mode.end(),option.begin(),option.end());
+            ExpectFailure("reject missing checkpoint "+option.front(),mode,"require an existing PO memory checkpoint");
+            mode.insert(mode.end(),{"--checkpoint","--output","resume-probe"});
+            ExpectSuccess("resume argument "+option.front(),mode);
+        }
+        auto memory=localAuto;
+        memory[3]="cuda";
+        memory.insert(memory.end(),{"--fullauto-dispatch-host-mib","2048"});
+        ExpectFailureForBuild("worker RAM requires explicit resume",memory,false,true,"requires a compatible CUDA PO resume");
+        memory.insert(memory.end(),{"--fullauto-resume-compatible","/bin/true",
+                      "--fullauto-dispatch-gpus","0","--fullauto-dispatch-threads","6"});
+        ExpectSuccessForBuild("worker RAM limit for one GPU",memory,false,true);
+    }
     for(const std::string flag:{"--fullauto-resources","--fullauto-rotation-symmetry","--fullauto-cutoffs"}){
         auto valid=localAuto;valid.insert(valid.end(),{flag,"auto"});ExpectSuccess("native tuning "+flag,valid);
         auto invalid=localAuto;invalid.insert(invalid.end(),{flag,"yes"});ExpectFailure("invalid tuning "+flag,invalid,"invalid policy");}
