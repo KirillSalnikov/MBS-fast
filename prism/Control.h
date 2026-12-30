@@ -22,7 +22,7 @@ namespace mbsprism {
 namespace fs=std::filesystem;
 constexpr char femRevision[]="ffbc03e4f4fdc89fae5bc7d5e0764cee18d113b1";
 constexpr char solver[]="MBS-fast / FEM projected pairs";
-constexpr char scheme[]="fem-prism-direct-1";
+constexpr char scheme[]="fem-prism-direct-2";
 constexpr double pi=3.1415926535897932384626433832795;
 inline void check(bool valid,const std::string& msg){if(!valid)throw std::runtime_error(msg);}
 inline std::string str(double value){
@@ -135,8 +135,8 @@ struct Options {
             }
         }
         invocation+="]";
-        check(enabled&&coherent&&solid&&symmetry&&material&&wave,"expected --prism-fem --method po --particle 1 H D --symmetry 2 6 --ri n 0 --wavelength-um L");
-        check(H>0.&&D>0.&&D/H>=.05&&D/H<=4.&&lambda>0.&&re>1.&&re<=4.&&im==0.,"unsupported geometry or material");
+        check(enabled&&coherent&&solid&&symmetry&&material&&wave,"expected --prism-fem --method po --particle 1 H D --symmetry 2 6 --ri n k --wavelength-um L");
+        check(H>0.&&D>0.&&D/H>=.05&&D/H<=4.&&lambda>0.&&re>1.&&re<=4.&&im>=0.&&im<=.0005,"unsupported geometry or material");
         check(start<=maxDepth&&start%2==0&&maxDepth%2==0,"even depth interval required");
         check(tau>=0.&&tau<=1e-7&&epsilon>0.&&epsilon<=.2&&a>=0.&&a<=b&&b<=180.,"invalid cutoff, range or target");
         check(dyadic(phi)&&dyadic(cap)&&!out.empty()&&out.filename()!=".."&&out.filename()!=".","invalid phi, sample limit or output path");

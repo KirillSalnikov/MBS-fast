@@ -137,6 +137,8 @@ struct Report {
          <<",\"direct_theta\":"<<rows.size()<<",\"interpolated_theta\":0,\"theta_policy\":\"all_requested_direct\""
          <<",\"theta_range\":["<<o.a<<","<<o.b<<"],\"H_um\":"<<o.H<<",\"D_um\":"<<o.D
          <<",\"wavelength_um\":"<<o.lambda<<",\"ri\":["<<o.re<<","<<o.im<<"],\"seeds\":"<<seeds
+         <<",\"absorption_scheme\":"<<quote(o.im>0.?"complex_fresnel_affine_path_centroid":"lossless")
+         <<",\"pair_reference\":\"real_analytic_pairs\""
          <<",\"counts_per_seed\":"<<numbers(counts)<<",\"counts_scope\":\"level maxima including depth audit\""
          <<",\"target_depth\":"<<depth<<",\"levels\":["<<model.low<<','<<model.middle<<','<<depth<<','<<depth+2<<"]"
          <<",\"automatic_depth\":true,\"depth_selection_fallback\":false,\"depth_max\":"<<o.maxDepth

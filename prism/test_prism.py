@@ -41,7 +41,7 @@ def run_tests(exe, backend):
         root=Path(folder)
         for k,arg in [('--particle','10'),('--ri','bad'),('--method','go'),('--symmetry','1')]:
             invalid=args.copy()
-            invalid[invalid.index(k)+(2 if k=='--ri' else 1)]='0.000001' if k=='--ri' else arg
+            invalid[invalid.index(k)+(2 if k=='--ri' else 1)]='0.02' if k=='--ri' else arg
             cmd(root/'input',rc=2,base=invalid)
         cmd(root/'input',['--incoherent'],2)
         assert not (root/'input').exists()
@@ -50,6 +50,17 @@ def run_tests(exe, backend):
         original=read(out)
         cmd(out,rc=2)
         assert original==read(out)
+        loss=args.copy()
+        loss[loss.index('--ri')+2]='.00042407'
+        cmd(root/'loss',base=loss)
+        lossy=read(root/'loss')
+        assert lossy!=original
+        meta=json.loads((root/'loss'/'fullauto_status.json').read_text())
+        assert meta['ri']==[1.3194,.00042407] and meta['absorption_scheme']=='complex_fresnel_affine_path_centroid'
+        (root/'loss'/'mueller_fullauto.dat').unlink()
+        cmd(root/'loss',rc=2)
+        cmd(root/'loss',base=loss)
+        assert read(root/'loss')==lossy
         # Reconstruct a process loss between the last durable tile and publication.
         (out/'mueller_fullauto.dat').unlink()
         changed=args.copy()

@@ -17,9 +17,9 @@ verify:
 	python3 prepare.py "$(FEM_DIR)" build/fem
 build/main-$(REV).o: Controller.cpp Publish.h Control.h Diagnostics.h Transport.h | verify
 	$(HOST) $(CFLAGS_HOST) $(TAG) -c $< -o $@
-build/cpu.o: Transport.cu Transport.h fem-source.sha256 prepare.py | verify
+build/cpu.o: Transport.cu Transport.h fem-source.sha256 prepare.py overlay.py Loss.h | verify
 	$(HOST) $(CFLAGS_HOST) -Ibuild/fem/src -x c++ -c $< -o $@
-build/transport%.o: Transport.cu Transport.h fem-source.sha256 prepare.py | verify
+build/transport%.o: Transport.cu Transport.h fem-source.sha256 prepare.py overlay.py Loss.h | verify
 	$(NVCC) -x cu -Ibuild/fem/src $(GPUFLAGS) -arch=sm_$* -ccbin $(HOST) -Xcompiler -fopenmp -c $< -o $@
 bin/mbs_prism_fem_cpu: $(OBJS) build/cpu.o
 	$(HOST) -fopenmp $^ -o $@

@@ -24,7 +24,7 @@ std::string number(double v) {
     return s.str();
 }
 eik::Config configure(const Model& m, const std::vector<double>& theta) {
-    if (m.im != 0.) throw std::invalid_argument("the lossless FEM engine cannot discard absorption");
+    if (!(m.im>=0. && m.im<=.0005)) throw std::invalid_argument("unsupported extinction index");
     if (m.extra!=m.depth+2 || m.middle>m.depth || m.low>m.middle || m.low<1 ||
         theta.empty() || theta.size()>2048) throw std::invalid_argument("invalid depth ladder or tile");
     std::vector<std::string> flags{
@@ -44,6 +44,10 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     if (!c.prismFocus || c.coneFocus!=(theta.back()>=175.) || !c.three || !c.wholeCaps || !c.projected || c.automatic ||
         c.minFlux || c.minAperture || !c.domain.mirror || c.sizes.size()!=1)
         throw std::runtime_error("unexpected FEM sampling policy");
+    // Analytical pair means are computed in a real reference medium.
+    // The full sample and every multilevel difference use the complex
+    // Fresnel coefficients and geometric loss. All levels share one PDF.
+    if(m.im>0.)c.tirCycles=0;
     c.theta=theta;
     c.restore=true;
     c.minRestored=128;
@@ -60,7 +64,12 @@ class Engine final : public Transport {
   public:
     Engine(const Model& m,const std::vector<double>& x):
         c(configure(m,x)),shape(c.n,c.diameter,c.mu,c.wholeCaps),d(c.cpu),body(d,1) {
-        body.set(&shape);
+        // The CPU reference for the analytic pair integral is lossless.
+        // Only the transported modes use the physical, absorbing material.
+        eik::Shape sample=shape;
+        sample.kappa=m.im;
+        sample.extinction=m.im*c.sizes.at(0)/sample.req;
+        body.set(&sample);
         if (!d.cpu) d.budget=std::min(d.budget,size_t(2800)<<20);
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
         auto& levels=integrator->levels;
