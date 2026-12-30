@@ -59,6 +59,32 @@ struct Options {
     int tile=1024,checkpointSeconds=300,memory=1024,grid=0;
     bool mixed=true,cpu=false,checkpoint=false,finalChecks=true,explicitStart=false;
     fs::path out;
+    std::vector<double> explicitAngles;
+    std::string readGrid(const std::string& path){
+        check(fs::is_regular_file(path)&&fs::file_size(path)<=64u*1024u*1024u,
+              "expected a regular theta file up to 64 MiB");
+        std::ifstream in(path);
+        check(bool(in),"cannot open the theta grid");
+        std::string line,canonical;
+        while(std::getline(in,line)){
+            const auto comment=line.find('#');
+            if(comment!=std::string::npos)line.resize(comment);
+            std::istringstream row(line);
+            row>>std::ws;
+            if(row.eof())continue;
+            double v=0.;
+            check(bool(row>>v)&&std::isfinite(v)&&v>=0.&&v<=180.,
+                  "expected one angle in degrees per line in [0,180]");
+            row>>std::ws;
+            check(row.eof(),"unexpected column in theta grid");
+            check(explicitAngles.size()<1000000 &&
+                  (explicitAngles.empty()||explicitAngles.back()<v),"expected strictly increasing theta grid up to 1000000 rows");
+            explicitAngles.push_back(v);
+            canonical+=str(v)+"\n";
+        }
+        check(in.eof()&&!explicitAngles.empty(),"empty or unreadable theta grid");
+        return digest(canonical);
+    }
     std::string identity,invocation;
     // A short n:n+2 test can miss a family returning after several facet
     // encounters. In an optically thin rear cone, test against the requested
@@ -77,7 +103,10 @@ struct Options {
     // every output row is direct. Keep extra room for independent shifts
     // on a dense rear cone. This is not a familywise confidence guarantee.
     double statBudget()const{return (b>=145.?.40:.53)*epsilon;}
-    double angle(int j)const{return j==0?a:j==grid-1?b:a+(b-a)*j/(grid-1);}
+    double angle(int j)const{
+        if(!explicitAngles.empty())return explicitAngles[j];
+        return j==0?a:j==grid-1?b:a+(b-a)*j/(grid-1);
+    }
     Model model(int n,bool pilot=false)const{
         // Screened depth captures strong returning paths before the expensive
         // unscreened difference. Equal-prefix subtraction keeps the fine target.
@@ -109,6 +138,7 @@ struct Options {
             else if(k=="--ri"){re=real();im=real();material=true;}
             else if(k=="--fullauto")epsilon=real();
             else if(k=="--fullauto-theta-range"){a=real();b=real();}
+            else if(k=="--theta-grid-file")sig+=" theta-values="+readGrid(text());
             else if(k=="--fullauto-depth-percent")integer(25,25);
             else if(k=="--fullauto-depth-start"){start=integer(6,28);explicitStart=true;}
             else if(k=="--fullauto-depth-max")maxDepth=integer(6,28);
@@ -155,6 +185,11 @@ struct Options {
         check(start<=maxDepth&&start%2==0&&maxDepth%2==0,"even depth interval required");
         check(tau>=0.&&tau<=1e-7&&epsilon>0.&&epsilon<=.2&&a>=0.&&a<=b&&b<=180.,"invalid cutoff, range or target");
         check(dyadic(phi)&&dyadic(cap)&&!out.empty()&&out.filename()!=".."&&out.filename()!=".","invalid phi, sample limit or output path");
+        if(!explicitAngles.empty()){
+            if(seen.count("--fullauto-theta-range"))
+                check(a==explicitAngles.front()&&b==explicitAngles.back(),"theta range does not match the grid");
+            a=explicitAngles.front();b=explicitAngles.back();
+        }
         if(cpu)mixed=false;
         // The diffraction kernel subtiles detectors independently. Sharing
         // a wider set of angles reuses the costly incidence traces in depth.
@@ -162,8 +197,10 @@ struct Options {
         if(!threads)threads=std::min(16,omp_get_max_threads());
         omp_set_num_threads(threads);
         double n=std::ceil((b-a)*pi/180.*16.*std::hypot(H,D)/lambda);
-        check(n<=999999,"angular grid too large");
-        grid=(a==b)?1:1+std::max(32,int(n));
+        if(explicitAngles.empty()){
+            check(n<=999999,"angular grid too large");
+            grid=(a==b)?1:1+std::max(32,int(n));
+        }else grid=static_cast<int>(explicitAngles.size());
         identity=digest(sig);
     }
 };

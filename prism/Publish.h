@@ -141,6 +141,7 @@ struct Report {
          <<",\"round\":"<<rounds<<",\"elapsed_seconds\":"<<seconds()<<",\"requested_theta\":"<<o.grid
          <<",\"evaluated_theta\":"<<evaluated<<",\"accepted_theta\":"<<rows.size()
          <<",\"direct_theta\":"<<rows.size()<<",\"interpolated_theta\":0,\"theta_policy\":\"all_requested_direct\""
+         <<",\"theta_grid_source\":"<<quote(o.explicitAngles.empty()?"size":"file")
          <<",\"theta_range\":["<<o.a<<","<<o.b<<"],\"H_um\":"<<o.H<<",\"D_um\":"<<o.D
          <<",\"wavelength_um\":"<<o.lambda<<",\"ri\":["<<o.re<<","<<o.im<<"],\"seeds\":"<<seeds
          <<",\"absorption_scheme\":"<<quote(o.im>0.?"complex_fresnel_affine_path_centroid":"lossless")

@@ -50,6 +50,28 @@ def run_tests(exe, backend):
         original=read(out)
         cmd(out,rc=2)
         assert original==read(out)
+        theta=root/'theta.txt'
+        custom=args.copy()
+        idx=custom.index('--fullauto-theta-range')
+        del custom[idx:idx+3]
+        custom+=['--theta-grid-file',str(theta)]
+        for bad in ('', '# no samples', '0 1', '0\n0','0\n-1','nan','0\n180.1','0.1\n0.05','1\n2,0'):
+            theta.write_text(bad)
+            cmd(root/'input',rc=2,base=custom)
+        theta.write_text('# degrees\n0\n 0.1 # detail\n\n0.4\n')
+        cmd(root/'input',['--fullauto-theta-range','0','0.5'],rc=2,base=custom)
+        cmd(root/'grid',base=custom)
+        table=read(root/'grid')
+        rows=[list(map(float,row.split())) for row in table.splitlines()[1:]]
+        assert [x[0] for x in rows]==[0,.1,.4]
+        assert abs(sum(x[1] for x in rows)-2*math.pi*(1-math.cos(math.radians(.4))))<1e-12
+        # The file path and endpoints alone cannot identify a checkpoint.
+        (root/'grid'/'mueller_fullauto.dat').unlink()
+        theta.write_text('0\n0.2\n0.4\n')
+        cmd(root/'grid',rc=2,base=custom)
+        theta.write_text('0\n0.10\n0.4 # same angles\n')
+        cmd(root/'grid',base=custom)
+        assert read(root/'grid')==table
         loss=args.copy()
         loss[loss.index('--ri')+2]='.00042407'
         cmd(root/'loss',base=loss)
