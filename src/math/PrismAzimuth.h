@@ -42,36 +42,38 @@ struct Frame {
     MBS_PRISM_HD Sample draw(double ct,double st,double phase,double c0,double s0) const {
         const Sample plain{c0,s0,1.,1.,0.};
         const double t=sb*st;
-        // Exact poles and unresolved lobes keep the ordinary basis.
-        if(t<=1.e-10 || (side>.75*t && cap>.75*t))return plain;
-        struct Lobe { double c,s,width,mass; };
+        // Sample a fixed pair of axial branches for all neighbouring theta.
+        // On [0,pi], a pair has CDF
+        //   F(phi) = atan2(a sin(phi), cos(phi)-b) / pi ,
+        // where a>0, |b|<1. The two foci +/-1 are the ends of the cosine
+        // interval. The confocal ellipse through (z/t,w/t) gives a,b.
+        // There is no branch insertion or deletion at a caustic. Moving
+        // far outside the cone recovers the uniform law (a=1, b=0).
+        if(t<=1.e-10)return plain;
+        struct Lobe { double a,b,mass; };
         Lobe peaks[6];
         int used=0;
         const double flat=.2;
         double total=flat;
+        const double t2=t*t;
         for(int j=0;j<6;++j) {
             const double z2=cb*cb+(j<2?0.:j<4?-jump:jump);
             if(z2<0. || z2>1.)continue;
-            const double x=((j&1?sqrt(z2):-sqrt(z2))+cb*ct)/t;
-            const double w=(j<2?side:cap)/t;
-            if(w>.75 || fabs(x)>1.+4.*w)continue;
-            const double c=fmax(-1.,fmin(1.,x)), y2=fmax(0.,1.-c*c);
-            const double width=fmin(1.,.5*w/sqrt(y2+.5*w));
-            if(!(width>1.e-14))continue;
-            const double mass=j==0?.55:j==1?.20:.12;
-            peaks[used++]={c,sqrt(y2),width,mass};
+            const double z=(j&1?sqrt(z2):-sqrt(z2))+cb*ct;
+            const double w=j<2?side:cap, d=z*z+w*w-t2;
+            const double r=sqrt(d*d+4.*w*w*t2);
+            const double extra=d<0.?2.*w*w*t2/(r-d):.5*(d+r);
+            const double inv=1./(t2+extra);
+            const double mass=j<2?.375:.12;
+            const double bound=1.-1.e-14;
+            peaks[used++]={sqrt(extra*inv),fmax(-bound,fmin(bound,z*t*inv)),mass};
             total+=mass;
         }
-        if(!used)return plain;
-        // Mirrored orientations (+/-alpha), with mirrored phi indices, must
-        // draw a mirrored direction. Each lobe is sampled on the entire
-        // circle in one half, then reflected. The uniform half covers [0,pi].
         double u=phase-turn;
         if(u<0.)u+=1.;
         const bool reversed=u>.5;
         double q=(reversed?2.*(1.-u):2.*u)*total;
-        Lobe choice{1.,0.,1.,flat};
-        double f=.5*q/flat+.5;
+        Lobe choice{1.,0.,flat};
         if(q>=flat) {
             q-=flat;
             for(int j=0;j<used;++j) {
@@ -79,26 +81,27 @@ struct Frame {
                 if(q<choice.mass || j==used-1)break;
                 q-=choice.mass;
             }
-            f=fmin(1.,q/choice.mass);
         }
-        double a,b;
+        const double f=fmax(0.,fmin(1.,q/choice.mass));
+        double x,y;
 #ifdef __CUDA_ARCH__
-        sincospi(f-.5,&a,&b);
+        sincospi(f,&y,&x);
 #else
-        a=std::sin(3.14159265358979323846*(f-.5));
-        b=std::cos(3.14159265358979323846*(f-.5));
+        y=std::sin(3.14159265358979323846*f);
+        x=std::cos(3.14159265358979323846*f);
 #endif
-        a*=choice.width;
-        const double inv=1./(a*a+b*b);
-        const double cs=(b*b-a*a)*inv, sn=2.*a*b*inv;
-        const double c=choice.c*cs-choice.s*sn;
-        const double s=(reversed?-1.:1.)*(choice.s*cs+choice.c*sn);
+        // Solve y*cos(phi)-a*x*sin(phi)=b*y, choosing the solution
+        // on [0,pi]. The denominator stays positive even at f=0 or 1.
+        const double ax=choice.a*x, b=choice.b;
+        const double disc=sqrt(ax*ax+(1.-b*b)*y*y);
+        const double inv=1./(ax*ax+y*y);
+        const double c=(b*y*y+ax*disc)*inv;
+        const double s=(reversed?-y:y)*(disc-b*ax)*inv;
         double density=flat;
         for(int j=0;j<used;++j) {
             const Lobe l=peaks[j];
-            const double dx=c-l.c,dy=s-l.s,dyMirror=s+l.s;
-            const double v=l.width*l.width,r=1.-v,base=4.*v+r*dx*dx;
-            density+=2.*l.width*l.mass*(1./(base+r*dy*dy)+1./(base+r*dyMirror*dyMirror));
+            const double dx=c-l.b,dy=s*l.a;
+            density+=l.mass*l.a*(1.-c*l.b)/(dx*dx+dy*dy);
         }
         const double cp=ca*c-sa*s, sp=sa*c+ca*s;
         return {cp,sp,total/density,cp*c0+sp*s0,sp*c0-cp*s0};

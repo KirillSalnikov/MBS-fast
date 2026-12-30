@@ -35,6 +35,28 @@ int main() {
         }
         for(int j=0;j<7;++j)worst=std::fmax(worst,std::abs(integrals[j]/n-(j==0?1.:0.)));
     }
+    // A formerly discontinuous decision was |x| <= 1+4w. Cross both
+    // signs with identical coordinates; no other component should move
+    // off its own continuous quantile when a branch leaves the cone.
+    const double beta=1.107, alpha=.7531, kH=2.*pi*112.2/1.55;
+    const auto frame=PrismAzimuth::Frame::make(alpha,beta,kH,2.*pi*73.72/1.55,1.2906);
+    double maxJump=0.;
+    for(double sign:{-1.,1.}) {
+        // For z=-cos(beta), |x| = cot(beta) tan(theta/2).
+        // sin(beta)sin(theta)+4*side = cos(beta)(1-cos(theta)).
+        const double a=beta+std::acos(std::cos(beta)-4.*frame.side);
+        const double angle=sign<0.?a:pi-a;
+        for(int i=0;i<4096;++i) {
+            const double p=(i+.5)/4096;
+            const auto draw=[&](double dt){return frame.draw(std::cos(angle+dt),
+                std::sin(angle+dt),p,std::cos(2.*pi*p),std::sin(2.*pi*p));};
+            const auto u=draw(-1.e-10),v=draw(1.e-10);
+            maxJump=std::fmax(maxJump,std::abs(u.c-v.c)+std::abs(u.s-v.s)
+                              +std::abs(u.densityInv-v.densityInv));
+        }
+    }
+    assert(maxJump<1.e-6);
+    std::cout<<"largest change across visibility boundary "<<maxJump<<std::endl;
     std::cout<<"moment error "<<worst<<" mirror "<<mirror<<std::endl;
     assert(worst<2.e-4 && mirror<1.e-7);
 }

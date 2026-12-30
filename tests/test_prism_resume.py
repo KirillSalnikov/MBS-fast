@@ -52,7 +52,7 @@ def main():
             assert status["status"] == "converged" and status["combined_error95"] <= .15
             assert status["prism_incidence"]["version"] == 1
             if args.azimuth:
-                assert status["prism_azimuth"] == "axial-pairs-v1"
+                assert status["prism_azimuth"] == "axial-pairs-v2"
             return np.loadtxt(out / "mueller_evaluated.dat", skiprows=1)
 
         continuous, split = root / "continuous", root / "split"

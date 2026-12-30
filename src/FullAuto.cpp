@@ -1825,7 +1825,7 @@ struct Engine {
             if(drop.count(spec.key)||spec.key.compare(0,9,"fullauto_")==0)continue;
             base.push_back("--"+spec.canonical);for(unsigned i=0;i<args.GetArgNumber(spec.key);++i)base.push_back(args.GetStringValue(spec.key,i));}
         if(args.IsCatched("prism_azimuth"))
-            fingerprint<<"prism_azimuth=v1:axial-pairs:mirror-haar\n";
+            fingerprint<<"prism_azimuth=v2:axial-quantiles:mirror-haar\n";
         if(args.IsCatched("prism_backscatter"))
             fingerprint<<"prism_incidence=v1:side-normal-sobol:12-20:6deg\n";
         if(!config.hollowFocus.empty()){
@@ -1951,7 +1951,7 @@ struct Engine {
             <<",\"analytic_mean_budget\":"<<(controls?eps/64:0)<<",\"max_estimated_analytic_mean_error_scaled_M11\":"<<lastAnalyticError
             <<",\"execution_budget\":"<<((resourcePolicy=="auto"||config.useGpu)?eps/1024:0)<<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<DispatchHostField()<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
             <<",\"rotation_beta_factor\":"<<rotationBeta<<",\"rotation_gamma_factor\":"<<rotationGamma<<",\"rotation_budget\":"<<((rotationBeta>1||rotationGamma>1)?eps/256:0)
-            <<(args.IsCatched("prism_azimuth")?",\"prism_azimuth\":\"axial-pairs-v1\"":"")
+            <<(args.IsCatched("prism_azimuth")?",\"prism_azimuth\":\"axial-pairs-v2\"":"")
             <<(args.IsCatched("prism_backscatter")?
                ",\"prism_incidence\":{\"version\":1,\"rule\":\"side-normal-sobol\",\"inner_kD_delta\":12,\"outer_kD_delta\":20,\"cap_deg\":6}":"")
             <<(config.hollowFocus.empty() ? "" : ",\"hollow_sampling_rule\":" +
