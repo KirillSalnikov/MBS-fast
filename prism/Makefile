@@ -40,3 +40,19 @@ test: cpu build/test_depth build/coupling_cpu
 	OMP_NUM_THREADS=3 ./build/coupling_cpu cpu
 	./build/test_depth
 	python3 test_prism.py bin/mbs_prism_fem_cpu cpu
+
+.PHONY: far-cpu far-cuda
+far-cpu: bin/mbs_prism_depth_cpu
+far-cuda: bin/mbs_prism_depth_sm$(ARCH)
+build/far.o: FarDepth.cpp Diagnostics.h Transport.h | verify
+	$(HOST) $(CFLAGS_HOST) -c $< -o $@
+bin/mbs_prism_depth_cpu: build/far.o build/cpu.o
+	$(HOST) -fopenmp $^ -o $@
+bin/mbs_prism_depth_sm$(ARCH): build/far.o build/transport$(ARCH).o
+	$(NVCC) -std=c++17 -ccbin $(HOST) -Xcompiler -fopenmp $^ -o $@ -lcufft -lcublas
+
+.PHONY: test-far test-far-gpu
+test-far: cpu far-cpu
+	OMP_NUM_THREADS=3 python3 test_check_return.py bin/mbs_prism_fem_cpu bin/mbs_prism_depth_cpu cpu
+test-far-gpu: cuda far-cuda
+	OMP_NUM_THREADS=3 python3 test_check_return.py bin/mbs_prism_fem_sm$(ARCH) bin/mbs_prism_depth_sm$(ARCH) cuda

@@ -108,7 +108,12 @@ class Engine final : public Transport {
         if (!c.cpu) {
             for (int i=2;i<4;i++) {
                 int n=levels[i].depth;
-                levels[i].batch=std::min(levels[i].batch, n>=28?16:n>=24?32:n>=20?64:n>=16?128:256);
+                // Only the independent probe sets bins to zero. At its
+                // explicit 1e-7 power threshold the incidence frontier is
+                // much smaller. Leave unscreened fullauto batches alone.
+                const bool boundedProbe=m.bins==0 && m.tau==1.e-7 && n<=192;
+                const int limit=boundedProbe ? 128 : (n>=28?16:n>=24?32:n>=20?64:n>=16?128:256);
+                levels[i].batch=std::min(levels[i].batch,limit);
             }
         }
         if (levels[2].flux || levels[3].flux || levels[2].aperture || levels[3].aperture)
