@@ -964,7 +964,7 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
         if(args.IsCatched("n")&&config.maxReflections==0)
             Fail("--fullauto does not support --max-reflections 0.","use a standalone fixed-depth PO run at zero or choose a positive fullauto target.");
         for(const char* key:{"fullauto_pilot","fullauto_kernel","fullauto_initial","fullauto_correction"})if(args.IsCatched(key)){RequirePositiveInt(args,key);RequirePowerOfTwo(args,key);}
-        for(const char* key:{"fullauto_rounds","fullauto_theta_start"})if(args.IsCatched(key))RequirePositiveInt(args,key);
+        for(const char* key:{"fullauto_rounds","fullauto_extend_rounds","fullauto_theta_start"})if(args.IsCatched(key))RequirePositiveInt(args,key);
         if(args.IsCatched("fullauto_theta_audit")){RequireNonnegativeInt(args,"fullauto_theta_audit");if(IntValue(args,"fullauto_theta_audit")>0)RequirePowerOfTwo(args,"fullauto_theta_audit");}
         if(args.IsCatched("maxorient"))for(const char* key:{"fullauto_initial","fullauto_correction"})if(args.IsCatched(key)&&IntValue(args,key)>IntValue(args,"maxorient"))
             Fail(CliCanonicalFlag(key)+" exceeds explicit --max-orientations.","remove or adjust one of the conflicting explicit settings.");
@@ -1318,6 +1318,14 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
                (args.IsCatched("fullauto_gpus")&&args.GetStringValue("fullauto_gpus")=="auto"))
                 Fail("GPU workers require fixed GPU selection without compatible dispatch overrides.","use compatible dispatch separately, or keep the original worker placement.");
         }
+    }
+    if(args.IsCatched("fullauto_extend_rounds")||args.IsCatched("fullauto_check_resume")){
+        if(!args.IsCatched("fullauto")||!args.IsCatched("checkpoint")||config.method!=RunMethod::PhysicalOptics||
+           args.IsCatched("fullauto_refine_window")||!args.IsCatched("o"))
+            Fail("Round extension and resume checks require an existing PO memory checkpoint.",
+                 "Pass --fullauto, --checkpoint and the original --output without a refinement window.");
+        if(args.IsCatched("fullauto_check_resume")&&args.IsCatched("fullauto_relocate")&&args.GetStringValue("fullauto_relocate")=="check")
+            Fail("Choose one verification mode.","Use --fullauto-relocate check for full checkpoint validation.");
     }
     if(args.IsCatched("fullauto_relocate")){
         const auto mode=args.GetStringValue("fullauto_relocate");

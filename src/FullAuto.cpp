@@ -1210,7 +1210,7 @@ struct Engine {
             }
         }
     }
-    int initial=1024,minimum=256,maxCount=67108864,roundLimit=32,startTheta=33;
+    int initial=1024,minimum=256,maxCount=67108864,roundLimit=32,baseRoundLimit=32,startTheta=33;
     int maxTheta=2147483647,stablePasses=1,minPhi=1,maxPhi=2147483647;
     int prepareThreadCap=1;std::map<std::string,FullAutoPreparation::Profile> preparationProfiles;
     int workerThreads=4,workerChunk=0,analyticMeanThreads=1;long long hostBudgetMb=0;
@@ -1369,7 +1369,7 @@ struct Engine {
         for(size_t i=0;i<base.size();++i)out<<(i?",":"")<<Quoted(base[i]);
         out<<"],\"epsilon\":"<<Number(eps)<<",\"interpolation_budget\":"<<Number(interpolation)<<",\"statistical_budget\":"<<Number(statistical)<<",\"error_budget_policy\":"<<Quoted(go?"fixed-go":BudgetPolicy())<<",\"statistical_budget_role\":\"conservative floor; PO uses component pointwise sums\""
             <<",\"pilot_count\":"<<pilot<<",\"kernel_pilot_count\":"<<kernelCount<<",\"dense_theta_pilot_count\":"<<thetaAuditCount
-            <<",\"initial_model\":"<<Quoted(initialModel)<<",\"estimated_final_orientation_count\":"<<Number(empiricalFinal)<<",\"depth_pilot_count\":"<<depthPilot<<",\"depth_search_order\":"<<Quoted(depthOrder)<<",\"initial_source\":"<<Quoted(initialSource)<<",\"maximum_edge_um\":"<<Number(maximumEdge)<<",\"maximum_diameter_um\":"<<Number(maximumDiameter)<<",\"oldauto_N_beta_estimate\":"<<Number(estimatedBeta)<<",\"oldauto_N_gamma_estimate\":"<<Number(estimatedGamma)<<",\"oldauto_orientation_estimate\":"<<Number(estimatedOrientations)<<",\"initial_count\":"<<initial<<",\"minimum_correction_count\":"<<minimum<<",\"max_count\":"<<maxCount<<",\"max_rounds\":"<<roundLimit
+            <<",\"initial_model\":"<<Quoted(initialModel)<<",\"estimated_final_orientation_count\":"<<Number(empiricalFinal)<<",\"depth_pilot_count\":"<<depthPilot<<",\"depth_search_order\":"<<Quoted(depthOrder)<<",\"initial_source\":"<<Quoted(initialSource)<<",\"maximum_edge_um\":"<<Number(maximumEdge)<<",\"maximum_diameter_um\":"<<Number(maximumDiameter)<<",\"oldauto_N_beta_estimate\":"<<Number(estimatedBeta)<<",\"oldauto_N_gamma_estimate\":"<<Number(estimatedGamma)<<",\"oldauto_orientation_estimate\":"<<Number(estimatedOrientations)<<",\"initial_count\":"<<initial<<",\"minimum_correction_count\":"<<minimum<<",\"max_count\":"<<maxCount<<",\"base_max_rounds\":"<<baseRoundLimit<<",\"max_rounds\":"<<roundLimit
             <<",\"initial_theta_support\":"<<startTheta<<",\"max_theta_evaluations\":"<<maxTheta<<",\"min_phi\":"<<minPhi<<",\"max_phi\":"<<maxPhi
             <<",\"stable_passes\":"<<stablePasses<<",\"automatic_depth\":"<<(autoDepth?"true":"false")<<",\"depth_start\":"<<depthStart<<",\"depth_maximum\":"<<depthMaximum<<",\"depth_budget\":"<<Number(depthBudget)<<",\"physical_target_depth\":"<<target<<",\"phi\":"<<phi
             <<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<DispatchHostField()<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
@@ -1438,6 +1438,10 @@ struct Engine {
         for(const char* name:{"OMPI_COMM_WORLD_SIZE","PMI_SIZE","MV2_COMM_WORLD_SIZE"}){const char* v=getenv(name);Require(!v||std::atoi(v)<=1,"use one MPI rank; controller launches its own GPU workers");}
         char path[4096];ssize_t n=readlink("/proc/self/exe",path,sizeof(path)-1);Require(n>0,"cannot locate executable");path[n]=0;exe=path;binaryHash=FileHash(exe);
         root=args.IsCatched("o")?args.GetStringValue("o"):"fullauto_result";
+        if(args.IsCatched("fullauto_extend_rounds")||args.IsCatched("fullauto_check_resume")){
+            for(const char* item:{"/configuration.txt","/memory_storage_v1.txt","/fullauto_checkpoint.bin"})
+                Require(Exists(root+item),"existing PO memory checkpoint required: missing "+root+item);
+        }
         Require(root.find('%')==std::string::npos,"output placeholders are not supported; use an explicit directory");Directory(root);
         char* full=realpath(root.c_str(),nullptr);Require(full!=nullptr,"cannot resolve output directory");root=full;free(full);
         ConfigureResultLayout();
@@ -1521,6 +1525,12 @@ struct Engine {
         initial=Power2(initial);minimum=Power2(minimum);Require(initial<=maxCount&&minimum<=maxCount,"rounded counts exceed max-orientations");
         for(int v:{pilot,kernelCount,initial,minimum,maxCount})Require(v>0&&v<2147483647,"invalid configured counts");
         Require(roundLimit>0&&startTheta>=2&&maxTheta>=2&&minPhi>0&&maxPhi>=minPhi,"invalid configured limits");
+        baseRoundLimit=roundLimit;
+        if(args.IsCatched("fullauto_extend_rounds")){
+            const int extended=Int("fullauto_extend_rounds",0);
+            Require(extended>baseRoundLimit,"--fullauto-extend-rounds must exceed the original round limit");
+            roundLimit=extended;
+        }
         autoDepth=!args.IsCatched("n")&&On("fullauto_depth_search");
         automaticJoinedRosette=autoDepth && coherent && args.IsCatched("rosette_joined");
         depthStart=Int("fullauto_depth_start",6);
@@ -1788,6 +1798,10 @@ struct Engine {
             // can keep or discard its own snapshot independently of the first launch.
             if(argv[i][0]=='-'&&fingerprintMemory&&(option=="checkpoint"||
                     option=="fullauto-delete-checkpoint"||option=="fullauto_delete_checkpoint"))continue;
+            // The original round ceiling stays in the sampling identity. These
+            // resume-only switches allow more work on the same saved estimator.
+            if(argv[i][0]=='-'&&(option=="fullauto-extend-rounds"||option=="fullauto_extend_rounds")){++i;continue;}
+            if(argv[i][0]=='-'&&(option=="fullauto-check-resume"||option=="fullauto_check_resume"))continue;
             // Physical placement only. The original controller memory policy,
             // including MBS_HOST_MEM_BUDGET_MB, remains bound to the checkpoint.
             if(argv[i][0]=='-'&&(option=="fullauto-dispatch-host-mib"||option=="fullauto_dispatch_host_mib")){++i;continue;}
@@ -3764,6 +3778,15 @@ int Run(const ArgPP& args,const RunConfig& config,int argc,const char* argv[],do
     controller->bodyXZMirror=bodyXZMirror;
     Require(controller->go||controller->mirrorPolicy!="on"||!controller->symmetryChecks||bodyXZMirror,
             "geometry has no verified body xz reflection; use full gamma");
+    if(args.IsCatched("fullauto_check_resume")||args.IsCatched("fullauto_extend_rounds")){
+        Require(Read(controller->root+"/configuration.txt")==controller->signature+"\n",
+                "resume configuration differs from the original");
+        if(args.IsCatched("fullauto_check_resume")){
+            std::cout<<"resume configuration verified: "<<controller->signature
+                     <<" base_max_rounds="<<controller->baseRoundLimit<<" max_rounds="<<controller->roundLimit<<'\n';
+            return 0;
+        }
+    }
     Lock lock(controller->root+"/controller.lock");
     if(controller->relocation.verifyOnly){
         // No publication, sampling or checkpoint write on the check path.
