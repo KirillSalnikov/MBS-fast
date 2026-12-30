@@ -44,12 +44,31 @@ def run_tests(exe, backend):
             invalid[invalid.index(k)+(2 if k=='--ri' else 1)]='0.02' if k=='--ri' else arg
             cmd(root/'input',rc=2,base=invalid)
         cmd(root/'input',['--incoherent'],2)
+        cmd(root/'input',['--prism-independent-depth','--prism-join-depth'],2)
+        cmd(root/'input',['--prism-independent-depth','--prism-short-pilot'],2)
         assert not (root/'input').exists()
         out=root/'ok'
         cmd(out)
         original=read(out)
         cmd(out,rc=2)
         assert original==read(out)
+        # Identical samples for screened and unscreened pilot levels cancel.
+        # The two switches are independent and are part of the checkpoint.
+        for mode,extra in [('join',['--prism-join-depth']),('short',['--prism-short-pilot']),
+                           ('both',['--prism-join-depth','--prism-short-pilot'])]:
+            pairdir=root/mode
+            cmd(pairdir,extra)
+            paired=read(pairdir)
+            md=json.loads((pairdir/'fullauto_status.json').read_text())
+            assert md['joint_depth_requested']==('--prism-join-depth' in extra)
+            assert md['unscreened_pilot_only']==('--prism-short-pilot' in extra)
+            p0,p1=[list(map(float,x.splitlines()[1].split()))for x in (original,paired)]
+            assert p0[:2]==p1[:2]
+            assert max(abs(x-y)for x,y in zip(p0,p1))/p0[2] < (5e-5 if backend=='cuda' else 5e-10)
+            (pairdir/'mueller_fullauto.dat').unlink()
+            cmd(pairdir,rc=2)
+            cmd(pairdir,extra)
+            assert read(pairdir)==paired
         theta=root/'theta.txt'
         custom=args.copy()
         idx=custom.index('--fullauto-theta-range')

@@ -15,6 +15,7 @@ struct Model {
     double H, D, lambda, re, im, tau, target;
     int low, middle, depth, extra, phi, bins, seed, cap;
     bool mixed, cpu;
+    bool joint=false;
 };
 struct Row {
     Samples final{}, deeper{};
@@ -25,12 +26,15 @@ struct Timing {
     long long traced;
     double transport, preparation, diffraction;
     uint64_t peak;
+    long long joined=0;
 };
 class Transport {
   public:
     virtual ~Transport() = default;
     virtual void fill(const std::vector<Counts>& target)=0;
     virtual Row read(int i)const=0;
+    virtual void fillPilot(int count,bool audit)=0;
+    virtual Row readPilot(int i,bool audit)const=0;
     virtual Timing timing()const=0;
     virtual void save(const std::string& path, double elapsed)=0;
     virtual void load(const std::string& path)=0;

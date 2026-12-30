@@ -17,6 +17,9 @@ int main(){
     auto weak=fixture(".532","1.4898e-9"), real=fixture(".4","0"), high=fixture("1.55",".00042407");
     check(weak.depthFloor()==26&&weak.useCeiling()&&weak.model(26).extra==28&&weak.tile==2048,"thin rear");
     check(weak.model(26).middle==24 && weak.model(26).extra==28 && high.model(18).middle==12,"paired correction");
+    check(weak.shortPilot&&weak.joinDepth&&weak.model(26).joint,"share rear absorption test");
+    check(real.shortPilot&&real.joinDepth,"share lossless high order");
+    check(!high.shortPilot&&!high.joinDepth,"reference path for strong attenuation");
     check(real.depthFloor()==26&&real.useCeiling(),"real rear");
     check(high.depthFloor()==18&&!high.useCeiling()&&high.tile==1024,"strong attenuation");
     check(fixture(".532","0",18).depthFloor()==18,"honor depth limit");

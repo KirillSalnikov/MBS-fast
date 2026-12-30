@@ -1,6 +1,7 @@
 """Generate a private build include tree. Never edit the user's FEM checkout."""
 import hashlib
 from overlay import overlay
+from paired import paired
 from pathlib import Path
 import sys
 
@@ -17,7 +18,7 @@ def prepare(source,dest):
             key=b'class Integrator {'
             if data.count(key)!=1:raise ValueError(n)
             data=data.replace(key,key+b'\n    friend struct MbsAccess;',1)
-        data=overlay(n,data)
+        data=paired(n,overlay(n,data))
         out=dest/n
         out.parent.mkdir(exist_ok=True,parents=True)
         if not out.exists() or out.read_bytes()!=data:out.write_bytes(data)

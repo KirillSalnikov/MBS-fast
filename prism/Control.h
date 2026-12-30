@@ -57,6 +57,7 @@ struct Options {
     double H=0.,D=0.,lambda=0.,re=0.,im=0.,epsilon=0.,a=0.,b=180.,tau=0.;
     int start=6,maxDepth=28,phi=32,seed=82091,cap=4194304,bins=128,rounds=512,threads=0;
     int tile=1024,checkpointSeconds=300,memory=1024,grid=0;
+    bool joinDepth=false,shortPilot=false,independentDepth=false;
     bool mixed=true,cpu=false,checkpoint=false,finalChecks=true,explicitStart=false;
     fs::path out;
     std::vector<double> explicitAngles;
@@ -112,7 +113,7 @@ struct Options {
         // unscreened difference. Equal-prefix subtraction keeps the fine target.
         const int middle=n>=24?24:std::min(n,12);
         return {H,D,lambda,re,im,tau,statBudget(),std::min(n,6),middle,n,n+2,
-                phi,bins,seed+(pilot?131071:0),cap,mixed,cpu};
+                phi,bins,seed+(pilot?131071:0),cap,mixed,cpu,joinDepth};
     }
     Options(int argc,char**argv){
         bool customTile=false;
@@ -168,6 +169,9 @@ struct Options {
             else if(k=="--trace-cutoff-jones")tau=real();
             else if(k=="--prism-precision"){auto v=text();check(v=="double"||v=="mixed","precision");mixed=v=="mixed";}
             else if(k=="--prism-tile"){tile=integer(1,2048);customTile=true;}
+            else if(k=="--prism-independent-depth")independentDepth=true;
+            else if(k=="--prism-join-depth")joinDepth=true;
+            else if(k=="--prism-short-pilot")shortPilot=true;
             else if(k=="--checkpoint")checkpoint=true;
             else if(k=="--close"){}
             else if(k=="--output")out=text();
@@ -191,6 +195,13 @@ struct Options {
             a=explicitAngles.front();b=explicitAngles.back();
         }
         if(cpu)mixed=false;
+        check(!independentDepth || !(joinDepth||shortPilot),"conflicting depth transport options");
+        // Apply the shared prefix only on the tested CUDA path. The projected
+        // high order and its audit use identical incident quadrature. Explicit
+        // feature flags can also be benchmarked one at a time.
+        if(!cpu && mixed && !independentDepth && !joinDepth && !shortPilot && b>=145. &&
+           (phi==16 || phi==32) && transverseOpticalDepth()<.1 && maxDepth>=18)
+            joinDepth=shortPilot=true;
         // The diffraction kernel subtiles detectors independently. Sharing
         // a wider set of angles reuses the costly incidence traces in depth.
         if(!cpu && !customTile && memory>=1024 && useCeiling())tile=2048;

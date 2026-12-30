@@ -153,6 +153,7 @@ struct Report {
          <<",\"depth_reference\":"<<depth+2<<",\"depth_limited_to_model\":true"
          <<",\"depth_policy\":"<<quote(o.explicitStart?"explicit_start":o.useCeiling()?"back_cone_ceiling":"local_pair")
          <<",\"transverse_optical_depth\":"<<o.transverseOpticalDepth()<<",\"theta_tile_size\":"<<o.tile
+         <<",\"joint_depth_requested\":"<<yes(o.joinDepth)<<",\"unscreened_pilot_only\":"<<yes(o.shortPilot)
          <<",\"pole_six_step_count\":"<<contrastCount
          <<",\"pole_six_step_change\":"<<(contrastCount?str(contrast):"null")
          <<",\"pole_six_step_upper95\":"<<(contrastCount?str(contrastUpper):"null")

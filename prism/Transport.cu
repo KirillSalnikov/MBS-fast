@@ -11,6 +11,9 @@ struct MbsAccess {
     static void fill(Integrator& a, int level, const std::vector<Counts>& target) {
         a.fill(level,target);
     }
+    static void join(Integrator& a,const std::vector<Counts>& target){
+        a.fill(3,target,true);
+    }
     static double variation(const Integrator& a, int i, int level, const Precision& e) {
         return a.variation(a.rows.at(i),level,e);
     }
@@ -61,6 +64,29 @@ class Engine final : public Transport {
     eik::Transport stats{};
     eik::Times times{};
     std::unique_ptr<eik::Integrator> integrator;
+    bool joint=false;
+    long long joined=0;
+    void high(const std::vector<eik::Counts>& t,bool audit) {
+        if(joint && audit){
+            // Pair only equal prefixes. Differences left over from an earlier
+            // unequal extension use the saved prefix in the regular path.
+            auto target=t;
+            const auto& rows=eik::MbsAccess::rows(*integrator);
+            long long shared=0;
+            for(size_t i=0;i<rows.size();++i){
+                auto& n=target[i].restored;
+                int first=rows[i].count(3);
+                if(first!=rows[i].count(2))n=0;
+                else if(n>first)shared+=8ll*(n-first);
+            }
+            if(shared>0){
+                eik::MbsAccess::join(*integrator,target);
+                joined+=shared;
+            }
+        }
+        eik::MbsAccess::fill(*integrator,2,t);
+        if(audit)eik::MbsAccess::fill(*integrator,3,t);
+    }
   public:
     Engine(const Model& m,const std::vector<double>& x):
         c(configure(m,x)),shape(c.n,c.diameter,c.mu,c.wholeCaps),d(c.cpu),body(d,1) {
@@ -74,6 +100,9 @@ class Engine final : public Transport {
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
         auto& levels=integrator->levels;
         levels[3].depth=m.extra;
+        // Beyond order 29, an orbit-reduced walk can visit several orders
+        // inside one launch. There is no single prefix in that case.
+        joint=m.joint && !c.cpu && (m.extra<30 || c.tirCycles==0);
         // Very deep unscreened trajectories have a much wider live front.
         // Reduce the incidence batch, never the number of trajectories.
         if (!c.cpu) {
@@ -97,7 +126,33 @@ class Engine final : public Transport {
             t.push_back({n[0],n[2],n[1],n[3]});
             ++k;
         }
-        for(int i=0;i<4;++i)eik::MbsAccess::fill(*integrator,i,t);
+        for(int i=0;i<2;++i)eik::MbsAccess::fill(*integrator,i,t);
+        high(t,true);
+    }
+    // With equal prefix lengths all cheap levels telescope out. No
+    // screened fields are needed to measure the two unscreened means.
+    void fillPilot(int count,bool audit)override{
+        if(!eik::powerOfTwo(count)||count<128||count>c.maxSamples)
+            throw std::invalid_argument("invalid depth pilot length");
+        const auto& rows=eik::MbsAccess::rows(*integrator);
+        for(const auto& row:rows)
+            if(row.count(0)||row.count(1)||row.count(2)>count||
+               row.count(3)!=(audit?row.count(2):0))
+                throw std::invalid_argument("invalid depth pilot prefix");
+        high(std::vector<eik::Counts>(rows.size(),{count,count,count,count}),audit);
+    }
+    Row readPilot(int i,bool audit)const override{
+        Row out;
+        const auto& r=eik::MbsAccess::rows(*integrator).at(i);
+        const int n=r.count(2);
+        if(n<=0 || (audit && r.count(3)!=n))throw std::logic_error("incomplete depth pilot");
+        const auto& a=r.prefix[2].at(n);
+        const auto& b=r.prefix[audit?3:2].at(n);
+        for(int k=0;k<8;++k)for(int j=0;j<16;++j){
+            out.final[k][j]=a[k].m[j]/n;
+            out.deeper[k][j]=b[k].m[j]/n;
+        }
+        return out;
     }
     Row read(int i)const override {
         const auto& r=eik::MbsAccess::rows(*integrator).at(i);
@@ -119,7 +174,7 @@ class Engine final : public Transport {
     }
     Timing timing()const override {
         return {integrator->priorTraced+integrator->traced,times.transport,
-                times.prepare,times.diffraction,d.peak};
+                times.prepare,times.diffraction,d.peak,joined};
     }
     void save(const std::string& p,double elapsed)override {
         c.state=p;

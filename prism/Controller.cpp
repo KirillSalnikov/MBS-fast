@@ -86,16 +86,17 @@ int select(Report& out,int first){
         int count=std::min(o.cap,o.useCeiling()?256:(n>=14?1024:512));
         bool accept=false,provisional=false;
         for(;;){
-            std::vector<Counts> k(x.size(),{count,count,count,count});
-            transport->fill(k);
+            if(o.shortPilot)transport->fillPilot(count,true);
+            else transport->fill(std::vector<Counts>(x.size(),{count,count,count,count}));
             double diff=0.,upper=0.,where=x[0];
             for(size_t i=0;i<x.size();++i){
-                auto r=measure(transport->read(i));
+                auto r=measure(o.shortPilot?transport->readPilot(int(i),true):transport->read(int(i)));
                 if(r.paired>upper){upper=r.paired;where=x[i];}
                 diff=std::max(diff,r.change);
             }
             out.note("depth_trial","{\"depth\":"+std::to_string(n)+",\"reference\":"+std::to_string(n+2)+
                      ",\"samples_per_seed\":"+std::to_string(count)+",\"total_theta\":"+std::to_string(x.size())+
+                     ",\"paired_angle_orientations\":"+std::to_string(transport->timing().joined)+
                      ",\"change\":"+str(diff)+",\"paired_depth95\":"+str(upper)+",\"theta_deg\":"+str(where)+
                      ",\"passed\":"+yes(upper<=o.depthBudget())+"}");
             std::cout<<"n="<<n<<" vs "<<n+2<<" theta="<<where<<" depth95="<<upper<<" samples="<<count<<std::endl;
@@ -117,11 +118,12 @@ int select(Report& out,int first){
             // diagnostic over six orders at the pole to expose plateaus.
             // Compare common pilot shifts, never add this to the estimate.
             if(o.b==180. && n>=18 && o.transverseOpticalDepth()<.1){
-                const auto ref=transport->read(int(x.size()-1)).final;
+                const auto ref=(o.shortPilot?transport->readPilot(int(x.size()-1),true):transport->read(int(x.size()-1))).final;
                 transport.reset();
                 auto probe=make(o.model(n-6,true),std::vector<double>{180.});
-                probe->fill(std::vector<Counts>(1,{count,count,count,count}));
-                auto diff=measure(probe->read(0).final,ref);
+                if(o.shortPilot)probe->fillPilot(count,false);
+                else probe->fill(std::vector<Counts>(1,{count,count,count,count}));
+                auto diff=measure((o.shortPilot?probe->readPilot(0,false):probe->read(0)).final,ref);
                 out.contrastCount=count;out.contrast=diff.change;out.contrastUpper=diff.paired;
                 out.note("pole_six_step","{\"theta_deg\":180,\"lower\":"+std::to_string(n-6)+
                    ",\"depth\":"+std::to_string(n)+",\"samples_per_seed\":"+std::to_string(count)+
@@ -218,7 +220,7 @@ Decision process(Report& out){
           ",\"output_statistics_pass\":"+yes(error<=o.statBudget())+",\"depth_pass\":"+yes(depth<=o.depthBudget())+
           ",\"statistics_pass\":"+yes(error<=o.statBudget())+",\"round_pass\":"+yes(remain==0)+
           ",\"transport_ms\":"+str(t.transport)+",\"preparation_ms\":"+str(t.preparation)+
-          ",\"diffraction_ms\":"+str(t.diffraction)+",\"traced\":"+std::to_string(t.traced)+"}");
+          ",\"diffraction_ms\":"+str(t.diffraction)+",\"paired_angle_orientations\":"+std::to_string(t.joined)+",\"traced\":"+std::to_string(t.traced)+"}");
         std::cout<<"round="<<out.rounds<<" theta=["<<j<<","<<end<<") remaining="<<remain
                  <<" max95="<<error<<" depth95="<<depth<<" theta="<<worst<<" depth_theta="<<worstDepth
                  <<" samples="<<numbers(maxima)<<" elapsed="<<out.seconds()<<std::endl;
