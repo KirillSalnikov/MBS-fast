@@ -155,6 +155,21 @@ void BoundedSampling(){
 }
 }
 int main(){try{
+    for(int start=1;start<=192;++start){
+        const int a=D::PrismAnchor(start);
+        Check(a<=240&&a>=235&&(a-start)%6==0,"incorrect common prism reference");
+        const auto v=D::PrismCandidates(start,192);
+        Check(v.front()==start&&std::count(v.begin(),v.end(),192)==1,"invalid prism endpoints");
+        for(int d=start;d<=192;d+=6)
+            Check(std::count(v.begin(),v.end(),d)==1,"missing or duplicate six-order candidate");
+        for(int d:v)
+            Check(d>=start&&d<=192&&d+6<a-24,"prism candidate reaches a reference");
+    }
+    std::vector<double> x{177.,179.,180.};
+    D::AddPrismSentinels(x);D::AddPrismSentinels(x);
+    Check(x==std::vector<double>({177.,179.,179.9,179.99,180.}),"cone sentinels must preserve the interval");
+    std::vector<double> y{2.,70.};D::AddPrismSentinels(y);
+    Check(y.size()==2,"sentinel outside the requested range");
     ActualPilotRegressions();AcceptanceGuards();PostPassRegression();CandidateOrder();BoundedSampling();
     std::cout<<"PASS depth selection: real112/794 scalar regressions; reference guard; direct anchor budget; nonmonotonic coarse/fine; all valid depth ranges; bounded count growth\n";
     return 0;

@@ -1270,9 +1270,12 @@ struct Engine {
     bool completedCheckpoint=false;
     bool automaticJoinedRosette=false;
     bool capNonconvexDepth=false;
-    int AnchorDepth()const{return capNonconvexDepth?std::min(12,FullAutoDepthSelection::Anchor(depthMaximum)):FullAutoDepthSelection::Anchor(depthMaximum);}
-    int ReferenceDepth()const{return capNonconvexDepth?std::min(10,FullAutoDepthSelection::Reference(depthMaximum)):FullAutoDepthSelection::Reference(depthMaximum);}
-    int AuditDepth()const{return capNonconvexDepth?(target==12?10:std::min(12,target+2)):target+2;}
+    bool prismGuard=false;
+    const char* DepthPolicy()const{return prismGuard?"prism-six-far-guard-v1":FullAutoDepthSelection::Policy();}
+    int DepthStride()const{return prismGuard?6:2;}
+    int AnchorDepth()const{return prismGuard?FullAutoDepthSelection::PrismAnchor(depthStart):capNonconvexDepth?std::min(12,FullAutoDepthSelection::Anchor(depthMaximum)):FullAutoDepthSelection::Anchor(depthMaximum);}
+    int ReferenceDepth()const{return prismGuard?AnchorDepth()-24:capNonconvexDepth?std::min(10,FullAutoDepthSelection::Reference(depthMaximum)):FullAutoDepthSelection::Reference(depthMaximum);}
+    int AuditDepth()const{return prismGuard?target+6:capNonconvexDepth?(target==12?10:std::min(12,target+2)):target+2;}
     bool autoDepth=false,depthFallback=false;int depthStart=6,depthMaximum=18;double depthFraction=.25,depthBudget=0,maximumEdge=0,maximumDiameter=0,particleVolume=0;
     double estimatedOrientations=0,estimatedBeta=0,estimatedGamma=0,empiricalFinal=0;
     int depthPilot=512;std::string initialModel="empirical",depthOrder="auto";bool startupKernel=false;std::string initialSource="explicit";
@@ -1331,6 +1334,8 @@ struct Engine {
     #include "FullAutoResultLayout.inc"
     #include "FullAutoExecutionProgress.inc"
     std::string DepthAccuracyFields()const{
+        if(prismGuard&&depthFallback)
+            return ",\"depth_selection_fallback\":false,\"depth_accuracy_scope\":\"unresolved prism pilot\",\"accuracy_conditional_on_fixed_depth\":false";
         return ",\"depth_selection_fallback\":"+std::string(depthFallback?"true":"false")
             +",\"depth_accuracy_scope\":"+Quoted(depthFallback?"unverified at requested maximum":autoDepth?"automatic finite-depth pilot":"explicit fixed depth")
             +",\"accuracy_conditional_on_fixed_depth\":"+std::string(depthFallback?"true":"false");
@@ -1353,7 +1358,7 @@ struct Engine {
             <<",\"pilot_count\":"<<pilot<<",\"kernel_pilot_count\":"<<kernelCount<<",\"dense_theta_pilot_count\":"<<thetaAuditCount
             <<",\"initial_model\":"<<Quoted(initialModel)<<",\"estimated_final_orientation_count\":"<<Number(empiricalFinal)<<",\"depth_pilot_count\":"<<depthPilot<<",\"depth_search_order\":"<<Quoted(depthOrder)<<",\"initial_source\":"<<Quoted(initialSource)<<",\"maximum_edge_um\":"<<Number(maximumEdge)<<",\"maximum_diameter_um\":"<<Number(maximumDiameter)<<",\"oldauto_N_beta_estimate\":"<<Number(estimatedBeta)<<",\"oldauto_N_gamma_estimate\":"<<Number(estimatedGamma)<<",\"oldauto_orientation_estimate\":"<<Number(estimatedOrientations)<<",\"initial_count\":"<<initial<<",\"minimum_correction_count\":"<<minimum<<",\"max_count\":"<<maxCount<<",\"max_rounds\":"<<roundLimit
             <<",\"initial_theta_support\":"<<startTheta<<",\"max_theta_evaluations\":"<<maxTheta<<",\"min_phi\":"<<minPhi<<",\"max_phi\":"<<maxPhi
-            <<",\"stable_passes\":"<<stablePasses<<",\"automatic_depth\":"<<(autoDepth?"true":"false")<<",\"depth_start\":"<<depthStart<<",\"depth_maximum\":"<<depthMaximum<<",\"depth_budget\":"<<Number(depthBudget)<<",\"physical_target_depth\":"<<target<<",\"phi\":"<<phi
+            <<",\"stable_passes\":"<<stablePasses<<",\"automatic_depth\":"<<(autoDepth?"true":"false")<<",\"prism_cycle_guard\":"<<(prismGuard?"true":"false")<<",\"depth_stride\":"<<DepthStride()<<",\"depth_start\":"<<depthStart<<",\"depth_maximum\":"<<depthMaximum<<",\"depth_budget\":"<<Number(depthBudget)<<",\"physical_target_depth\":"<<target<<",\"phi\":"<<phi
             <<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
             <<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"selected_gpus\":[";
         for(size_t i=0;i<gpus.size();++i)out<<(i?",":"")<<Quoted(gpus[i]);
@@ -1501,12 +1506,14 @@ struct Engine {
         autoDepth=!args.IsCatched("n")&&On("fullauto_depth_search");
         automaticJoinedRosette=autoDepth && coherent && args.IsCatched("rosette_joined");
         depthStart=Int("fullauto_depth_start",6);
-        depthMaximum=Int("fullauto_depth_max",nonconvex&&!automaticJoinedRosette?12:18);
+        prismGuard=autoDepth&&coherent&&!nonconvex&&config.GuardPrismDepth(args);
+        depthMaximum=Int("fullauto_depth_max",prismGuard?192:nonconvex&&!automaticJoinedRosette?12:18);
+        if(prismGuard&&!args.IsCatched("fullauto_final_checks")) finalChecks=true;
         capNonconvexDepth=nonconvex&&autoDepth&&depthMaximum<=12;
         if(args.IsCatched("fullauto_depth_percent"))depthFraction=args.GetDoubleValue("fullauto_depth_percent")/100.;
         target=args.IsCatched("n")?config.maxReflections:depthStart;depthBudget=autoDepth?eps*depthFraction:0;
         Require(!autoDepth||depthBudget>0,"automatic depth budget underflow");
-        Require(target>0&&depthStart>0&&depthMaximum>=depthStart&&depthMaximum<=28,"invalid depth search range");
+        Require(target>0&&depthStart>0&&depthMaximum>=depthStart&&depthMaximum<=(prismGuard?192:28),"invalid depth search range");
         if(maximumEdge>0||(args.IsCatched("p")&&args.GetIntValue("p")==1)){
             if(!(maximumEdge>0)&&args.IsCatched("p")&&args.GetIntValue("p")==1)maximumEdge=std::max(args.GetDoubleValue("p",1),args.GetDoubleValue("p",2)/2);
             const double xi=.69*config.wavelengthUm/maximumEdge,step=xi/16;
@@ -1820,6 +1827,7 @@ struct Engine {
         const auto maskAt=size_t(fingerprint.tellp());
         const char* visible=getenv("CUDA_VISIBLE_DEVICES");fingerprint<<"visible="<<(relocation.Active()?relocation.sourceMask:std::string(visible?visible:""))<<'\n';
         for(const auto& gpu:gpus)fingerprint<<"gpu="<<gpu<<'\n';
+        if(prismGuard)fingerprint<<"\n"<<DepthPolicy()<<" "<<depthStart<<" "<<depthMaximum;
         if(capNonconvexDepth)fingerprint<<"\nnonconvex-finite-ceiling-12";
         if(certifiedCutoffOrigin && config.useGpu && !go && !autoGpus && dispatchThreads>0
            && gpus.size()==1 && dispatchGpus.size()==1 && gpus.front()!=dispatchGpus.front()
@@ -1918,7 +1926,8 @@ struct Engine {
         else if(status=="validating")std::cout<<" production_ci="<<ci<<" production_interpolation="<<ie<<" production_passes="<<streak<<'/'<<stablePasses<<" independent_audit=pending";
         else std::cout<<" ci="<<ci<<" interpolation="<<ie<<" streak="<<streak;
         if(!go&&status!="evaluating"&&lastCombined>=0)std::cout<<" combined_error="<<lastCombined<<" target="<<eps;
-        if(depthFallback)std::cout<<" depth_accuracy=unverified fixed_n="<<target;
+        if(prismGuard&&depthFallback)std::cout<<" depth_accuracy=unresolved production_blocked";
+        else if(depthFallback)std::cout<<" depth_accuracy=unverified fixed_n="<<target;
         std::cout<<std::endl;
     }
     void LoadDiagnostics(Job& j,bool loadControls) const {

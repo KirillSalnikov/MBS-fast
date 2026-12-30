@@ -89,6 +89,8 @@ struct RunConfig
     double refractiveImag;
     double wavelengthUm;
     int maxReflections;
+    bool DeepPrismAllowed(const ArgPP &args) const;
+    bool GuardPrismDepth(const ArgPP &args) const;
     int threads;
     std::string cutoffProfile;
     std::string hollowFocus; // One immutable pilot for all FullAuto workers.

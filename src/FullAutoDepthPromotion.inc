@@ -19,7 +19,7 @@ DepthPromotionPlan ReadDepthPromotionPlan(Engine& e){
     std::istringstream in(text.substr(split+1));DepthPromotionPlan plan;int version=0;size_t count=0;
     Require(bool(in>>version>>plan.phase>>plan.signature>>plan.previous>>plan.next>>count)
         &&version==1&&(plan.phase=="archive"||plan.phase=="publish")&&plan.signature==e.signature
-        &&plan.previous>=e.depthStart&&plan.previous<e.depthMaximum&&plan.next==std::min(e.depthMaximum,plan.previous+2)
+        &&plan.previous>=e.depthStart&&plan.previous<e.depthMaximum&&plan.next==std::min(e.depthMaximum,plan.previous+e.DepthStride())
         &&count<=DepthPromotionFiles().size(),"invalid depth promotion pending receipt");
     std::set<std::string> names;std::string name,digest;
     for(size_t i=0;i<count;++i){
@@ -44,7 +44,7 @@ void SyncDepthPromotionDirectory(const std::string& path){
 }
 void BeginDepthPromotion(Engine& e,int previous,int next){
     Require(!Exists(e.root+"/depth_promotion_pending.tsv"),"unfinished depth promotion transaction");
-    Require(previous>=DepthPromotionFloor(e)&&previous<e.depthMaximum&&next==std::min(e.depthMaximum,previous+2),"invalid depth promotion transition");
+    Require(previous>=DepthPromotionFloor(e)&&previous<e.depthMaximum&&next==std::min(e.depthMaximum,previous+e.DepthStride()),"invalid depth promotion transition");
     Require(!Exists(e.root+"/final_outputs.fnv"),"cannot promote an already published final estimator");
     DepthPromotionPlan plan;plan.phase="archive";plan.signature=e.signature;plan.previous=previous;plan.next=next;
     const auto archive=e.root+"/depth_attempts/n"+Number(previous);Directory(archive);

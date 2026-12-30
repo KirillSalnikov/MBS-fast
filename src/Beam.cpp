@@ -189,12 +189,7 @@ void Beam::SetTracingParams(int facetId, int actN, Location loc)
 	nActs = actN;
 	location = loc;
 
-	if (loc == Location::Out)
-	{	// write location
-		int loc = 1;
-		loc <<= nActs;
-		locations |= loc;
-	}
+	locations.set(static_cast<size_t>(nActs), loc == Location::Out);
 }
 
 void Beam::MultiplyJonesMatrix(const complex &c1, const complex &c2)

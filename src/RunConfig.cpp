@@ -930,8 +930,10 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
                 Fail("depth percentage requires automatic depth search.","remove fixed depth or the percentage.");
         }
         const int depthStart=args.IsCatched("fullauto_depth_start")?IntValue(args,"fullauto_depth_start"):6;
-        const int depthMax=args.IsCatched("fullauto_depth_max")?IntValue(args,"fullauto_depth_max"):18;
-        if(depthStart<1||depthMax<depthStart||depthMax>28)Fail("invalid fullauto depth search range.","use 1 <= start <= max <=28; max+2 is checked independently.");
+        const bool prismGuard=config.GuardPrismDepth(args);
+        const int depthMax=args.IsCatched("fullauto_depth_max")?IntValue(args,"fullauto_depth_max"):(prismGuard?192:18);
+        if(depthStart<1||depthMax<depthStart||depthMax>(prismGuard?192:28))
+            Fail("invalid fullauto depth search range.","use 1 <= start <= max <= 28, or up to 192 for coherent PO on a solid hexagonal prism (type 1).");
         if(args.IsCatched("n")&&(args.IsCatched("fullauto_depth_start")||args.IsCatched("fullauto_depth_max")))
             Fail("depth start/max are unused with explicit max-reflections.","remove the search settings or the fixed target.");
         if(args.IsCatched("fullauto_cpu_workers")){
@@ -972,8 +974,8 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
             Fail("initial theta support exceeds explicit --max-theta-points.","reduce the support or increase the limit.");
         if(args.IsCatched("fullauto_incremental")&&args.GetStringValue("fullauto_incremental")=="off"&&args.IsCatched("fullauto_orientation_block"))
             Fail("--fullauto-orientation-block requires incremental sampling on.","remove the block option or enable incremental sampling.");
-        if(args.IsCatched("fullauto_physics_audit")&&args.GetStringValue("fullauto_physics_audit")=="on"&&config.maxReflections>28)
-            Fail("depth+2 physics audit exceeds the supported depth 30.","use target depth <=28 or disable the physics audit.");
+        if(args.IsCatched("fullauto_physics_audit")&&args.GetStringValue("fullauto_physics_audit")=="on"&&config.maxReflections>(config.DeepPrismAllowed(args)?234:28))
+            Fail("physics audit exceeds the supported worker depth.","use depth <= 28, or <= 234 for coherent PO on a solid hexagonal prism.");
         if(args.IsCatched("fullauto_polar_controls")&&args.GetStringValue("fullauto_polar_controls")=="on"&&args.IsCatched("fullauto_controls")&&args.GetStringValue("fullauto_controls")=="off")
             Fail("polarization controls require analytic facet controls.","remove the polarization modifier or enable facet controls.");
         const int fixedPhi=args.IsCatched("nphi")?IntValue(args,"nphi"):(args.IsCatched("grid")?IntValue(args,"grid",args.GetArgNumber("grid")-2):0);
@@ -1811,6 +1813,36 @@ void ValidateScan(const ArgPP &args, const RunConfig &config)
 
 } // namespace
 
+bool RunConfig::DeepPrismAllowed(const ArgPP &args) const
+{
+#ifdef _DEBUG
+    // Debug track ids are signed 64-bit integers instead of BigInteger.
+    return false;
+#else
+    return method == RunMethod::PhysicalOptics && !args.IsCatched("incoh")
+        && args.IsCatched("p") && args.GetIntValue("p") == 1;
+#endif
+}
+
+bool RunConfig::GuardPrismDepth(const ArgPP &args) const
+{
+    if (!DeepPrismAllowed(args))
+        return false;
+    if (args.IsCatched("fullauto_depth_max") && args.GetIntValue("fullauto_depth_max") > 28)
+        return true;
+    const double height = args.GetDoubleValue("p", 1), diameter = args.GetDoubleValue("p", 2);
+    if (!(height >= diameter && diameter > 0. && wavelengthUm > 0.))
+        return false;
+    constexpr double pi = 3.14159265358979323846;
+    // Use the physical height after optional volume-equivalent rescaling.
+    const double radius = std::cbrt(9. * std::sqrt(3.) * diameter * diameter * height / (32. * pi));
+    const double waves = args.IsCatched("k_eq")
+        ? args.GetDoubleValue("k_eq") * height / (2. * pi * radius) : height / wavelengthUm;
+    // Policy thresholds, not an error estimate. Do not spend deep pilots
+    // by default on optically small or strongly absorbing targets.
+    return waves >= 128. && 4. * pi * std::abs(refractiveImag) * waves <= 1.;
+}
+
 RunConfig::RunConfig()
     : method(RunMethod::PhysicalOptics),
       backend(RunBackend::Auto),
@@ -1960,9 +1992,9 @@ RunConfig RunConfig::FromCommandLine(const ArgPP &args,
         config.maxReflections = IntValue(args, "n", 0);
         if (config.maxReflections < 0)
             Fail("--max-reflections must not be negative.", "use zero or a positive integer.");
-        if (config.maxReflections > 30)
-            Fail("--max-reflections exceeds the supported limit of 30.",
-                 "use a value from 0 to 30; deeper paths cannot be represented by the beam location history.");
+        if (config.maxReflections > 30 && (!config.DeepPrismAllowed(args) || config.maxReflections > 240))
+            Fail("--max-reflections exceeds the supported limit of 30 for general geometry or 240 for a solid hexagonal prism.",
+                 "use 0..30 for general tasks, or 0..240 for coherent physical optics with --particle 1 H D.");
     }
 
     config.orientation = ResolveOrientation(args);

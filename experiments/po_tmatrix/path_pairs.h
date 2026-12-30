@@ -47,7 +47,7 @@ struct Pair {
     bool self = false;
 };
 
-inline Key encode(const std::vector<int> &path, unsigned locations, int facets, bool reverse) {
+inline Key encode(const std::vector<int> &path, const Track::Locations &locations, int facets, bool reverse) {
     Key key = {};
     const int size = int(path.size());
     if (size > 31)
@@ -59,7 +59,7 @@ inline Key encode(const std::vector<int> &path, unsigned locations, int facets, 
             throw std::runtime_error("Invalid facet number in path");
         bool out = false;
         if (j + 1 < size && facets == 18)
-            out = ((locations >> (reverse ? size - 2 - j : j)) & 1u) != 0;
+            out = locations.test(reverse ? size - 2 - j : j);
         key[j + 1] = static_cast<unsigned char>(1 + facet + (out ? facets : 0));
     }
     return key;
@@ -83,8 +83,8 @@ inline Matrix correction(const std::vector<Beam> &rays, size_t regular, int n,
             if (path.empty() || path.back() != b.lastFacetId)
                 throw std::runtime_error("Incomplete prism path");
         }
-        Key k = encode(path, unsigned(b.locations), n, false);
-        Key r = encode(path, unsigned(b.locations), n, true);
+        Key k = encode(path, b.locations, n, false);
+        Key r = encode(path, b.locations, n, true);
         auto &pair = all[std::min(k, r)];
         pair.self = (k == r);
         add(pair.c[k > r], common(j[i]));

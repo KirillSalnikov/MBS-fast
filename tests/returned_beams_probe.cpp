@@ -3,6 +3,19 @@
 
 int main()
 {
+    {
+        ReturnedBeams deep;
+        Beam ray;
+        ray.nVertices=0;
+        for(int i=0;i<=240;++i)
+            ray.SetTracingParams(2,i,(i%7==2||i==240)?Location::Out:Location::In);
+        deep.Append(ray);
+        auto it=deep.begin();
+        for(int i=0;i<=240;++i)
+            assert((*it).GetLocationByActNumber(i)==((i%7==2||i==240)?Location::Out:Location::In));
+        ray.SetTracingParams(2,240,Location::In);
+        assert(ray.GetLocationByActNumber(240)==Location::In);
+    }
     ReturnedBeams storage;
     for (int count : {0, 3, MAX_VERTEX_NUM}) {
         Beam ray;

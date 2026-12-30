@@ -103,7 +103,7 @@ bool PromoteAutomaticDepth(Engine& e,int code){
     if(code!=4||!e.autoDepth||e.target>=e.depthMaximum)return false;
     const auto validation=CompactJson(Read(e.root+"/physics_validation.json"));
     if(validation.find("\"depth_pass\":false")==std::string::npos||validation.find("\"cutoff_pass\":false")!=std::string::npos)return false;
-    const int old=e.target,next=std::min(e.depthMaximum,old+2);
+    const int old=e.target,next=std::min(e.depthMaximum,old+e.DepthStride());
     BeginDepthPromotion(e,old,next);return ResumeDepthPromotion(e);
 }
 }

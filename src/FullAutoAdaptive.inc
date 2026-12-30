@@ -829,17 +829,41 @@ bool PhysicsAudit(Engine& e,const AdaptiveState& state,const std::vector<size_t>
     std::array<unsigned,8> seeds;for(int s=0;s<8;++s){seeds[s]=1500000000u+unsigned(state.round)*1024u+unsigned(s)*17u;Require(std::find(e.seeds.begin(),e.seeds.end(),seeds[s])==e.seeds.end(),"physics/production seed overlap");}
     int count=e.minimum;for(size_t l=1;l<state.counts.size();++l)for(size_t id:selected)count=std::max(count,state.counts[l][id]);
     const auto original=e.base;const auto savedCutoff=e.selectedCutoff;bool pass=false;double depthError=0,cutoffError=0;
+    double coneError=0;
+    std::vector<double> cone;
+    if(e.prismGuard){
+        cone=FullAutoDepthSelection::PrismSentinels(e.theta.front(),e.theta.back());
+        if(cone.size()==1) cone.insert(cone.begin(),e.theta.front());
+        if(cone.size()==2 && cone.front()==cone.back()) cone.back()=e.theta.back();
+        count=std::max(count,std::min(e.maxCount,1024));
+    }
     for(int attempt=0;attempt<5;++attempt){
         std::vector<Job> target,deeper;
         if(e.depthSharing&&e.depthVerified&&e.AuditDepth()>e.target){const auto pair=e.SharedStage(count,seeds.data(),8,e.AuditDepth(),e.target,x);deeper=pair.first;target=pair.second;}
         else{target=e.PrefixStage(count,seeds.data(),8,e.target,x);deeper=e.PrefixStage(count,seeds.data(),8,e.AuditDepth(),x);}
         depthError=PhysicalDepthBound(e.Data(target),e.Data(deeper),scale,false,e.theta.size(),e.ratios);
+        if(!cone.empty()){
+            // A new set of shifts in the requested part of the back cone.
+            // A small D -> D+6 alone does not bound the remaining cycles.
+            const auto baseCone=e.Data(e.PrefixStage(count,seeds.data(),8,e.target,cone));
+            const auto farCone=e.Data(e.PrefixStage(count,seeds.data(),8,e.AnchorDepth(),cone));
+            coneError=PhysicalDepthBound(baseCone,farCone,Mean(farCone),false,cone.size(),e.ratios);
+            depthError=std::max(depthError,coneError);
+            std::ostringstream guard;
+            guard<<"theta_deg,count_per_seed,depth,anchor,upper95\n"<<std::setprecision(17);
+            for(size_t row=0;row<cone.size();++row){
+                std::vector<bool> mask(cone.size(),false);mask[row]=true;
+                const double bound=PhysicalDepthBound(baseCone,farCone,Mean(farCone),false,cone.size(),e.ratios,&mask);
+                guard<<cone[row]<<','<<count<<','<<e.target<<','<<e.AnchorDepth()<<','<<bound<<'\n';
+            }
+            Atomic(e.root+"/back_cone_depth_validation.csv",guard.str());
+        }
         if(e.physicsAudit){e.SetCutoff("off");
         try{const auto uncut=e.DirectStage(count,seeds.data(),8,e.target,x);e.base=original;e.selectedCutoff=savedCutoff;e.SetMirror(e.mirror);cutoffError=PhysicalDepthBound(e.Data(target),e.Data(uncut),scale,false,e.theta.size(),e.ratios);}
         catch(...){e.base=original;e.selectedCutoff=savedCutoff;e.SetMirror(e.mirror);throw;}}
         pass=depthError<=(e.autoDepth?e.depthBudget:e.eps)&&cutoffError<=e.eps;if(pass||count>=e.maxCount||attempt==4)break;count=std::min(e.maxCount,count>e.maxCount/2?e.maxCount:2*count);
     }
-    e.Record(e.root+"/physics_validation.json","{\"enabled\":true,\"passed\":"+std::string(pass?"true":"false")+",\"comparison_depth\":"+Number(e.AuditDepth())+(e.AuditDepth()==e.target+2?",\"depth_plus2_residual95_scaled_M11\":":",\"depth_comparison_residual95_scaled_M11\":")+Number(depthError)+",\"cutoffs_off_residual95_scaled_M11\":"+Number(cutoffError)+",\"depth_pass\":"+std::string(depthError<=(e.autoDepth?e.depthBudget:e.eps)?"true":"false")+",\"cutoff_pass\":"+std::string(cutoffError<=e.eps?"true":"false")+",\"cutoffs_checked\":"+std::string(e.physicsAudit?"true":"false")+",\"depth_budget\":"+Number(e.autoDepth?e.depthBudget:e.eps)+",\"count_per_seed\":"+Number(count)+",\"checked_theta\":"+Number(x.size())+",\"requested_physics_retained\":true,\"scope\":\"requested evaluated angles (up to 4097 in automatic depth); depth+2 and optional cutoff sensitivity estimates; no ADDA or infinite-depth guarantee\"}");return pass;
+    e.Record(e.root+"/physics_validation.json","{\"enabled\":true,\"passed\":"+std::string(pass?"true":"false")+",\"cone_anchor_depth\":"+(cone.empty()?"null":Number(e.AnchorDepth()))+",\"cone_upper95\":"+(cone.empty()?"null":Number(coneError))+",\"comparison_depth\":"+Number(e.AuditDepth())+(e.AuditDepth()==e.target+2?",\"depth_plus2_residual95_scaled_M11\":":",\"depth_comparison_residual95_scaled_M11\":")+Number(depthError)+",\"cutoffs_off_residual95_scaled_M11\":"+Number(cutoffError)+",\"depth_pass\":"+std::string(depthError<=(e.autoDepth?e.depthBudget:e.eps)?"true":"false")+",\"cutoff_pass\":"+std::string(cutoffError<=e.eps?"true":"false")+",\"cutoffs_checked\":"+std::string(e.physicsAudit?"true":"false")+",\"depth_budget\":"+Number(e.autoDepth?e.depthBudget:e.eps)+",\"count_per_seed\":"+Number(count)+",\"checked_theta\":"+Number(x.size())+",\"requested_physics_retained\":true,\"scope\":\"requested evaluated angles (up to 4097 in automatic depth); finite-depth and optional cutoff sensitivity estimates; no ADDA or infinite-depth guarantee\"}");return pass;
 }
 #include "FullAutoLevelStability.inc"
 #include "FullAutoResumeRound.inc"

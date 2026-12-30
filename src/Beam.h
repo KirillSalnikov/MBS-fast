@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bitset>
 #include "global.h"
 #include "math/compl.hpp"
 #include "JonesMatrix.h"
@@ -23,14 +24,14 @@ public:
 #else
     BigInteger id = 0;
 #endif
-    int locations = 0;		///< each bit of variable represents location of beam after an r/r act from left to right
-                        ///< "0" when beam location is "inside" and "1" if it's "outside"
+    // Act zero is the first interface. Deep coherent prism tracing needs
+    // both the transmitted state and the last pilot at depth 240.
+    using Locations = std::bitset<256>;
+    Locations locations{};
 
     Location GetLocationByActNumber(int nActs) const
     {
-        int mask = 1;
-        mask <<= nActs;
-        return (locations & mask) ? Location::Out : Location::In;
+        return locations.test(static_cast<size_t>(nActs)) ? Location::Out : Location::In;
     }
 };
 

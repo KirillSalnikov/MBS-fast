@@ -7,10 +7,39 @@ namespace FullAutoDepthSelection {
 inline const char* Policy(){return "common-reference-local-pilot-v4-max-fallback";}
 inline int ProductionDepth(bool passed,int candidate,int maximum){return passed?candidate:maximum;}
 inline bool FiniteBound(double v){return std::isfinite(v)&&v>=0&&v<1e50;}
-// The worker supports at most 30 interactions. Keep explicit depth-max=28
-// usable: its reference guard is 28/30 rather than attempting depth 32.
+// General geometry keeps its original 28/30 reference pair. The solid
+// prism has a separate policy to avoid skipping a complete lateral orbit.
 inline int Reference(int maximum){return std::min(28,maximum+2);}
 inline int Anchor(int maximum){return std::min(30,maximum+4);}
+// The maximum production depth is 192. Two distant references are
+// independent of the requested maximum, even if it is only 24. Align both
+// to the residue of the first pilot, not to the location of one observed peak.
+inline int PrismAnchor(int first) { return 240 - (240 - first) % 6; }
+inline std::vector<int> PrismCandidates(int first, int maximum) {
+    std::vector<int> depths;
+    for (int step=0; first+6*step<maximum; step=step?2*step:1)
+        depths.push_back(first+6*step);
+    depths.push_back(maximum);
+    for (int d=first; d<maximum; d+=6)
+        if (std::find(depths.begin(),depths.end(),d)==depths.end()) depths.push_back(d);
+    return depths;
+}
+// Off-grid rows are depth sentinels only. The output grid stays intact.
+inline std::vector<double> PrismSentinels(double low, double high) {
+    std::vector<double> result;
+    for (double theta : {175.,179.,179.9,179.99,180.})
+        if (theta>=low && theta<=high) result.push_back(theta);
+    return result;
+}
+inline void AddPrismSentinels(std::vector<double>& grid) {
+    if (grid.size()<2) return;
+    for (double a : PrismSentinels(grid.front(),grid.back())) {
+        const auto p=std::lower_bound(grid.begin(),grid.end(),a);
+        if (p!=grid.end() && std::abs(*p-a)<1.e-9) continue;
+        if (p!=grid.begin() && std::abs(*(p-1)-a)<1.e-9) continue;
+        grid.insert(p,a);
+    }
+}
 inline int PilotFloor(int initial,int maximum){return std::min(maximum,std::max(initial,4096));}
 // A couple of marginal directions can make a shallow candidate cost more
 // to certify than testing the next depth. Only the first search pass defers.

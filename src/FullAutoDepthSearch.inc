@@ -1,5 +1,9 @@
 // Bounded, paired common-reference pilots. This code runs before production;
 // published adaptive estimators retain their original physical depth on resume.
+static void IncludeDepthResidual(DepthResidual& a,const DepthResidual& b){
+    a.upper=std::max(a.upper,b.upper);a.lower=std::max(a.lower,b.lower);
+    a.mean=std::max(a.mean,b.mean);a.interval=std::max(a.interval,b.interval);
+}
 struct DepthCandidateReview {
     int depth=0,count=0;bool passed=false,rejected=false,referenceFailed=false;
     DepthResidual residual,referenceResidual;
@@ -12,13 +16,14 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         Require(std::find(e.seeds.begin(),e.seeds.end(),seeds[s])==e.seeds.end(),"depth pilot/production seed overlap");}
     DepthCandidateReview result;result.depth=depth;result.counts.assign(x.size(),0);
     Samples candidate(8,Matrix(x.size())),reference=candidate,anchor=candidate;
+    Samples cycle;if(e.prismGuard)cycle=candidate;
     std::vector<size_t> active;for(size_t i=0;i<x.size();++i)if(e.GOChecked(i))active.push_back(i);
     std::vector<DepthResidual> bounds(x.size()),guardBounds(x.size());
     double workerSeconds=0,workerUnits=0;
     for(int count=e.depthPilot,attempt=0;;count=DS::DoubleCount(count,limit),++attempt){
         const double stepStart=Seconds();
         e.target=depth;e.State("selecting_depth",attempt,{count},active.size(),0,0,0);
-        e.Record(e.root+"/depth_search_progress.json","{\"policy\":"+Quoted(DS::Policy())+",\"candidate\":"+Number(depth)
+        e.Record(e.root+"/depth_search_progress.json","{\"policy\":"+Quoted(e.DepthPolicy())+",\"candidate\":"+Number(depth)
             +",\"comparison_depth\":"+Number(anchorDepth)+",\"reference_depth\":"+Number(referenceDepth)
             +",\"count_per_seed\":"+Number(count)+",\"active_theta_rows\":"+Number(active.size())+",\"attempt\":"+Number(attempt)
             +",\"status\":\"sampling paired common-reference matrices\"}");
@@ -28,14 +33,26 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         if(!e.go&&sampled.size()==1&&x.size()>1){sampled.push_back(sampled.front()?0:1);std::sort(sampled.begin(),sampled.end());}
         if(e.go){sampled.clear();for(size_t i=0;i<x.size();++i)sampled.push_back(i);}
         std::vector<double> query;for(size_t i:sampled)query.push_back(x[i]);
-        Samples a,b,c;double seconds=0;
+        Samples a,b,c,next;double seconds=0;
         if(e.go){a=GoSample(e,count,seeds,depth);b=GoSample(e,count,seeds,referenceDepth);c=GoSample(e,count,seeds,anchorDepth);}
         else{
             // Reference prefixes are shared across every candidate. Pairing
             // their trace is optional; pairing their orientations is mandatory.
             if(e.depthSharing&&e.depthVerified){const auto pair=e.SharedStage(count,seeds,8,anchorDepth,referenceDepth,query);b=e.Data(pair.second);c=e.Data(pair.first);}
             else{b=e.Data(e.Stage(count,seeds,8,referenceDepth,query));c=e.Data(e.Stage(count,seeds,8,anchorDepth,query));}
-            if(depth==referenceDepth)a=b;
+            if(e.prismGuard){
+                // Keep polarization and all interference terms. Each difference
+                // is formed from two complete matrices with the same seeds.
+                if(e.depthSharing&&e.depthVerified){
+                    const auto pair=e.SharedStage(count,seeds,8,depth+6,depth,query);
+                    a=e.Data(pair.second);next=e.Data(pair.first);
+                    for(const auto& j:pair.first) seconds+=std::max(0.,j.seconds-j.controlSetup);
+                }else{
+                    const auto jobs=e.Stage(count,seeds,8,depth,query);
+                    a=e.Data(jobs);next=e.Data(e.Stage(count,seeds,8,depth+6,query));
+                    for(const auto& j:jobs) seconds+=std::max(0.,j.seconds-j.controlSetup);
+                }
+            }else if(depth==referenceDepth)a=b;
             else if(depth==anchorDepth)a=c;
             else {const auto jobs=e.Stage(count,seeds,8,depth,query);a=e.Data(jobs);for(const auto& j:jobs)seconds+=std::max(0.,j.seconds-j.controlSetup);}
         }
@@ -43,18 +60,43 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         const auto scale=Mean(c);std::vector<DepthResidual> nextBounds,nextGuard;
         DepthDifference(a,c,e.go,e.theta.size(),e.ratios,&scale,&nextBounds);
         DepthDifference(b,c,e.go,e.theta.size(),e.ratios,&scale,&nextGuard);
+        if(e.prismGuard){
+            std::vector<DepthResidual> step,tail;
+            DepthDifference(a,next,false,e.theta.size(),e.ratios,&scale,&step);
+            DepthDifference(next,c,false,e.theta.size(),e.ratios,&scale,&tail);
+            for(size_t r=0;r<step.size();++r){
+                IncludeDepthResidual(nextBounds[r],step[r]);
+                IncludeDepthResidual(nextBounds[r],tail[r]);
+            }
+        }
         for(size_t r=0;r<sampled.size();++r){const auto row=sampled[r];
             if(!e.go&&std::find(active.begin(),active.end(),row)==active.end())continue;
             bounds[row]=nextBounds[r];guardBounds[row]=nextGuard[r];result.counts[row]=count;
-            for(int s=0;s<8;++s){candidate[s][row]=a[s][r];reference[s][row]=b[s][r];anchor[s][row]=c[s][r];}
+            for(int s=0;s<8;++s){candidate[s][row]=a[s][r];reference[s][row]=b[s][r];anchor[s][row]=c[s][r];if(e.prismGuard)cycle[s][row]=next[s][r];}
         }
         result.count=*std::max_element(result.counts.begin(),result.counts.end());
         const auto completeScale=Mean(anchor);
         result.residual=DepthDifference(candidate,anchor,e.go,e.theta.size(),e.ratios,&completeScale,nullptr,&e.goCheckRows);
         result.referenceResidual=DepthDifference(reference,anchor,e.go,e.theta.size(),e.ratios,&completeScale,nullptr,&e.goCheckRows);
+        std::string cycleReport;
+        if(e.prismGuard){
+            std::vector<DepthResidual> step,tail,far;
+            IncludeDepthResidual(result.residual,DepthDifference(candidate,cycle,false,e.theta.size(),e.ratios,&completeScale,&step));
+            IncludeDepthResidual(result.residual,DepthDifference(cycle,anchor,false,e.theta.size(),e.ratios,&completeScale,&tail));
+            DepthDifference(candidate,anchor,false,e.theta.size(),e.ratios,&completeScale,&far);
+            std::ostringstream table;
+            table<<"theta_deg,count_per_seed,depth,cycle,anchor,step_upper95,cycle_to_anchor_upper95,depth_to_anchor_upper95,reference_upper95\n"<<std::setprecision(17);
+            for(size_t r=0;r<x.size();++r)
+                table<<x[r]<<','<<result.counts[r]<<','<<depth<<','<<depth+6<<','<<anchorDepth<<','<<step[r].upper
+                     <<','<<tail[r].upper<<','<<far[r].upper<<','<<guardBounds[r].upper<<'\n';
+            cycleReport=table.str();
+        }
         active.clear();result.rejected=false;result.referenceFailed=false;
         std::ostringstream rows;rows<<"theta_deg,count_per_seed,residual_upper95,residual_lower95,reference_upper95,reference_lower95,decision\n"<<std::setprecision(17);
-        for(size_t r=0;r<x.size();++r){const auto decision=DS::Classify(bounds[r].upper,bounds[r].lower,guardBounds[r].upper,guardBounds[r].lower,e.depthBudget);
+        for(size_t r=0;r<x.size();++r){auto decision=DS::Classify(bounds[r].upper,bounds[r].lower,guardBounds[r].upper,guardBounds[r].lower,e.depthBudget);
+            // Rare orbits can be completely absent from short prefixes.
+            if(e.prismGuard&&x[r]>=175.&&result.counts[r]<std::min(e.maxCount,1024)&&decision==DS::Pass)
+                decision=DS::Unresolved;
             if(!e.GOChecked(r)){
                 rows<<x[r]<<','<<result.counts[r]<<','<<bounds[r].upper<<','<<bounds[r].lower<<','<<guardBounds[r].upper<<','<<guardBounds[r].lower<<",excluded\n";
                 continue;
@@ -70,6 +112,11 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         const std::string snapshot=e.root+"/depth_pilot_snapshots/"+tag;Directory(snapshot);
         if(e.go){GoOutputs(e,snapshot,EstimateGO(candidate,e.theta.size(),e.ratios,e.goCheckRows),count);}
         else{
+            if(e.prismGuard){
+                WriteMatrix(snapshot+"/mueller_cycle.dat",x,Mean(cycle));
+                Atomic(snapshot+"/six_order_guard.csv",cycleReport);
+                SaveReplicaMatrices(e,"depth_cycle_"+tag,cycle,x,seeds);
+            }
             WriteMatrix(snapshot+"/mueller_evaluated.dat",x,Mean(candidate));
             WriteMatrix(snapshot+"/mueller_reference.dat",x,Mean(reference));WriteMatrix(snapshot+"/mueller_anchor.dat",x,Mean(anchor));
             SaveReplicaMatrices(e,"depth_pilot_"+tag,candidate,x,seeds);
@@ -78,7 +125,7 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         // GO also exports a generic statistics CSV. Preserve the paired depth
         // decisions at the path used by the pilot receipt and live pointer.
         Atomic(snapshot+"/parameters_accuracy.csv",rows.str());
-        e.Record(e.root+"/intermediate_current.json","{\"converged\":false,\"phase\":\"depth_selection\",\"policy\":"+Quoted(DS::Policy())
+        e.Record(e.root+"/intermediate_current.json","{\"converged\":false,\"phase\":\"depth_selection\",\"policy\":"+Quoted(e.DepthPolicy())
             +",\"candidate\":"+Number(depth)+",\"snapshot_folder\":"+Quoted(snapshot)+",\"matrix\":"+Quoted(snapshot+"/mueller_evaluated.dat")
             +",\"accuracy_and_parameters\":"+Quoted(snapshot+"/parameters_accuracy.csv")+",\"paired_depth_residual95\":"+Number(result.residual.upper)+"}");
         const bool defer=tryOtherDepth && !result.rejected && !result.referenceFailed &&
@@ -88,7 +135,7 @@ DepthCandidateReview ReviewDepthCandidate(Engine& e,int depth,const std::vector<
         const bool budgetStop=!done && !search.AllowStep(Seconds(),depth,DS::DoubleCount(count,limit));
         const bool stop=done||budgetStop;
         const std::string action=atCeiling?"no_deeper_reference_at_ceiling":result.passed?"accept_candidate":result.referenceFailed?"reference_unresolved":result.rejected?"depth_insufficient":defer?"try_next_depth":budgetStop?"keep_passing_depth_on_time_budget":stop?"defer_unresolved_candidate":"double_unresolved_angles";
-        std::ostringstream report;report<<"{\"policy\":"<<Quoted(DS::Policy())<<e.GOCheckFields()<<",\"automatic\":true,\"candidate\":"<<depth<<",\"comparison_depth\":"<<anchorDepth
+        std::ostringstream report;report<<"{\"policy\":"<<Quoted(e.DepthPolicy())<<e.GOCheckFields()<<",\"automatic\":true,\"candidate\":"<<depth<<",\"comparison_depth\":"<<anchorDepth
             <<",\"reference_depth\":"<<referenceDepth<<",\"count_per_seed\":"<<count<<",\"count_scope\":\"maximum; paired per-angle counts in CSV\",\"theta_rows\":"<<x.size()
             <<",\"sampled_theta_rows\":"<<query.size()<<",\"unresolved_theta_rows\":"<<active.size()<<",\"phi\":"<<e.phi
             <<",\"mean_residual_scaled_M11\":"<<Number(result.residual.mean)<<",\"interval95_scaled_M11\":"<<Number(result.residual.interval)
@@ -128,26 +175,28 @@ bool SelectAutomaticDepth(Engine& e){
         const auto report=Exists(e.root+"/depth_selection.json")?CompactJson(Read(e.root+"/depth_selection.json")):std::string();
         const bool sameDepth=report.find("\"target_depth\":"+Number(selected)+",")!=std::string::npos||report.find("\"target_depth\":"+Number(selected)+"}")!=std::string::npos;
         const bool passed=selected>=searchStart&&sameDepth&&report.find("\"pilot_passed\":true")!=std::string::npos;
-        const bool newPolicy=report.find(std::string("\"policy\":\"")+DS::Policy()+"\"")!=std::string::npos;
+        const bool newPolicy=report.find(std::string("\"policy\":\"")+e.DepthPolicy()+"\"")!=std::string::npos;
         const bool production=Exists(e.root+"/adaptive_checkpoint.tsv")||Exists(e.root+"/go_checkpoint.tsv")||Exists(e.root+"/final_outputs.fnv");
-        const bool verified=newPolicy&&Exists(receipt)&&Read(receipt)==e.signature+" "+DS::Policy()+" "+Number(selected)+" "+Hash(Read(e.root+"/depth_selection.json"))+"\n";
+        const bool verified=newPolicy&&Exists(receipt)&&Read(receipt)==e.signature+" "+e.DepthPolicy()+" "+Number(selected)+" "+Hash(Read(e.root+"/depth_selection.json"))+"\n";
         const bool fallback=selected==e.depthMaximum&&sameDepth
             &&report.find("\"fallback_maximum\":true")!=std::string::npos
             &&report.find("\"pilot_passed\":false")!=std::string::npos;
-        if(((passed||fallback)&&verified)||(passed&&!newPolicy&&production)){
+        if(((passed||(fallback&&!e.prismGuard))&&verified)||(passed&&!newPolicy&&production&&!e.prismGuard)){
             e.depthFallback=fallback&&verified;
             e.target=selected;e.SetMirror(false);e.WarmCache();
-            e.Record(e.root+"/depth_selection_resume_policy.json","{\"selected_depth\":"+Number(selected)+",\"criterion\":"+Quoted(verified?DS::Policy():"legacy-neighbor-pilot-retained")
+            e.Record(e.root+"/depth_selection_resume_policy.json","{\"selected_depth\":"+Number(selected)+",\"criterion\":"+Quoted(verified?e.DepthPolicy():"legacy-neighbor-pilot-retained")
                 +",\"production_depth_preserved\":true,\"common_reference_verified\":"+((verified&&!e.depthFallback)?"true":"false")+e.DepthAccuracyFields()+"}");return true;
         }
         Require(!production,"depth receipt is missing or unverified; cannot change the depth of an existing production checkpoint");
         // A failed final audit has already ruled out the previous target.
         // Do not reselect it from its smaller cached startup pilot.
         if(report.find("promoted after fresh final depth validation")!=std::string::npos)searchStart=std::max(searchStart,selected);
-        e.Log("depth_selection_resume_unresolved","{\"policy\":"+Quoted(DS::Policy())+",\"cached_worker_prefixes_retained\":true,\"production_blocked_until_pass\":true}");
+        e.Log("depth_selection_resume_unresolved","{\"policy\":"+Quoted(e.DepthPolicy())+",\"cached_worker_prefixes_retained\":true,\"production_blocked_until_pass\":true}");
     }
     std::vector<double> x;if(e.go)x=GoRows(e);
     else{const size_t size=std::min(size_t(65),std::min(e.theta.size(),size_t(e.maxTheta)));for(size_t row=0;row<size;++row)x.push_back(e.theta[row*(e.theta.size()-1)/(size-1)]);}
+    if(e.prismGuard) DS::AddPrismSentinels(x);
+    const auto order=e.prismGuard?DS::PrismCandidates(searchStart,e.depthMaximum):DS::Candidates(searchStart,e.depthMaximum);
     WriteGrid(e.root+"/depth_pilot_theta.csv",x);
     const int limit=DS::PilotLimit(e.depthPilot,e.maxCount);
     // A marginal shallow depth can spend hours on one more doubling. Try the
@@ -160,10 +209,10 @@ bool SelectAutomaticDepth(Engine& e){
     if(e.incremental&&!e.args.IsCatched("fullauto_orientation_block")&&!e.config.adaptive.loadedFromFile)
         e.orientationBlock=std::min(e.orientationBlock,std::max(512,e.depthPilot));
     DS::PostPassSearch search;
-    e.Record(e.root+"/depth_selection_policy.json","{\"policy\":"+Quoted(DS::Policy())+",\"reference_depth\":"+Number(e.ReferenceDepth())
+    e.Record(e.root+"/depth_selection_policy.json","{\"policy\":"+Quoted(e.DepthPolicy())+",\"reference_depth\":"+Number(e.ReferenceDepth())
         +",\"comparison_depth\":"+Number(e.AnchorDepth())+",\"uncertain_pilot_floor\":"+Number(firstPass)+",\"pilot_limit\":"+Number(limit)
         +",\"pilot_orientation_block\":"+Number(e.orientationBlock)+",\"depth_budget\":"+Number(e.depthBudget)+",\"reference_guard_budget\":"+Number(e.depthBudget)
-        +",\"post_pass_search_limit_seconds\":"+Number(search.LimitSeconds())+",\"search_start\":"+Number(searchStart)+",\"search\":\"doubling coarse depths then cheaper candidates within the post-pass time budget; no monotonicity assumption\",\"local_theta_growth\":"+(e.go?"false":"true")
+        +",\"post_pass_search_limit_seconds\":"+Number(search.LimitSeconds())+",\"search_start\":"+Number(searchStart)+",\"search\":"+Quoted(e.prismGuard?"paired D, D+6 and two distant references; back-cone sentinels in the angular interval":"doubling coarse depths then cheaper candidates within the post-pass time budget; no monotonicity assumption")+",\"local_theta_growth\":"+(e.go?"false":"true")
         +",\"scope\":\"finite reference agreement; final checks remain a separate explicit policy\"}");
     const bool savedControls=e.controls;e.controls=false;
     std::map<int,DepthCandidateReview> reviews;DepthCandidateReview chosen;chosen.depth=e.depthStart;int smallestPass=e.depthMaximum+1;bool referenceFailed=false;double failedReferenceUpper=0;
@@ -178,7 +227,7 @@ bool SelectAutomaticDepth(Engine& e){
         // retracing a narrower subset of an already saved Sobol block.
         if(!e.go)e.WarmCache();
         if(!e.go&&e.depthSharing){e.target=e.AnchorDepth();e.VerifyDepthSharing(x);}
-        for(int depth:DS::Candidates(searchStart,e.depthMaximum)){
+        for(int depth:order){
             if(referenceFailed)break;
             if(depth>smallestPass || (e.capNonconvexDepth && depth==e.AnchorDepth() && !reviews.empty()))continue;
             if(!search.AllowStep(Seconds(),depth,e.depthPilot))break;
@@ -188,7 +237,7 @@ bool SelectAutomaticDepth(Engine& e){
             // Only unresolved candidates need larger pilots; confirmed failures
             // stay rejected. Review replays cached prefixes before extending the
             // remaining angles, including after an interrupted controller.
-            for(int depth:DS::Candidates(searchStart,e.depthMaximum)){
+            for(int depth:order){
                 const auto old=reviews.find(depth);if(old==reviews.end()||old->second.rejected||old->second.referenceFailed||old->second.count>=limit)continue;
                 if(depth>smallestPass || (e.capNonconvexDepth && depth==e.AnchorDepth() && !reviews.empty()))continue;
                 if(!search.AllowStep(Seconds(),depth,e.depthPilot))break;
@@ -202,19 +251,22 @@ bool SelectAutomaticDepth(Engine& e){
     if(referenceFailed)chosen.passed=false;
     e.depthFallback=!chosen.passed;
     const int selected=DS::ProductionDepth(chosen.passed,chosen.depth,e.depthMaximum);
-    SaveSelectedDepth(e,selected);
+    const bool blocked=e.prismGuard&&e.depthFallback;
+    if(!blocked) SaveSelectedDepth(e,selected);
     std::ostringstream decisions;decisions<<"depth,passed,depth_insufficient,reference_failed,max_count_per_seed,residual_upper95,reference_upper95,forecast_worker_seconds,selected\n";
     for(const auto& item:reviews){const auto& r=item.second;decisions<<r.depth<<','<<r.passed<<','<<r.rejected<<','<<r.referenceFailed<<','<<r.count<<','<<Number(r.residual.upper)<<','<<Number(r.referenceResidual.upper)<<','
-        <<(DS::FiniteBound(r.forecast)?Number(r.forecast):"")<<','<<(r.depth==selected)<<'\n';}
+        <<(DS::FiniteBound(r.forecast)?Number(r.forecast):"")<<','<<(!blocked&&r.depth==selected)<<'\n';}
     Atomic(e.root+"/depth_candidates.csv",decisions.str());
     const std::string chosenSnapshot=e.root+"/depth_pilot_snapshots/n"+Number(chosen.depth)+"_reference"+Number(e.AnchorDepth())+"_N"+Number(chosen.count);
-    const std::string report="{\"policy\":"+Quoted(DS::Policy())+",\"automatic\":true,\"target_depth\":"+Number(selected)
-        +",\"fallback_maximum\":"+(e.depthFallback?"true":"false")+",\"pilot_candidate_depth\":"+Number(chosen.depth)+e.DepthAccuracyFields()
+    if(e.prismGuard) Atomic(e.root+"/prism_depth_guard.csv",Read(chosenSnapshot+"/six_order_guard.csv"));
+    const std::string report="{\"policy\":"+Quoted(e.DepthPolicy())+",\"automatic\":true,\"target_depth\":"+(blocked?"null":Number(selected))
+        +",\"production_blocked\":"+(blocked?"true":"false")
+        +",\"fallback_maximum\":"+((e.depthFallback&&!blocked)?"true":"false")+",\"pilot_candidate_depth\":"+Number(chosen.depth)+e.DepthAccuracyFields()
         +",\"start\":"+Number(e.depthStart)+",\"maximum\":"+Number(e.depthMaximum)+",\"pilot_passed\":"+(chosen.passed?"true":"false")
         +",\"count_per_seed\":"+Number(chosen.count)+",\"count_scope\":\"maximum of local paired pilots\",\"residual_upper95\":"+Number(chosen.residual.upper)
         +",\"budget\":"+Number(e.depthBudget)+",\"reference_depth\":"+Number(e.ReferenceDepth())+",\"comparison_depth\":"+Number(e.AnchorDepth())
         +",\"reference_upper95\":"+Number(chosen.referenceResidual.upper)+",\"reference_budget\":"+Number(e.depthBudget)
-        +",\"reference_failed\":"+(referenceFailed?"true":"false")+",\"failed_reference_upper95\":"+Number(failedReferenceUpper)+",\"selection\":"+Quoted(e.depthFallback?"requested maximum; pilot did not pass":"lowest forecast cost among tested passing candidates")
+        +",\"reference_failed\":"+(referenceFailed?"true":"false")+",\"failed_reference_upper95\":"+Number(failedReferenceUpper)+",\"selection\":"+Quoted(blocked?"unresolved six-order or far-depth comparison; no production depth selected":e.depthFallback?"requested maximum; pilot did not pass":"lowest forecast cost among tested passing candidates")
         +",\"post_pass_search_limit_seconds\":"+Number(search.LimitSeconds())
         +",\"post_pass_search_elapsed_seconds\":"+Number(search.firstPassAt<0?0:Seconds()-search.firstPassAt)
         +",\"post_pass_search_budget_stopped\":"+(search.skippedDepth?"true":"false")
@@ -227,8 +279,13 @@ bool SelectAutomaticDepth(Engine& e){
     e.Record(e.root+"/intermediate_current.json","{\"converged\":false,\"phase\":\"depth_selection\",\"candidate\":"+Number(chosen.depth)
         +",\"snapshot_folder\":"+Quoted(chosenSnapshot)+",\"matrix\":"+Quoted(chosenSnapshot+"/mueller_evaluated.dat")
         +",\"accuracy_and_parameters\":"+Quoted(chosenSnapshot+"/parameters_accuracy.csv")+",\"paired_depth_residual95\":"+Number(chosen.residual.upper)+"}");
-    Atomic(receipt,e.signature+" "+DS::Policy()+" "+Number(selected)+" "+Hash(Read(e.root+"/depth_selection.json"))+"\n");
+    if(!blocked) Atomic(receipt,e.signature+" "+e.DepthPolicy()+" "+Number(selected)+" "+Hash(Read(e.root+"/depth_selection.json"))+"\n");
     if(e.depthFallback){
+        if(e.prismGuard){
+            e.Log("depth_selection_unresolved",report);
+            e.State("depth_selection_unresolved",0,{chosen.count},x.size(),0,0,0);
+            return false;
+        }
         e.Log("depth_selection_fallback",report);
         e.State("depth_selection_fallback_maximum",0,{chosen.count},x.size(),0,0,0);
     }
