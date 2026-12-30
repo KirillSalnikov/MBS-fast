@@ -143,7 +143,7 @@ struct Report {
          <<",\"depth_accuracy_scope\":\"paired n to n+2 at every direct angle\",\"depth_budget\":"<<o.depthBudget()
          <<",\"estimated_depth95\":"<<std::max(paired,depthError)<<",\"phi\":"<<o.phi<<",\"phi_scope\":\"randomized conditional azimuth\""
          <<",\"selected_cutoff\":\"paired staged, final trace tau "<<o.tau<<"\",\"cutoff_budget\":0"
-         <<",\"mirror_gamma\":true,\"rotation_beta\":2,\"rotation_gamma\":6,\"sampling\":\"prism extended\",\"pair_bins\":"<<o.bins
+         <<",\"mirror_gamma\":true,\"rotation_beta\":2,\"rotation_gamma\":6,\"sampling\":"<<quote(o.b>=175.?"prism extended + cone 175-180":"prism extended")<<",\"pair_bins\":"<<o.bins
          <<",\"final_checks\":"<<yes(o.finalChecks)<<",\"independent_final_validation\":false"
          <<",\"epsilon\":"<<o.epsilon<<",\"statistical_budget\":"<<o.statBudget()<<",\"interpolation_budget\":0,\"fixed_reserve\":"<<o.reserve()
          <<",\"error_budget_policy\":\"direct-plus-depth-reserve-v1\",\"combined_error95\":"<<total

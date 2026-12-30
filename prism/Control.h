@@ -20,7 +20,7 @@
 #endif
 namespace mbsprism {
 namespace fs=std::filesystem;
-constexpr char femRevision[]="12c85dc6943d70da590f9177b5d6ea7bdbdfb476";
+constexpr char femRevision[]="ffbc03e4f4fdc89fae5bc7d5e0764cee18d113b1";
 constexpr char solver[]="MBS-fast / FEM projected pairs";
 constexpr char scheme[]="fem-prism-direct-1";
 constexpr double pi=3.1415926535897932384626433832795;

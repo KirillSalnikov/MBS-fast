@@ -32,7 +32,7 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
         "--particle","1",number(m.H),number(m.D),"--ri",number(m.re),"0",
         "--wavelength-um",number(m.lambda),"--trace-cutoff-jones",number(m.tau),
         "--depth",number(m.depth),"--precision",m.mixed?"mixed":"double",
-        "--sampling","prism","--phi-points",number(m.phi),"--seed",number(m.seed),
+        "--sampling",theta.back()>=175.?"cone":"prism","--phi-points",number(m.phi),"--seed",number(m.seed),
         "--fullauto","--allocation","individual","--lattice","extended",
         "--rtol",number(m.target),"--max-orientations",number(m.cap),"--fast",
         "--low-depth",number(m.low),"--mid-depth",number(m.middle),
@@ -41,7 +41,7 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     std::vector<char*> argv;
     for (auto& f: flags) argv.push_back(f.data());
     eik::Config c(int(flags.size()),argv.data());
-    if (!c.prismFocus || !c.three || !c.wholeCaps || !c.projected || c.automatic ||
+    if (!c.prismFocus || c.coneFocus!=(theta.back()>=175.) || !c.three || !c.wholeCaps || !c.projected || c.automatic ||
         c.minFlux || c.minAperture || !c.domain.mirror || c.sizes.size()!=1)
         throw std::runtime_error("unexpected FEM sampling policy");
     c.theta=theta;
