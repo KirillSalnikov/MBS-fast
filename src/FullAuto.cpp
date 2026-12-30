@@ -8,6 +8,7 @@
 #include <exception>
 #include "FullAuto.h"
 #include "FullAutoPhiCost.h"
+#include "FullAutoPrismControls.h"
 #include "math/HollowHaar.h"
 #include "AnalyticFacetAverage.h"
 #include "TraceCachePolicy.h"
@@ -1826,6 +1827,8 @@ struct Engine {
             base.push_back("--"+spec.canonical);for(unsigned i=0;i<args.GetArgNumber(spec.key);++i)base.push_back(args.GetStringValue(spec.key,i));}
         if(args.IsCatched("prism_azimuth"))
             fingerprint<<"prism_azimuth=v2:axial-quantiles:mirror-haar\n";
+        if(PrismForwardControls())
+            fingerprint<<"prism_forward_controls=v1:identity:25-45\n";
         if(args.IsCatched("prism_backscatter"))
             fingerprint<<"prism_incidence=v1:side-normal-sobol:12-20:6deg\n";
         if(!config.hollowFocus.empty()){
@@ -1952,6 +1955,7 @@ struct Engine {
             <<",\"execution_budget\":"<<((resourcePolicy=="auto"||config.useGpu)?eps/1024:0)<<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<DispatchHostField()<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
             <<",\"rotation_beta_factor\":"<<rotationBeta<<",\"rotation_gamma_factor\":"<<rotationGamma<<",\"rotation_budget\":"<<((rotationBeta>1||rotationGamma>1)?eps/256:0)
             <<(args.IsCatched("prism_azimuth")?",\"prism_azimuth\":\"axial-pairs-v2\"":"")
+            <<((controls&&PrismForwardControls())?",\"prism_forward_controls\":\"identity-25-45-v1\"":"")
             <<(args.IsCatched("prism_backscatter")?
                ",\"prism_incidence\":{\"version\":1,\"rule\":\"side-normal-sobol\",\"inner_kD_delta\":12,\"outer_kD_delta\":20,\"cap_deg\":6}":"")
             <<(config.hollowFocus.empty() ? "" : ",\"hollow_sampling_rule\":" +
@@ -3256,6 +3260,10 @@ struct Engine {
             +",\"decision\":"+Quoted(mirror?(!symmetryChecks?"user-supplied mirror":pairedMirrorAudit?"paired mirror verified":"body XZ mirror verified"):mirrorPolicy=="off"?"explicit mirror off":"full gamma after mirror rejection")+"}\n");
         return true;
     }
+    bool PrismForwardControls()const{
+        return polarControls && args.IsCatched("prism_azimuth") && !theta.empty()
+            && theta.front()<FullAutoPrismControls::transitionEnd;
+    }
     std::array<Mueller,2> Polar(double angle)const{
         std::array<Mueller,2> result{};if(polarWeights.empty())return result;
         size_t k=std::upper_bound(weightTheta.begin(),weightTheta.end(),angle)-weightTheta.begin();k=k?k-1:0;k=std::min(k,weightTheta.size()-2);
@@ -3630,6 +3638,26 @@ struct Engine {
                     if(accept||useDefault){++accepted[element];const auto chosen=accept?b:std::array<double,2>{{1.,1.}};
                         if(!element)fitted[r]=chosen;else for(int c=0;c<2;++c)fittedPolar[r][c][element]=chosen[c];}
                     for(int seed=0;seed<8;++seed)adjusted[seed][r][element]=accept?prop[seed]:(useDefault?def[seed]:rawValues[seed]);
+                }
+            }
+            // Score the actual coupled correction before selecting phi. The
+            // production and interpolation paths both consume fittedPolar.
+            if(controls&&PrismForwardControls()){
+                for(size_t r=0;r<x.size();++r){
+                    const double w=FullAutoPrismControls::ForwardWeight(x[r]);
+                    if(w==0.)continue;
+                    for(int j=1;j<16;++j){
+                        auto& b=fittedPolar[r];
+                        for(int c=0;c<2;++c)b[c][j]=FullAutoPrismControls::Blend(b[c][j],fitted[r][c],w,j);
+                        for(size_t seed=0;seed<valid.size();++seed){
+                            const auto& c=valid[seed].controls[r];
+                            adjusted[seed][r][j]=valid[seed].matrix[r][j]+b[0][j]*(c[1]-c[3])+b[1][j]*(c[2]-c[4]);
+                        }
+                    }
+                }
+                for(int j=1;j<16;++j){
+                    accepted[j]=0;
+                    for(const auto& b:fittedPolar)if(b[0][j]!=0.||b[1][j]!=0.)++accepted[j];
                 }
             }
             if(screenMean&&controls&&controlPolicy=="auto"&&!PilotControlBudget(valid,x,fitted,fittedPolar,"phi_validation")){
