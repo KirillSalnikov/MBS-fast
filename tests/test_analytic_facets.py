@@ -37,12 +37,10 @@ def R(mu,index):
     return .5*(abs((mu-g)/(mu+g))**2+abs((index*index*mu-g)/(index*index*mu+g))**2)
 
 def native_R(mu,index):
-    # MBS preserves a real refracted-ray direction even for complex index,
-    # then uses n*cosB in its external Jones coefficients. This convention
-    # differs slightly from the ideal complex sqrt Fresnel law used by C.
-    sine2=1-mu*mu;delta=(index*index).real-sine2
-    q=.5*(delta+math.hypot(delta,2*index.real*index.imag))
-    cosB=math.sqrt(q/(sine2+q))
+    # The transmitted ray propagates along a real phase normal, but the
+    # exterior Jones amplitudes use complex Snell refraction (94fce863).
+    # Evaluate Snell's law independently of the solver's normal wavevector.
+    cosB=np.sqrt(1-(1-mu*mu)/(index*index)+0j)
     return .5*(abs((mu-index*cosB)/(mu+index*cosB))**2+abs((index*mu-cosB)/(index*mu+cosB))**2)
 
 def direct_mean(p,index,theta,nmu=256,nphi=1024):

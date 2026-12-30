@@ -1,5 +1,5 @@
 #pragma once
-#include "PrismAzimuth.h"
+#include "../math/PrismAzimuth.h"
 #include "AnalyticFacetAverage.h"
 #include "AnalyticAzimuthGaussian.h"
 #include <array>

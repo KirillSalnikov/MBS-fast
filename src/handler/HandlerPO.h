@@ -4,7 +4,7 @@
 #include "BeamCache.h"
 #include "CutoffStatistics.h"
 #include "FftStatistics.h"
-#include "PrismAzimuth.h"
+#include "../math/PrismAzimuth.h"
 #include <memory>
 #include <utility>
 #include <vector>
