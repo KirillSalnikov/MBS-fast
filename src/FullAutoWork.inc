@@ -1109,7 +1109,7 @@ public:
                     const Job& j=*item.second;exact=exact||(!j.assembled&&j.pairedDepth==r.pairedDepth&&j.inputAngles==missing&&e.SameSampling(j,r.count,seed,r.depth,r.offset));}
                 if(!exact){
                     const bool corrected=e.balancedCorrection&&r.count>=e.CutoffBlockMinimum()&&r.depth>=6
-                        &&(e.phiCutoffPilot||std::find(e.seeds.begin(),e.seeds.end(),seed)!=e.seeds.end());
+                        &&(e.DeepHollow()||e.phiCutoffPilot||std::find(e.seeds.begin(),e.seeds.end(),seed)!=e.seeds.end());
                     if(corrected)CorrectedCost(result,r.count,r.depth,r.pairedDepth,missing.size(),r.offset,result.childQuote?&missing:nullptr);
                     else NativeCost(result,r.count,r.depth,r.pairedDepth,missing.size(),0,r.offset);
                 }

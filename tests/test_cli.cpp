@@ -1096,6 +1096,13 @@ int main()
     ExpectFailureForBuild("hollow profile needs verified symmetry",noChecks,true,true,"coherent CUDA");
     auto otherBody=focused;otherBody[5]="1";otherBody.erase(otherBody.begin()+8);
     ExpectFailureForBuild("focused sampling requires a hollow column",otherBody,true,true,"type 10");
+    auto deep=focused;
+    for(const char* limit:{"9","12","24","30"}){
+        deep[15]=limit;
+        ExpectSuccessForBuild("focused deep hollow fullauto",deep,true,true);
+    }
+    deep[15]="31";
+    ExpectFailureForBuild("hollow depth cannot overflow the trace history",deep,true,true,"limit of 30");
     auto wrongDepth=focused;wrongDepth[15]="6";
     ExpectFailureForBuild("focused sampling requires a fixed depth",wrongDepth,true,true,"reflections 8");
     auto otherBackend=focused;otherBackend[3]="cpu";

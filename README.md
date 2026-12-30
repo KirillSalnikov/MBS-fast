@@ -63,7 +63,7 @@ gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
 ```
 
 For **hollow hexagonal columns** (type 10), opt into the coherent CUDA
-profile with `--fullauto-hollow` and `--max-reflections 8`. This example uses
+profile with `--fullauto-hollow` and a fixed depth from 8 to 30. This example uses
 the material-volume radius, a cavity depth of 0.4 times the height at each
 end and a 4% pointwise sampling target on all 181 requested angles.
 
@@ -81,8 +81,11 @@ FullAuto chooses the azimuth rule unless you set `--phi-points`.
 With `--fullauto-hollow`, `--fullauto-hollow-rule auto` uses a shifted
 3D lattice for a fixed 16 or 64 azimuths and an Owen-scrambled Sobol net
 otherwise. Select `lattice` or `sobol` explicitly to compare them.
-The profile keeps the depth-8 target, fits a nonuniform sampling density
-on an independent pilot and compensates beam pruning on matched orientations.
+For a deeper trace, set `--max-reflections 24`, choose a fresh output folder
+and keep automatic cutoffs. The profile uses an independent sampling pilot.
+For depths 9 through 30 it estimates the change from depth 4 using a relative
+Jones norm threshold, then evaluates a matched unpruned correction at the
+requested depth. A fixed depth needs a separate depth-convergence check.
 The [hollow-column guide](docs/FULLAUTO_HOLLOW_RU.md) covers the estimator,
 GPU cache, checks and limitations. The baseline command remains available
 by omitting `--fullauto-hollow`.
@@ -124,6 +127,14 @@ gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 40 --output results/T40
 gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 20 --particle 2 1.3 1 \
   --ri 1.3116 0.025 --abs-points all --output results/bullet20
 ```
+
+**Deep internal paths.** To reduce the number of traced paths, try
+`--tmatrix --depth 24 --diffraction surface-strict --trace-cutoff-jones 1e-7`
+for type 1 or 10. This experimental threshold applies to the relative
+squared Jones norm during tracing. The default is zero. Compare against
+a smaller threshold or an uncut run at identical orders and angles.
+Use a fresh output directory for each setting. See the
+[depth and threshold checks](experiments/po_tmatrix/README.md#deep-paths).
 
 **Hybrid CUDA T-matrix.** The default `--ray-model auto` uses full physical
 optics (PO) for the shadow and the strongest beams of the reference SciIce

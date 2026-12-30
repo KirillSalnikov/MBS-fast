@@ -12,6 +12,21 @@ int main(int argc,const char* argv[]){
             FullAuto::Require(FullAuto::FileHash(path)!=digest,"same-size mutation with restored mtime escaped validation");
             std::remove(path.c_str());std::cout<<"{\"uncached_seconds\":"<<cold<<",\"cached_seconds\":"<<cached<<",\"mutation_rejected\":true}\n";return 0;
         }
+        if(argc==2&&std::string(argv[1])=="--test-deep-hollow-profiles"){
+            ArgPP args;RunConfig config;config.useGpu=true;config.hollowFocus="probe";
+            FullAuto::Engine e(args,config);
+            e.coherent=true;e.depthSharing=false;e.target=24;e.eps=.01;
+            const std::vector<int> depths={4,24};
+            FullAuto::Require(e.EstimatorDepths()==depths && e.DeepHollow() &&
+                              e.CorrectionSamples(2048)==4 && e.CutoffBaseProfile()=="jones-1e-7",
+                              "invalid deep hollow auto profile");
+            e.cutoffUpgrade=true;
+            FullAuto::Require(e.EstimatorDepths()==depths && !e.DeepHollow() &&
+                              e.CorrectionSamples(2048)==256 && e.CutoffBaseProfile()=="fast" &&
+                              e.CutoffEstimator()=="staged_fast_balanced_off",
+                              "staged upgrade changed allocation or retained Jones child policy");
+            std::cout<<"PASS deep hollow allocation and staged resume profiles\n";return 0;
+        }
         if(argc==3&&std::string(argv[1])=="--test-depth-promotion"){
             ArgPP args;RunConfig config;FullAuto::Engine e(args,config);
             e.root=argv[2];e.signature="test_physics_checkpoint";e.autoDepth=true;e.target=6;e.depthStart=6;e.depthMaximum=18;e.depthBudget=.0025;

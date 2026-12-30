@@ -5,9 +5,24 @@
 #include "HandlerPO.h"
 #include "Hexagonal.h"
 #include <cstdlib>
+#include <stdexcept>
 #include <cstring>
 
 namespace po_particle {
+// An optional leading worker argument is deliberately outside the legacy
+// numeric protocol. Old workers must fail closed instead of silently tracing
+// the whole tree under a pruned cache key.
+inline double takeTraceJones(int &argc, char **&argv) {
+    if (argc < 2 || std::strcmp(argv[1], "--trace-cutoff-jones")) return 0.;
+    char *end = nullptr;
+    double v = argc < 3 ? 0. : std::strtod(argv[2], &end);
+    if (!end || *end || !(v > 0. && v < 1.))
+        throw std::invalid_argument("worker trace Jones threshold must be in (0,1)");
+    argc -= 2;
+    argv += 2;
+    return v;
+}
+
 // The legacy protocol ends after the optional beam threshold at argv[first].
 // Extended requests add --optics kappa samples followed by native geometry flags.
 inline bool valid(int argc, char** argv, int first) {

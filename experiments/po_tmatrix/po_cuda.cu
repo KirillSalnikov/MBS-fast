@@ -215,6 +215,7 @@ struct Worker {
 };
 } // namespace
 int main(int argc, char **argv) try {
+    const double traceJones = po_particle::takeTraceJones(argc, argv);
     using coherent_go::Profile;
     double po_power = -1.;
     if (argc > 2 && !std::strcmp(argv[1], "--po-power")) {
@@ -278,6 +279,10 @@ int main(int argc, char **argv) try {
     const int threads = std::min(max_batch, omp_get_max_threads());
     for (int i = 0; i < threads; ++i)
         workers.emplace_back(new Worker(argc, argv, wave, depth, paired, strict));
+    if (traceJones && paired) throw std::invalid_argument("Paired paths require an uncut trace");
+    if (traceJones)
+        for (auto &worker : workers)
+            worker->tracer.m_scattering->m_traceCutoffJRel = traceJones;
     if (argc >= 10)
         for (auto &worker : workers)
             worker->handler.m_beamCutoffImportanceRel = atof(argv[9]);

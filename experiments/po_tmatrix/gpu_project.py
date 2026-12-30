@@ -78,7 +78,7 @@ class CudaSource:
                 raise ValueError("use strict surface with type 1 or 10")
             cmd.insert(1, "--surface-strict")
         if paired:
-            if not ipc or beam_importance or shape.kind not in (1, 10) or shape.kappa or index < 1 or not 1 <= depth <= 30:
+            if not ipc or beam_importance or shape.trace_jones or shape.kind not in (1, 10) or shape.kappa or index < 1 or not 1 <= depth <= 30:
                 raise ValueError("CUDA surface pairs require IPC, real n>=1, type 1 or 10, depth 1..30 and no cutoff")
             cmd.insert(1, "--surface-paired")
         shape.extend(cmd, ka, beam_importance)

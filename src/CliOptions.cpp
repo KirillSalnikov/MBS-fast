@@ -301,7 +301,7 @@ const std::vector<CliOptionSpec> &GetCliOptionSpecs()
         {"fullauto_cutoff_upgrade", "fullauto-cutoff-upgrade", 1, "staged", "Orientation",
          "Certified resume only: retain completed auto-policy unpruned-target blocks and use staged correction for missing blocks. Requires fullauto-resume-compatible."},
         {"fullauto_hollow", "fullauto-hollow", 0, "", "Orientation",
-         "CUDA PO, coherent type 10 at depth 8: fit a weighted Haar proposal on an independent backward pilot. Automatic cutoffs use paired unpruned corrections. Keeps the usual angular and statistical checks."},
+         "Coherent CUDA PO on type 10 with 8 to 30 reflections. Fit the Haar proposal on an independent backward pilot. At depth 9 or higher auto uses a Jones cutoff with a matched unpruned correction. The tolerance applies at the selected depth."},
         {"fullauto_hollow_rule", "fullauto-hollow-rule", 1, "MODE", "Orientation",
          "With --fullauto-hollow choose auto, lattice (nested randomly shifted rank-one rule), or sobol (Owen net). Auto uses lattice for fixed 16 or 64 azimuths and Sobol otherwise."},
         {"haar_focus", "haar-focus", 1, "RECIPE", "Orientation",

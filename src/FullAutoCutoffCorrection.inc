@@ -7,7 +7,8 @@ struct CutoffSampleCounts {
 
 // Included inside Engine. A fixed control-variate estimator for beam pruning:
 // C_N + (O_m - C_m), m=CorrectionSamples(N), on the SAME scramble and
-// prefix offset. The hollow profile uses m=max(16,N/8) and a fixed
+// prefix offset. Deep hollow uses m=max(2,N/512) and a Jones cutoff.
+// The depth-8 hollow profile uses m=max(16,N/8) and a fixed
 // importance cutoff. Ordinary balanced/fast profiles use max(64,N/8).
 // Its expectation is the unpruned target. Never select m from these samples.
 // Each combined scramble remains one observation in all16/Fieller statistics.
@@ -18,7 +19,7 @@ std::string CutoffChildIdentity(const Job& parent,int count,int depth,int paired
 std::string CutoffPrefixRecipePath(const Job& parent)const{return parent.folder+(StagedCutoff()?"/cutoff_staged_prefix_recipe.txt":"/cutoff_prefix_recipe.txt");}
 bool CorrectCutoffJob(const Job& j)const{
     return balancedCorrection&&j.count>=CutoffBlockMinimum()&&j.depth>=6&&!j.paired
-        &&(phiCutoffPilot||std::find(seeds.begin(),seeds.end(),j.seed)!=seeds.end())
+        &&(DeepHollow()||phiCutoffPilot||std::find(seeds.begin(),seeds.end(),j.seed)!=seeds.end())
         &&j.executionHash==ExecutionHash();
 }
 std::vector<std::string> CutoffChildCommand(const std::vector<std::string>& original,int n,int depth,int pairedDepth,bool balanced,const std::string& output){
@@ -32,9 +33,12 @@ std::vector<std::string> CutoffChildCommand(const std::vector<std::string>& orig
         if(HollowCorrection()){
             const std::string threshold=HollowThreshold();
             set("--beam-cutoff","0");set("--trace-cutoff","0");
-            set("--beam-area-ratio","1e10");
-            set("--beam-cutoff-importance",threshold);
-            set("--trace-cutoff-importance",threshold);
+            // Clipping the same path in a different facet order can split it
+            // into a different number of fragments. The Jones norm belongs
+            // to the optical path and does not change with that partition.
+            set("--beam-area-ratio",DeepHollow()?"1e30":"1e10");
+            set(DeepHollow()?"--beam-cutoff-jones":"--beam-cutoff-importance",threshold);
+            set(DeepHollow()?"--trace-cutoff-jones":"--trace-cutoff-importance",threshold);
         }else set("--cutoff-profile",CutoffBaseProfile());}
     set("--output",output);return c;
 }
@@ -429,6 +433,7 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         // Unrelated incomplete ordinary children must not change that identity.
         if(recipe.embeddedPrefix)pairedBalanced=j.pairedDepth!=0;
         const bool saveHalf=HollowCorrection() && !recipe.embeddedPrefix && SaveLevelHalf(j,commands[i],true);
+        const int residualPrefix=saveHalf && CorrectionSamples(j.count/2)<m ? m/2 : 0;
         recipe.children.push_back(add(j,commands[i],j.count,j.depth,pairedBalanced?j.pairedDepth:0,true,
                                       recipe.embeddedPrefix?m:(saveHalf?j.count/2:0)));
         const bool needBalanced=recipe.staged&&!recipe.equalBalancedTerms;
@@ -439,12 +444,12 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
                 profile.empty()?-1:plannedPrefixOrientations.at(profile));
         }
         recipe.children.push_back(add(j,commands[i],m,j.depth,j.pairedDepth,needBalanced,
-                                      recipe.balancedPrefix?k:(saveHalf?m/2:0),needBalanced?"balanced":""));
+                                      recipe.balancedPrefix?k:residualPrefix,needBalanced?"balanced":""));
         if(recipe.embeddedPrefix){
             // The view becomes ready only after its native source has a durable
             // completion marker. It consumes no worker slot.
             recipe.children.push_back(native.size());Job view=j;view.count=m;native.push_back(view);nativeCommands.emplace_back();
-        }else recipe.children.push_back(add(j,commands[i],m,j.depth,pairedBalanced?j.pairedDepth:0,true,saveHalf?m/2:0));
+        }else recipe.children.push_back(add(j,commands[i],m,j.depth,pairedBalanced?j.pairedDepth:0,true,residualPrefix));
         if(needBalanced){
             recipe.children.push_back(add(j,commands[i],k,j.depth,j.pairedDepth,false,0));
             if(recipe.balancedPrefix){

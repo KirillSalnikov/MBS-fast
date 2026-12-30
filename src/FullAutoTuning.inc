@@ -10,7 +10,15 @@ mutable bool executionRecipePhiPilot=false,executionRecipeDispatchPipeline=false
 mutable std::vector<std::string> executionRecipeGpus,executionRecipeBase;
 mutable std::string executionRecipeAnglePilot,executionRecipeHash,executionRecipeCutoffBase;
 bool StagedCutoff()const{return cutoffPolicy=="staged"||cutoffPolicy=="staged-trace"||cutoffUpgrade;}
+bool DeepHollowLevels() const {
+    return target>8 && !config.hollowFocus.empty() && cutoffPolicy=="auto" &&
+        !depthSharing && config.useGpu && !go && coherent && !UsesIntegratedPhi(args);
+}
+// A compatible checkpoint upgrade keeps the old two-level allocation,
+// but its new children must use native staged profiles and sample counts.
+bool DeepHollow()const{return DeepHollowLevels() && !StagedCutoff();}
 std::vector<int> EstimatorDepths()const{
+    if(DeepHollowLevels())return {4,target};
     // At a shared prefix, (D6-D4)+(D8-D6) is simply D8-D4. Use this
     // telescoping schedule from round zero so its variance and prefix
     // stability are measured on the actual two terms. D8 is unchanged.
@@ -22,19 +30,23 @@ std::vector<int> EstimatorDepths()const{
 }
 bool HollowCorrection()const{
     return !config.hollowFocus.empty() && cutoffPolicy=="auto"
-        && !StagedCutoff() && config.useGpu && !go && coherent && target==8
+        && !StagedCutoff() && config.useGpu && !go && coherent && (target==8 || DeepHollow())
         && args.IsCatched("p") && args.GetIntValue("p",0)==10 && !UsesIntegratedPhi(args)
         && !depthSharing;
 }
-const char* HollowThreshold()const{return eps<=.01?"1e-6":"1e-5";}
-int CutoffBlockMinimum()const{return HollowCorrection()?128:512;}
-int CorrectionMinimum()const{return HollowCorrection()?16:64;}
-int CorrectionSamples(int count)const{return std::max(CorrectionMinimum(),count/8);}
+const char* HollowThreshold()const{if(DeepHollow())return eps<=.01?"1e-7":"1e-6";return eps<=.01?"1e-6":"1e-5";}
+int CutoffBlockMinimum()const{return DeepHollow()?8:HollowCorrection()?128:512;}
+int CorrectionMinimum()const{return DeepHollow()?2:HollowCorrection()?16:64;}
+int CorrectionDivisor()const{return DeepHollow()?512:8;}
+double CorrectionFraction()const{return 1./CorrectionDivisor();}
+int CorrectionSamples(int count)const{return std::max(CorrectionMinimum(),count/CorrectionDivisor());}
 std::string CutoffEstimator()const{
+    if(DeepHollow())return CutoffBaseProfile()+"_paired_off_deep_m2_div512_v1";
     if(HollowCorrection())return CutoffBaseProfile()+"_paired_off_min16_v1";
     if(cutoffPolicy=="staged-trace")return "staged_fast_trace_balanced_off";
     return StagedCutoff()?"staged_fast_balanced_off":CutoffBaseProfile()+"_with_paired_off_correction";}
 std::string CutoffBaseProfile()const{
+    if(DeepHollow())return std::string("jones-")+HollowThreshold();
     if(HollowCorrection())return std::string("importance-")+HollowThreshold();
     if(cutoffPolicy=="staged-trace")return "fast-trace";
     return (cutoffPolicy=="fast"||StagedCutoff())?"fast":"balanced";}
@@ -221,7 +233,7 @@ void TuneRotations(const std::vector<double>& x){
     if(args.IsCatched("sym")){rotationBeta=args.GetIntValue("sym",0);rotationGamma=args.GetIntValue("sym",1);Record(root+"/rotation_verification.json","{\"explicit_override\":true}");return;}
     if(rotationPolicy=="off"){SetRotation(1,1);Record(root+"/rotation_verification.json","{\"enabled\":false,\"reason\":\"disabled\"}");return;}
     RemoveOption("--symmetry",2);base.push_back("--verified-rotation-symmetry");const unsigned probe=8101;
-    auto job=DirectStage(16,&probe,1,target,x,false);const std::string log=Read(job[0].folder+"/stdout.log"),marker="Verified body rotation factors: ";const auto pos=log.find(marker);
+    auto job=DirectStage(16,&probe,1,DeepHollow()?4:target,x,false);const std::string log=Read(job[0].folder+"/stdout.log"),marker="Verified body rotation factors: ";const auto pos=log.find(marker);
     Require(pos!=std::string::npos,"missing verified rotation factors");std::istringstream factors(log.substr(pos+marker.size()));int beta,gamma;Require(bool(factors>>beta>>gamma),"invalid rotation factors");SetRotation(beta,gamma);
     const unsigned seeds[8]={8101,8111,8117,8123,8147,8161,8167,8171};std::ostringstream report;report<<"{\"geometry_beta_factor\":"<<beta<<",\"geometry_gamma_factor\":"<<gamma<<",\"checks\":[";bool first=true;
     for(const char* axis:{"gamma","beta"})if((std::string(axis)=="gamma"?rotationGamma:rotationBeta)>1){double worst=0;
@@ -229,7 +241,7 @@ void TuneRotations(const std::vector<double>& x){
         // Cache the base traces across both axes. If the first axis fails,
         // SetRotation changes the physical recipe and invalidates that reuse.
         const int count=std::min(pilot,128);
-        const std::set<int> depths={std::max(1,target-4),target};
+        const std::set<int> depths={DeepHollow()?4:std::max(1,target-4),target};
         for(int depth:depths){
             const Samples reduced=Data(DirectStage(count,seeds,8,depth,x,false));
             base.push_back("--haar-rotation-audit");base.push_back(std::string(axis)+"-partner");
@@ -278,7 +290,7 @@ void TuneCutoffs(const std::vector<double>& input){
     // bias; uncertainty is measured from the complete eight combined replicas.
     tuneCutoffs=false;SetCutoff("off");cutoffError=0;
     balancedCorrection=!go;
-    Record(root+"/cutoff_calibration.json","{\"enabled\":true,\"selected\":"+Quoted(CutoffEstimator())+",\"physical_target\":\"off\",\"profile_search\":false,\"correction_fraction\":0.125,\"minimum_block\":"+Number(CutoffBlockMinimum())+",\"supported\":"+std::string(balancedCorrection?"true":"false")+"}");
+    Record(root+"/cutoff_calibration.json","{\"enabled\":true,\"selected\":"+Quoted(CutoffEstimator())+",\"physical_target\":\"off\",\"profile_search\":false,\"correction_fraction\":"+Number(CorrectionFraction())+",\"correction_minimum\":"+Number(CorrectionMinimum())+",\"minimum_block\":"+Number(CutoffBlockMinimum())+",\"supported\":"+std::string(balancedCorrection?"true":"false")+"}");
 }
 void TuneTracing(const std::vector<double>& x){
 #ifdef MBS_GPU_FP32

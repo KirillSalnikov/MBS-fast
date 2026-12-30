@@ -300,7 +300,7 @@ def run(root, opts, params, **kwargs):
 
 def parser(*, integrated=False):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    add_options(p)
+    add_options(p, allow_trace_cutoff=True)
     if integrated:
         p.prog = "mbs_po --tmatrix --stream"
         p.epilog = "CUDA only. Set --threads N for OpenMP tracing (OMP_NUM_THREADS or 8)."
