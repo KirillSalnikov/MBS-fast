@@ -83,7 +83,7 @@ bool Gather(Engine& e,const std::set<size_t>& ids,Rows& rows,
             row.samples[s]=p->matrix[r];
             if(e.controls){
                 if(!e.polarWeights.empty())e.CorrectPolarRow(*p,r,row.samples[s]);
-                row.analytic=std::max(row.analytic,WeightedControlRefinement(*p,r,e.ScalarWeights(x),e.Polar(x)));
+                row.analytic=std::max(row.analytic,WeightedControlRefinement(*p,r,e.ScalarWeights(x),e.Polar(x),e.PrismRowControls()));
             }
         }
     }

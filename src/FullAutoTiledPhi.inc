@@ -49,6 +49,7 @@ bool FillTiledPhi(std::map<int,std::vector<Job>>& table,const unsigned* seedSet,
             out.seed=seedSet[seedIndex];out.count=pilot;out.depth=depth;out.phi=rule;
             out.angles=x;out.inputAngles=x;out.matrix.assign(x.size(),Mueller{});out.hasControls=controls;
             if(controls)out.controls.assign(x.size(),std::array<double,5>{});
+            if(controls&&PrismRowControls())out.rowRefinement.assign(x.size(),0.);
         }
         for(int offset=0;offset<pilot;){
             const int length=std::min(tileSize,pilot-offset);
@@ -76,6 +77,8 @@ bool FillTiledPhi(std::map<int,std::vector<Job>>& table,const unsigned* seedSet,
                     Require(std::fabs(part.angles[row]-x[row])<1e-10,"azimuth tile theta differs");
                     for(size_t k=0;k<16;++k)out.matrix[row][k]+=weight*part.matrix[row][k];
                     if(controls)for(size_t k=0;k<5;++k)out.controls[row][k]+=weight*part.controls[row][k];
+                    FullAutoPrismControls::IncludeBound(out.rowRefinement,row,part.rowRefinement,
+                                                        part.controls.size(),row,part.controlRefinement);
                 }
                 out.seconds+=part.seconds;
                 out.controlSetup=std::max(out.controlSetup,part.controlSetup);

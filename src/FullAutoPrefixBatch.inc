@@ -61,10 +61,12 @@ std::unique_ptr<PreparedPrefix> TakePreparedPrefix(int n,const unsigned* seeds,s
     const size_t limit=128*1024*1024;const double began=Seconds();
     std::vector<std::unique_ptr<PreparedPrefix>> plans;std::set<std::string> selected;
     size_t estimate=preparedPrefixBytes;
+    const bool includeRows=controls&&PrismRowControls();
+    const size_t rowBytes=sizeof(Mueller)+sizeof(std::array<double,5>)+(includeRows?sizeof(double):0);
     auto add=[&](const std::vector<double>& angles){
         const auto key=PrefixBatchKey(n,depth,angles);
         if(selected.count(key)||preparedPrefixes.count(key))return;
-        const size_t cost=PrefixPlanEstimate(n,orientationBlock,ns,angles.size())+ns*angles.size()*(sizeof(Mueller)+sizeof(std::array<double,5>));
+        const size_t cost=PrefixPlanEstimate(n,orientationBlock,ns,angles.size())+ns*angles.size()*rowBytes;
         // Narrow stencils often occupy less than 1 MiB per prefix. The old
         // eight-prefix ceiling reread the same native blocks for every group
         // of eight even with almost the entire 128 MiB allowance unused.
@@ -75,6 +77,7 @@ std::unique_ptr<PreparedPrefix> TakePreparedPrefix(int n,const unsigned* seeds,s
         if(!wf.empty()){std::istringstream input(Read(wf));std::string header;std::getline(input,header);
             for(auto& b:p->coefficients){double angle;Require(bool(input>>angle>>b[0]>>b[1]),"invalid batched prefix weights");}}
         for(auto& j:p->values){j.matrix.assign(angles.size(),Mueller{});if(controls)j.controls.assign(angles.size(),std::array<double,5>{{0,0,0,0,0}});}
+        if(includeRows)for(auto& j:p->values)j.rowRefinement.assign(angles.size(),0.);
         plans.push_back(std::move(p));
     };
     add(x);for(const auto& p:prefixAssemblyPlans){const auto& r=p.work;
@@ -88,7 +91,7 @@ std::unique_ptr<PreparedPrefix> TakePreparedPrefix(int n,const unsigned* seeds,s
         if(verified.size()>4096)verified.clear();
         for(auto& p:plans)if(p){
             if(!AccumulateCachedPrefixBlock(count,offset,n,seeds,ns,depth,p->angles,p->weightHash,p->coefficients,p->values,unusedSources,verified,&p->references)){p.reset();continue;}
-            ++p->blocks;p->bytes=sizeof(PreparedPrefix)+ns*p->angles.size()*(sizeof(Mueller)+sizeof(std::array<double,5>));
+            ++p->blocks;p->bytes=sizeof(PreparedPrefix)+ns*p->angles.size()*rowBytes;
             for(const auto& source:p->references)p->bytes+=sizeof(source)+source.capacity()*sizeof(PrefixSource);
         }
         size_t used=preparedPrefixBytes;for(const auto& p:plans)if(p)used+=p->bytes;

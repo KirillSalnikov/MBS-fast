@@ -35,6 +35,8 @@ bool AccumulateCachedPrefixBlock(int count,int offset,int total,const unsigned* 
             if(controls){const auto& c=data->controls.at(index);const auto& b=coefficients[r];
                 if(!allExact)matrix[0]=c[0]+b[0]*(c[1]-c[3])+b[1]*(c[2]-c[4]);
                 for(size_t k=0;k<5;++k)destination.controls[r][k]+=fraction*c[k];
+                FullAutoPrismControls::IncludeBound(destination.rowRefinement,r,data->rowRefinement,
+                                                    data->controls.size(),index,data->controlRefinement);
                 refinement=std::max(refinement,data->controlRefinement);setup=data->controlSetup;
             }
             for(size_t k=0;k<16;++k)destination.matrix[r][k]+=fraction*matrix[k];

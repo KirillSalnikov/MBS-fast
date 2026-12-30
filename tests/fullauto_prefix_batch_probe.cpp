@@ -2,11 +2,19 @@
 #include "fullauto_lazy_restore_probe.cpp"
 #undef main
 int main(int argc,char** argv){try{
-    Require(argc==3,"OUTPUT BINARY");
+    const bool rows=argc==4&&std::string(argv[3])=="prism";
+    Require(argc==3||rows,"OUTPUT BINARY [prism]");
     for(bool controls:{false,true}){
-        ArgPP args;RunConfig config;Engine legacy(args,config),batch(args,config);
+        ArgPP args;
+        if(rows){
+            args.AddRule("prism_backscatter","prism-backscatter",0,true);
+            const char* words[]={"probe","--prism-backscatter"};
+            args.Parse(2,words);
+        }
+        RunConfig config;Engine legacy(args,config),batch(args,config);
         SetupMemory(legacy,std::string(argv[1])+"/legacy"+Number(controls),argv[2],controls);
         SetupMemory(batch,std::string(argv[1])+"/batch"+Number(controls),argv[2],controls);
+        if(rows)for(auto* e:{&legacy,&batch})e->base.push_back("--prism-backscatter");
         legacy.theta=batch.theta={0,5,10,15,170,175,180};legacy.orientationBlock=batch.orientationBlock=32;
         WriteGrid(legacy.root+"/requested_theta.csv",legacy.theta);WriteGrid(batch.root+"/requested_theta.csv",batch.theta);
         if(controls)for(auto* e:{&legacy,&batch}){e->weightTheta=e->theta;e->weights.resize(e->theta.size());
@@ -24,6 +32,8 @@ int main(int argc,char** argv){try{
         for(size_t k=0;k<grids.size();++k){const auto result=batch.PrefixStage(256,batch.seeds.data(),8,6,grids[k]);
             for(size_t s=0;s<8;++s){const auto& a=result[s];const auto& b=references[k][s];
                 Require(a.matrix==b.matrix&&a.controls==b.controls&&a.controlRefinement==b.controlRefinement&&a.controlSetup==b.controlSetup,"streamed prefix changed matrix or controls");
+                Require(a.rowRefinement==b.rowRefinement&&a.rowRefinement.size()==(rows&&controls?grids[k].size():0),
+                        "prefix lost or invented a per-angle bound");
                 Require(Read(a.folder+"/angular_sources.tsv")==Read(b.folder+"/angular_sources.tsv"),"streamed prefix changed selected source order");}
             if(k==0)Require(batch.preparedPrefixes.size()==3,"remaining prefixes were not streamed together");
         }
@@ -36,6 +46,7 @@ int main(int argc,char** argv){try{
         // prefix before it can replace the authoritative source selection.
         batch.SetPrefixAssemblyPlan(requests,batch.seeds.data());
         Engine fresh(args,config);SetupMemory(fresh,std::string(argv[1])+"/generation"+Number(controls),argv[2],controls);
+        if(rows)fresh.base.push_back("--prism-backscatter");
         fresh.orientationBlock=32;fresh.theta=legacy.theta;
         WriteGrid(fresh.root+"/requested_theta.csv",fresh.theta);
         for(const auto& item:legacy.cache)if(item.second.count==32)fresh.CacheJob(item.second);

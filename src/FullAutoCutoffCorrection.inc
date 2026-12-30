@@ -59,7 +59,7 @@ void WriteCutoffMatrix(Job& job,const std::vector<Job>& parts,const std::vector<
     // Keep the bound for each direction when all correction legs recorded it.
     // Older source summaries still supply the conservative packet maximum.
     std::vector<double> rowBounds;
-    if(job.hasControls&&productivePadding&&sharedMeans&&
+    if(job.hasControls&&(productivePadding||PrismRowControls())&&sharedMeans&&
             std::all_of(parts.begin(),parts.end(),[&](const Job& p){return p.rowRefinement.size()==x.size();})){
         rowBounds.assign(x.size(),0.);
         for(const auto& part:parts)for(size_t r=0;r<x.size();++r)rowBounds[r]+=part.rowRefinement[r];

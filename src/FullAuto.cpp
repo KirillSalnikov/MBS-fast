@@ -562,12 +562,14 @@ struct Job {
 // Production charges the maximum weighted facet/shadow refinement over all
 // Mueller elements. Use the same numerator when screening optional controls.
 double WeightedControlRefinement(const Job& job,size_t row,const std::array<double,2>& scalar,
-                                 const std::array<Mueller,2>& polar){
+                                 const std::array<Mueller,2>& polar,bool byAngle=false){
     const auto& c=job.controls.at(row);
+    const double relative=byAngle?FullAutoPrismControls::Refinement(job.controlRefinement,
+        job.rowRefinement,job.controls.size(),row):job.controlRefinement;
     double bound=0;
     for(int j=0;j<16;++j){
         const double wr=j?polar[0][j]:scalar[0],ws=j?polar[1][j]:scalar[1];
-        bound=std::max(bound,job.controlRefinement*(std::fabs(wr*c[1])+std::fabs(ws*c[2])));
+        bound=std::max(bound,relative*(std::fabs(wr*c[1])+std::fabs(ws*c[2])));
     }
     return bound;
 }
@@ -1829,6 +1831,8 @@ struct Engine {
             fingerprint<<"prism_azimuth=v2:axial-quantiles:mirror-haar\n";
         if(PrismForwardControls())
             fingerprint<<"prism_forward_controls=v1:identity:25-45\n";
+        if(PrismRowControls())
+            fingerprint<<"prism_control_budget=v1:validated-row-or-packet\n";
         if(args.IsCatched("prism_backscatter"))
             fingerprint<<"prism_incidence=v1:side-normal-sobol:12-20:6deg\n";
         if(!config.hollowFocus.empty()){
@@ -1956,6 +1960,7 @@ struct Engine {
             <<",\"rotation_beta_factor\":"<<rotationBeta<<",\"rotation_gamma_factor\":"<<rotationGamma<<",\"rotation_budget\":"<<((rotationBeta>1||rotationGamma>1)?eps/256:0)
             <<(args.IsCatched("prism_azimuth")?",\"prism_azimuth\":\"axial-pairs-v2\"":"")
             <<((controls&&PrismForwardControls())?",\"prism_forward_controls\":\"identity-25-45-v1\"":"")
+            <<((controls&&PrismRowControls())?",\"prism_control_budget\":\"validated-row-or-packet-v1\"":"")
             <<(args.IsCatched("prism_backscatter")?
                ",\"prism_incidence\":{\"version\":1,\"rule\":\"side-normal-sobol\",\"inner_kD_delta\":12,\"outer_kD_delta\":20,\"cap_deg\":6}":"")
             <<(config.hollowFocus.empty() ? "" : ",\"hollow_sampling_rule\":" +
@@ -2816,19 +2821,46 @@ struct Engine {
             PublishDerivedComplete(job,job.identity+" "+Number(job.seconds)+" "+FileHash(job.data)+" "+(controls?FileHash(job.summary):"none")+" "+Hash(sources)+"\n",outputFiles);}
         std::set<std::string> visited;ValidateStoredJob(job.folder,visited);job=Load(job);CacheJob(job);return job;
     }
+    // All derived angle and prefix summaries use one schema. A native
+    // row-bound column survives only if every contributing leg provided it.
+    static void WriteControlSummary(Job& j,const std::vector<double>& x,
+                                    const std::vector<std::array<double,2>>& coefficients){
+        Require(j.controls.size()==x.size() && coefficients.size()==x.size() &&
+                (j.rowRefinement.empty()||j.rowRefinement.size()==x.size()),"incomplete derived control summary");
+        std::ostringstream f;f<<"theta_deg\traw_M11\treflection_mean\tshadow_mean\tsampled_reflection\tsampled_shadow\tresidual_mean\thybrid_M11\trefinement\tsetup_seconds\treflection_weight\tshadow_weight";
+        if(!j.rowRefinement.empty()){
+            j.controlRefinement=*std::max_element(j.rowRefinement.begin(),j.rowRefinement.end());
+            f<<"\trow_refinement";
+        }
+        f<<'\n'<<std::setprecision(17);
+        for(size_t r=0;r<x.size();++r){const auto& c=j.controls[r];const auto& b=coefficients[r];f<<x[r];for(double v:c)f<<'\t'<<v;
+            f<<'\t'<<c[0]-b[0]*c[3]-b[1]*c[4]<<'\t'<<j.matrix[r][0]<<'\t'<<j.controlRefinement<<'\t'<<j.controlSetup<<'\t'<<b[0]<<'\t'<<b[1];
+            if(!j.rowRefinement.empty())f<<'\t'<<j.rowRefinement[r];
+            f<<'\n';
+        }
+        Atomic(j.summary,f.str());
+    }
     std::vector<Job> AssemblePairParts(const std::vector<std::vector<Job>>& parts,int n,const std::vector<double>& x,const std::string& tag){
         if(parts.size()==1)return parts[0];
         const size_t ns=parts[0].size();std::vector<Job> result(ns);const auto wf=WriteWeights(x);
         std::vector<std::array<double,2>> coefficients(x.size(),{{1,1}});if(!wf.empty()){std::istringstream input(Read(wf));std::string line;std::getline(input,line);for(auto& b:coefficients){double angle;input>>angle>>b[0]>>b[1];}}
         for(size_t s=0;s<ns;++s){Job job=parts[0][s];job.count=n;job.offset=0;job.pairedDepth=0;job.assembled=true;std::ostringstream dependencies,key;key<<signature<<tag<<n;
             job.matrix.assign(x.size(),Mueller{});job.controls.assign(controls?x.size():0,std::array<double,5>{});job.angles=x;job.seconds=0;
+            job.rowRefinement.clear();
+            if(controls&&PrismRowControls())job.rowRefinement.assign(x.size(),0.);
             for(const auto& group:parts){const auto& p=group[s];const double fraction=double(p.count)/n;key<<p.identity;dependencies<<p.folder<<'\t'<<FileHash(p.folder+"/complete.txt")<<'\n';job.seconds+=p.seconds;
-                for(size_t r=0;r<x.size();++r){for(int j=0;j<16;++j)job.matrix[r][j]+=fraction*p.matrix[r][j];if(controls)for(int j=0;j<5;++j)job.controls[r][j]+=fraction*p.controls[r][j];}}
+                job.controlRefinement=std::max(job.controlRefinement,p.controlRefinement);
+                for(size_t r=0;r<x.size();++r){
+                    for(int j=0;j<16;++j)job.matrix[r][j]+=fraction*p.matrix[r][j];
+                    if(controls)for(int j=0;j<5;++j)job.controls[r][j]+=fraction*p.controls[r][j];
+                    FullAutoPrismControls::IncludeBound(job.rowRefinement,r,p.rowRefinement,
+                                                        p.controls.size(),r,p.controlRefinement);
+                }
+            }
             job.identity=Hash(key.str());
             const auto existing=cache.find(job.identity);if(existing!=cache.end()){result[s]=Materialize(existing->second);continue;}
             job.folder=root+"/jobs/q"+job.identity;job.data=job.folder+"/result/result.dat";job.summary=job.folder+"/result/result_analytic_facets.tsv";Directory(job.folder+"/result");
-            if(!Exists(job.folder+"/complete.txt")){DerivedFileBatch outputFiles(job.folder,PrepareDerivedPublication(),false);WriteMatrix(job.data,x,job.matrix);if(controls){std::ostringstream summary;summary<<std::setprecision(17)<<"theta_deg\traw_M11\treflection_mean\tshadow_mean\tsampled_reflection\tsampled_shadow\tresidual_mean\thybrid_M11\trefinement\tsetup_seconds\treflection_weight\tshadow_weight\n";
-                    for(size_t r=0;r<x.size();++r){const auto& c=job.controls[r];const auto& b=coefficients[r];summary<<x[r];for(double v:c)summary<<'\t'<<v;summary<<'\t'<<c[0]-b[0]*c[3]-b[1]*c[4]<<'\t'<<job.matrix[r][0]<<'\t'<<job.controlRefinement<<'\t'<<job.controlSetup<<'\t'<<b[0]<<'\t'<<b[1]<<'\n';}Atomic(job.summary,summary.str());}
+            if(!Exists(job.folder+"/complete.txt")){DerivedFileBatch outputFiles(job.folder,PrepareDerivedPublication(),false);WriteMatrix(job.data,x,job.matrix);if(controls)WriteControlSummary(job,x,coefficients);
                 Atomic(job.folder+"/command.args",Replay(job,x));Atomic(job.folder+"/stdout.log","Exact paired orientation-prefix assembly.\nHard tree-limit hits: 0\nOrientations still incomplete: 0\n");Atomic(job.folder+"/angular_sources.tsv",dependencies.str());
                 PublishDerivedComplete(job,job.identity+" "+Number(job.seconds)+" "+FileHash(job.data)+" "+(controls?FileHash(job.summary):"none")+" "+Hash(dependencies.str())+"\n",outputFiles);}
             std::set<std::string> visited;ValidateStoredJob(job.folder,visited);job.matrix.clear();job.controls.clear();job.angles.clear();job=Load(job);CacheJob(job);result[s]=job;
@@ -3013,6 +3045,7 @@ struct Engine {
         // Combining by part_count/total_count preserves the full estimator,
         // including its analytic corrections and every Mueller entry.
         for(auto& j:result){j.matrix.assign(x.size(),Mueller{});if(controls)j.controls.assign(x.size(),std::array<double,5>{{0,0,0,0,0}});j.seconds=0;}
+        if(controls&&PrismRowControls())for(auto& j:result)j.rowRefinement.assign(x.size(),0.);
         std::vector<std::ostringstream> sources(ns);std::set<std::string> verified;
         std::vector<std::array<double,2>> coefficients(x.size(),{{1.,1.}});
         if(!wf.empty()){std::istringstream f(Read(wf));std::string header;std::getline(f,header);for(auto& b:coefficients){double theta;Require(bool(f>>theta>>b[0]>>b[1]),"incomplete prefix weights");}}
@@ -3021,6 +3054,7 @@ struct Engine {
         auto prepared=TakePreparedPrefix(n,seedSet,ns,depth,x);
         if(prepared){cachedBlocks=prepared->blocks;for(size_t s=0;s<ns;++s){
             auto& j=result[s];auto& p=prepared->values[s];j.matrix=std::move(p.matrix);j.controls=std::move(p.controls);
+            j.rowRefinement=std::move(p.rowRefinement);
             j.seconds=p.seconds;j.controlRefinement=p.controlRefinement;j.controlSetup=p.controlSetup;
         }savedOrientationBlocks+=ns*cachedBlocks;
             Record(root+"/orientation_progress.json","{\"completed_prefix\":"+Number(n)+",\"requested_prefix\":"+Number(n)+",\"depth\":"+Number(depth)
@@ -3032,6 +3066,8 @@ struct Engine {
             else{auto parts=Stage(count,seedSet,ns,depth,x,true,false,start);const double fraction=double(count)/n;
             for(size_t s=0;s<ns;++s){Job& j=result[s];const Job& p=parts[s];
                 for(size_t r=0;r<x.size();++r){for(int k=0;k<16;++k)j.matrix[r][k]+=fraction*p.matrix[r][k];
+                    FullAutoPrismControls::IncludeBound(j.rowRefinement,r,p.rowRefinement,
+                                                        p.controls.size(),r,p.controlRefinement);
                     if(controls)for(int k=0;k<5;++k)j.controls[r][k]+=fraction*p.controls[r][k];}
                 j.seconds+=p.seconds;j.controlRefinement=std::max(j.controlRefinement,p.controlRefinement);j.controlSetup+=p.controlSetup;
                 sources[s]<<p.folder<<'\t'<<FileHash(p.folder+"/complete.txt")<<'\n';
@@ -3049,9 +3085,7 @@ struct Engine {
             if(completed[s]){j=Materialize(cache.at(j.identity));continue;}
             DerivedFileBatch outputFiles(j.folder,PrepareDerivedPublication());
             Directory(j.folder+"/result");WriteMatrix(j.data,x,j.matrix);
-            if(controls){std::ostringstream f;f<<"theta_deg\traw_M11\treflection_mean\tshadow_mean\tsampled_reflection\tsampled_shadow\tresidual_mean\thybrid_M11\trefinement\tsetup_seconds\treflection_weight\tshadow_weight\n"<<std::setprecision(17);
-                for(size_t r=0;r<x.size();++r){const auto& c=j.controls[r];const auto& b=coefficients[r];f<<x[r];for(double v:c)f<<'\t'<<v;
-                    f<<'\t'<<c[0]-b[0]*c[3]-b[1]*c[4]<<'\t'<<j.matrix[r][0]<<'\t'<<j.controlRefinement<<'\t'<<j.controlSetup<<'\t'<<b[0]<<'\t'<<b[1]<<'\n';}Atomic(j.summary,f.str());}
+            if(controls)WriteControlSummary(j,x,coefficients);
             std::vector<std::string> command=base;
             for(const auto& v:std::vector<std::string>{"--max-reflections",std::to_string(depth),"--sobol-seed",std::to_string(n),std::to_string(seedSet[s]),"--haar-alpha","--theta-grid-file",grid,"--phi-points",std::to_string(phi),"--threads",std::to_string(workerThreads),"--close"})command.push_back(v);
             if(mirror)command.push_back("--mirror-gamma");
@@ -3172,7 +3206,7 @@ struct Engine {
             const double assemblyStarted=Seconds();
             std::set<std::string> sources;size_t reused=0;
             j.angles=x;j.matrix.resize(x.size());if(controls)j.controls.resize(x.size());
-            if(productivePadding&&sharedMeans&&controls)j.rowRefinement.resize(x.size());
+            if((productivePadding||PrismRowControls())&&sharedMeans&&controls)j.rowRefinement.resize(x.size());
             for(size_t r=0;r<x.size();++r){const Job* source;size_t index;auto existing=rows[s].find(x[r]);
                 if(existing!=rows[s].end()){source=existing->second.first;index=existing->second.second;++reused;}
                 else{source=&fresh[s];index=std::lower_bound(missing.begin(),missing.end(),x[r])-missing.begin();}
@@ -3198,13 +3232,7 @@ struct Engine {
             Require(j.seconds>0,"missing angular source cost");const double representedSeconds=j.seconds;
             DerivedFileBatch outputFiles(j.folder,PrepareDerivedPublication());
             j.seconds=ForecastFullGridCost(n,seedSet[s],depth,x.size(),j.controlSetup,j.seconds);Directory(j.folder+"/result");WriteMatrix(j.data,x,j.matrix);
-            if(controls){std::ostringstream table;table<<"theta_deg\traw_M11\treflection_mean\tshadow_mean\tsampled_reflection\tsampled_shadow\tresidual_mean\thybrid_M11\trefinement\tsetup_seconds\treflection_weight\tshadow_weight";
-                if(!j.rowRefinement.empty())table<<"\trow_refinement";
-                table<<'\n'<<std::setprecision(17);
-                for(size_t r=0;r<x.size();++r){const auto& c=j.controls[r];const auto& b=coefficients[r];table<<x[r];for(double v:c)table<<'\t'<<v;
-                    table<<'\t'<<c[0]-b[0]*c[3]-b[1]*c[4]<<'\t'<<j.matrix[r][0]<<'\t'<<j.controlRefinement<<'\t'<<j.controlSetup<<'\t'<<b[0]<<'\t'<<b[1];
-                    if(!j.rowRefinement.empty())table<<'\t'<<j.rowRefinement[r];
-                    table<<'\n';}Atomic(j.summary,table.str());}
+            if(controls)WriteControlSummary(j,x,coefficients);
             std::vector<std::string> command=base;
             for(const std::string& v:std::vector<std::string>{"--max-reflections",std::to_string(depth),"--sobol-seed",std::to_string(n),std::to_string(seedSet[s]),"--haar-alpha","--theta-grid-file",grid,"--phi-points",std::to_string(phi),"--threads",std::to_string(workerThreads),"--close"})command.push_back(v);
             if(mirror)command.push_back("--mirror-gamma");
@@ -3259,6 +3287,12 @@ struct Engine {
             +",\"residual_bound_plus95_scaled_M11\":"+(mirror&&pairedMirrorAudit?Number(mirrorError):"null")+",\"budget\":"+Number(eps/256)
             +",\"decision\":"+Quoted(mirror?(!symmetryChecks?"user-supplied mirror":pairedMirrorAudit?"paired mirror verified":"body XZ mirror verified"):mirrorPolicy=="off"?"explicit mirror off":"full gamma after mirror rejection")+"}\n");
         return true;
+    }
+    bool PrismRowControls()const{
+        // Auto uses the circular shadow. Explicit shadow/estimator policies
+        // retain their original contract and checkpoint identity.
+        return controlPolicy=="auto" &&
+            (args.IsCatched("prism_azimuth") || args.IsCatched("prism_backscatter"));
     }
     bool PrismForwardControls()const{
         return polarControls && args.IsCatched("prism_azimuth") && !theta.empty()
@@ -3377,20 +3411,32 @@ struct Engine {
             const std::vector<std::array<double,2>>& scalar,const std::vector<std::array<Mueller,2>>& polar,
             const char* stage){
         Require(jobs.size()==8 && x.size()==scalar.size() && x.size()==polar.size(),"invalid analytic pilot layout");
-        double worst=0;size_t worstRow=0;
+        const bool localBounds=PrismRowControls();
+        double worst=0,packetWorst=0;size_t worstRow=0,packetRow=0,certified=0;
         for(size_t r=0;r<x.size();++r){
-            double mean=0,ss=0,bound=0;
+            double mean=0,ss=0,bound=0,packetBound=0;
+            bool rowAvailable=localBounds;
             for(const auto& job:jobs){
                 mean+=job.controls.at(r)[0]/8;
-                bound=std::max(bound,WeightedControlRefinement(job,r,scalar[r],polar[r]));
+                bound=std::max(bound,WeightedControlRefinement(job,r,scalar[r],polar[r],localBounds));
+                if(localBounds){
+                    rowAvailable=rowAvailable && job.rowRefinement.size()==x.size();
+                    packetBound=std::max(packetBound,WeightedControlRefinement(job,r,scalar[r],polar[r]));
+                }
             }
+            if(rowAvailable)++certified;
             for(const auto& job:jobs){const double delta=job.controls[r][0]-mean;ss+=delta*delta;}
             const double upper=mean+t95*std::sqrt(ss/56);
             if(mean>0 && std::isfinite(upper) && bound/upper>worst){worst=bound/upper;worstRow=r;}
+            if(localBounds && mean>0 && std::isfinite(upper) && packetBound/upper>packetWorst){
+                packetWorst=packetBound/upper;packetRow=r;
+            }
         }
         const bool keep=worst<=eps/64;
         Log("analytic_mean_pilot","{\"stage\":"+Quoted(stage)+",\"phi\":"+Number(phi)+",\"depth\":"+Number(jobs.front().depth)
             +",\"theta_rows\":"+Number(x.size())+",\"worst_theta_deg\":"+Number(x.at(worstRow))
+            +(localBounds?",\"certified_rows\":"+Number(certified)+",\"packet_maximum\":"+Number(packetWorst)
+              +",\"packet_worst_theta_deg\":"+Number(x.at(packetRow)):"")
             +",\"weighted_error_over_upper_M11\":"+Number(worst)+",\"budget\":"+Number(eps/64)
             +",\"keep_candidate\":"+(keep?"true":"false")+",\"additional_jobs\":0,\"production_accuracy_accepted\":false}");
         return keep;

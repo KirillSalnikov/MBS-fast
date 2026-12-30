@@ -194,7 +194,7 @@ AdaptiveData EvaluateUniformBudget(Engine& e,const std::vector<int>& depths,cons
             if(level){if(lower.empty())lower=e.Stage(group.first,seeds,8,depths[level-1],subset);value=Subtract(value,e.Data(lower));seconds+=e.Cost(lower,group.first);
                 for(size_t s=0;s<8;++s)sources[level]<<level<<" -1 "<<group.first<<' '<<seeds[s]<<' '<<lower[s].folder<<'\n';}
             for(size_t r:group.second){const size_t row=std::lower_bound(subset.begin(),subset.end(),x[r])-subset.begin();cost[r]=seconds;for(int s=0;s<8;++s)data[s][r]=value[s][row];
-                if(!level&&e.controls){const auto polar=e.Polar(x[r]);const auto scalar=e.ScalarWeights(x[r]);for(const auto& job:upper)result.analytic[r]=std::max(result.analytic[r],WeightedControlRefinement(job,row,scalar,polar));}
+                if(!level&&e.controls){const auto polar=e.Polar(x[r]);const auto scalar=e.ScalarWeights(x[r]);for(const auto& job:upper)result.analytic[r]=std::max(result.analytic[r],WeightedControlRefinement(job,row,scalar,polar,e.PrismRowControls()));}
             }
         }
         result.levels[level]=std::move(data);result.costs[level]=std::move(cost);
