@@ -2920,6 +2920,8 @@ int RunCalculation(int argc, const char* argv[])
             tracer->m_haarMirrorAudit = args.IsCatched("haar_mirror_audit");
             tracer->m_haarRotationAudit = args.IsCatched("haar_rotation_audit")?args.GetStringValue("haar_rotation_audit"):"";
             if(args.IsCatched("haar_focus"))tracer->m_hollowFocus=args.GetStringValue("haar_focus");
+            if(args.IsCatched("prism_pair_control"))
+                tracer->m_prismPairBins=args.GetIntValue("prism_pair_control");
             if(args.IsCatched("prism_backscatter"))
                 tracer->m_prismAspect=args.GetDoubleValue("p",2)/args.GetDoubleValue("p",1);
             if(args.IsCatched("prism_azimuth"))

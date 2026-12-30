@@ -1827,6 +1827,8 @@ struct Engine {
             }
             if(drop.count(spec.key)||spec.key.compare(0,9,"fullauto_")==0)continue;
             base.push_back("--"+spec.canonical);for(unsigned i=0;i<args.GetArgNumber(spec.key);++i)base.push_back(args.GetStringValue(spec.key,i));}
+        if(args.IsCatched("prism_pair_control"))
+            fingerprint<<"prism_pair_control=fem6356149-v1:depth6:fade:bins="<<args.GetIntValue("prism_pair_control")<<"\n";
         if(args.IsCatched("prism_azimuth"))
             fingerprint<<"prism_azimuth=v2:axial-quantiles:mirror-haar\n";
         if(PrismForwardControls())
@@ -1959,6 +1961,7 @@ struct Engine {
             <<",\"execution_budget\":"<<((resourcePolicy=="auto"||config.useGpu)?eps/1024:0)<<",\"host_memory_budget_mib\":"<<hostBudgetMb<<",\"effective_analytic_mean_threads\":"<<(dispatchThreads?dispatchThreads:analyticMeanThreads)<<",\"angular_audit_policy\":"<<Quoted(angularAuditPolicy)<<",\"short_packet_policy\":"<<Quoted(shortPacketPolicy)<<DispatchHostField()<<",\"dispatch_threads\":"<<dispatchThreads<<",\"worker_lifetime\":"<<Quoted(workerPolicy)<<",\"trace_policy\":"<<Quoted(tracePolicy)<<",\"joined_rosette_cpu_facets_default\":"<<(joinedRosetteCpuFacets?"true":"false")<<",\"analytic_mean_threads\":"<<analyticMeanThreads<<",\"worker_threads\":"<<workerThreads<<",\"worker_chunk\":"<<workerChunk<<",\"orientation_block\":"<<orientationBlock
             <<",\"rotation_beta_factor\":"<<rotationBeta<<",\"rotation_gamma_factor\":"<<rotationGamma<<",\"rotation_budget\":"<<((rotationBeta>1||rotationGamma>1)?eps/256:0)
             <<(args.IsCatched("prism_azimuth")?",\"prism_azimuth\":\"axial-pairs-v2\"":"")
+            <<(args.IsCatched("prism_pair_control")?",\"prism_pair_control\":{\"version\":\"fem6356149-v1\",\"pilot_depth\":6,\"pilot_imaginary_index\":0,\"bins\":"+Number(args.GetIntValue("prism_pair_control"))+"}":"")
             <<((controls&&PrismForwardControls())?",\"prism_forward_controls\":\"identity-25-45-v1\"":"")
             <<((controls&&PrismRowControls())?",\"prism_control_budget\":\"validated-row-or-packet-v1\"":"")
             <<(args.IsCatched("prism_backscatter")?

@@ -181,6 +181,9 @@ all: $(TARGET)
 
 include $(ROOT)/scripts/build_version.mk
 
+# Only the isolated, host-side FEM pilot needs C++17.
+$(filter %/PrismPairControl.o,$(OBJECTS)): override CXXFLAGS += -std=gnu++17
+
 # Preserve the scalar primitive's operation order in the FP64 analytic mean,
 # independently of the diffraction kernel's precision/trigonometry profile.
 $(OBJDIR)/src/cuda/GpuAnalyticMean.o: NVCCFLAGS += --fmad=false

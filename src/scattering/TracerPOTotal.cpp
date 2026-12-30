@@ -28,6 +28,7 @@
 #include "Sobol.h"
 #include "HollowHaar.h"
 #include "PrismBands.h"
+#include "PrismPairControl.h"
 #include "cuda/GpuSupport.h"
 #ifdef USE_CUDA
 #include "cuda/GpuConvexQueue.h"
@@ -8038,7 +8039,47 @@ void TracerPOTotal::TraceWeightedOrientations(
         releasePreparedBlock(block,consumerReleaseSeconds);
     }
     };
-    if(!fillPrismTail)traceWindow();
+    // Apply each zero-mean control BEFORE combining the incidence bands.
+    // The correction is identical on upper and lower legs, including
+    // unpruned and staged jobs and all nested orientation prefixes.
+    const auto traceWithPairs=[&](){
+        traceWindow();
+        if(!m_prismPairBins || !myCount)return;
+        if(!m_haarAlpha || !m_azimuthAspect || computeNoShadow)
+            throw std::invalid_argument("invalid angular context for --pair-control");
+        std::vector<PrismPairControl::Pose> poses;
+        poses.reserve(myCount);
+        for(int i=myStart;i<myEnd;++i){
+            const auto& o=orientations[i];
+            if(o.useQuaternion)throw std::invalid_argument("pair control requires Haar Euler angles");
+            poses.push_back({o.alpha,o.beta,o.gamma,o.weight});
+        }
+        std::vector<double> theta(nZen+1);
+        for(int t=0;t<=nZen;++t)theta[t]=handlerPO->m_sphere.GetZenith(t);
+        std::vector<int> ends=m_orientationPrefixCounts;
+        ends.push_back(myCount);
+        const auto add=[&](int part,int p,int t,const double* matrix){
+            auto include=[&](Arr2D& dst){
+                for(int r=0;r<4;++r)for(int c=0;c<4;++c)dst(p,t,r,c)+=matrix[4*r+c];
+            };
+            include(handlerPO->M);
+            if(pairedMatrices)include(*pairedMatrices);
+            if(ends[part]<=lastPrefix){
+                include(*prefixMatrices);
+                if(prefixLowerMatrices)include(*prefixLowerMatrices);
+                if(size_t(part)<extraPrefixes.size())include(*extraPrefixes[part].matrix);
+            }
+        };
+        const auto stats=PrismPairControl::Apply(
+            {prismKH,m_azimuthAspect,m_scattering->m_wave,prismIndex,m_prismPairBins,nAz,nOrient,nThreads},
+            poses,ends,theta,add);
+        if(m_mpiRank==0)
+            std::cout<<"Prism pair control: FEM 6356149 bins="<<m_prismPairBins
+                <<" pilot_depth=6 active="<<stats.active<<" cached="<<stats.cached
+                <<" cache_MiB="<<stats.residentBytes/1048576.
+                <<" setup_seconds="<<stats.setup<<" correction_seconds="<<stats.evaluate<<std::endl;
+    };
+    if(!fillPrismTail)traceWithPairs();
     else {
         // Keep the worker, the Sobol storage and the analytic reference
         // grid. All producers join before the next incidence law is drawn.
@@ -8065,7 +8106,7 @@ void TracerPOTotal::TraceWeightedOrientations(
             facetRows=nZen+1;
             count=prefixCollected=0;
             for(auto& part:extraPrefixes)part.collected=0;
-            traceWindow();
+            traceWithPairs();
             if(count!=myCount || prefixCollected!=lastPrefix)
                 throw std::runtime_error("incomplete prism angular pass");
             int total=0;

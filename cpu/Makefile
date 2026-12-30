@@ -40,6 +40,9 @@ all: $(TARGET)
 
 include $(ROOT)/scripts/build_version.mk
 
+# Only the isolated, host-side FEM pilot needs C++17.
+$(filter %/PrismPairControl.o,$(OBJECTS)): override CXXFLAGS += -std=gnu++17
+
 debug:
 	$(MAKE) TARGET=bin/mbs_po_mpi_debug OBJDIR=build/debug/obj \
 		CXXFLAGS="$(CXXFLAGS) -DMBS_DEBUG_HELP" all

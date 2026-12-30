@@ -15,7 +15,10 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--azimuth", action="store_true", help="Also test the conditional detector rule")
+    parser.add_argument("--pair-bins", type=int, default=0, help="Enable coherent pair control")
     args = parser.parse_args()
+    if args.pair_bins:
+        args.azimuth = True
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         grid = root / "grid"
@@ -40,6 +43,11 @@ def main():
             # in test_prism_sampling.py, using identical sample counts.
             common[common.index("--max-reflections")+1] = "1"
             common.extend(["--prism-azimuth", "--fullauto-local-orientations", "off"])
+        if args.pair_bins:
+            # At one physical reflection, the six-event pilot has a larger
+            # residual than on production ladders. Resolve its azimuth.
+            common[common.index("--phi-points")+1] = "16"
+            common.extend(["--pair-control", str(args.pair_bins)])
 
         def invoke(cmd, expected=""):
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -51,6 +59,9 @@ def main():
             status = json.loads((out / "fullauto_status.json").read_text())
             assert status["status"] == "converged" and status["combined_error95"] <= .15
             assert status["prism_incidence"]["version"] == 1
+            if args.pair_bins:
+                assert status["prism_pair_control"]["bins"] == args.pair_bins
+                assert status["prism_pair_control"]["pilot_depth"] == 6
             if args.azimuth:
                 assert status["prism_azimuth"] == "axial-pairs-v2"
             return np.loadtxt(out / "mueller_evaluated.dat", skiprows=1)
@@ -63,7 +74,13 @@ def main():
         assert (split / "fullauto_checkpoint.bin").stat().st_size > 0
         audit = interrupted + ["--fullauto-check-resume"]
         assert invoke(audit, "resume configuration verified").returncode == 0
-        if args.azimuth:
+        if args.pair_bins:
+            mismatch = audit.copy()
+            mismatch[mismatch.index("--pair-control")+1] = "32" if args.pair_bins != 32 else "64"
+            assert invoke(mismatch, "resume configuration differs").returncode != 0
+            pos = audit.index("--pair-control")
+            assert invoke(audit[:pos]+audit[pos+2:], "resume configuration differs").returncode != 0
+        elif args.azimuth:
             no_azimuth = [v for v in audit if v != "--prism-azimuth"]
             assert invoke(no_azimuth, "resume configuration differs").returncode != 0
         audit.remove("--prism-backscatter")

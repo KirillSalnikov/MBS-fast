@@ -15,7 +15,10 @@ def main():
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--tolerance", type=float)
     parser.add_argument("--azimuth", action="store_true", help="Also sample detector azimuth")
+    parser.add_argument("--pair-bins", type=int, default=0, help="Enable coherent pair control")
     args = parser.parse_args()
+    if args.pair_bins:
+        args.azimuth = True
     tol = args.tolerance or (3.e-10 if args.backend == "cpu" else 3.e-6)
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -28,6 +31,8 @@ def main():
                 "--haar-alpha", "--orientation-chunk", "13"]
         if args.azimuth:
             base.append("--prism-azimuth")
+        if args.pair_bins:
+            base += ["--pair-control", str(args.pair_bins)]
         if args.backend == "cuda":
             base.append("--orientation-pipeline")
 
@@ -44,6 +49,8 @@ def main():
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if res.returncode:
                 raise RuntimeError(res.stdout[-2000:])
+            if args.pair_bins:
+                assert "Prism pair control: FEM" in res.stdout
             if focus:
                 assert "Prism Haar incidence v1" in res.stdout
             return str(folder / name)
@@ -105,8 +112,13 @@ def main():
             check(matrix(str(Path(phi).parent/f"phi_{p}"/"wide")), matrix(run("phi"+str(p), phi=p)))
         controls = ["--analytic-facet-average", "--analytic-shadow-control", "circular",
                     "--analytic-mean-cache", str(root/"analytic")]
-        shared = run("control", extra=controls+["--orientation-prefix-output", "8,16,32"])
-        for n in (8, 16, 32):
+        # Adding TWO controls at unit coefficient can give signed estimates
+        # on very short prefixes. Include the same tiny-prefix checks for
+        # the pair control above; test the joint estimators at longer N.
+        counts = (128, 256, 512) if args.pair_bins else (8, 16, 32)
+        shared = run("control", count=2*counts[-1],
+                     extra=controls+["--orientation-prefix-output", ",".join(map(str, counts))])
+        for n in counts:
             ref = run("control"+str(n), count=n, extra=controls)
             part = shared+f"_prefix{n}"
             check(matrix(part), matrix(ref))

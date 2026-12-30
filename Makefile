@@ -123,6 +123,9 @@ OBJECTS := $(OBJECTS:.cc=.o)
 OBJECTS := $(OBJECTS:.cu=.o)
 DEPS = $(OBJECTS:.o=.d)
 
+# Only the isolated, host-side FEM pilot needs C++17.
+$(filter %/PrismPairControl.o,$(OBJECTS)): override CXXFLAGS += -std=gnu++17
+
 TARGET = bin/mbs_po
 TARGET_FLOAT = bin/mbs_po_float
 TARGET_FLOAT_CONSUMER = bin/mbs_po_float_consumer

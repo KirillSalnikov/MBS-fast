@@ -1278,6 +1278,19 @@ void ValidateOrientationModifiers(const ArgPP &args, RunConfig &config)
             Fail("--fullauto-hollow requires coherent CUDA PO fullauto on type 10 with --max-reflections 8 to 30.",
                  "use direct diffraction and enable the verified rotation and mirror sectors.");
     }
+    if(args.IsCatched("prism_pair_control")){
+        const int bins=IntValue(args,"prism_pair_control");
+        if(bins<8 || bins>512 || !args.IsCatched("prism_azimuth"))
+            Fail("--pair-control needs --prism-azimuth and 8 to 512 cells.",
+                 "try --prism-azimuth --pair-control 64.");
+        if(!(config.refractiveReal>1. && config.refractiveReal<=4.))
+            Fail("The prism pair pilot requires 1 < Re(m) <= 4.", "omit --pair-control for this index.");
+        if(args.IsCatched("p") && args.GetIntValue("p",0)==1){
+            const double aspect=args.GetDoubleValue("p",2)/args.GetDoubleValue("p",1);
+            if(!(aspect>=.05 && aspect<=4.))
+                Fail("The prism pair pilot requires 0.05 <= D/H <= 4.", "omit --pair-control for this aspect ratio.");
+        }
+    }
     if(args.IsCatched("prism_azimuth")){
         for(const char* key:{"po_trace_backend","fullauto_trace"})
             if(args.IsCatched(key) && args.GetStringValue(key)!="cpu" && args.GetStringValue(key)!="auto")
