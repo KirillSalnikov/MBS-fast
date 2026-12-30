@@ -2,7 +2,40 @@
 from pathlib import Path
 
 def overlay(n,data):
+    if n=='src/cli.hpp':
+        data=replace(data,'explicit Config(int argc, char** argv) {',
+            'explicit Config(int argc, char** argv, const Mesh* supplied=nullptr) {')
+        return replace(data,'mesh = rosette ? Mesh::rosette(', 'mesh = supplied ? *supplied : rosette ? Mesh::rosette(')
+    if n=='src/mesh.hpp':
+        data=replace(data,'double length = 0., req = 0.;','double span = 0., length = 0., req = 0.;')
+        data=replace(data,'        m.normalize();',"""        m.normalize();
+        // Mesh vertices now have units of the longest axis-aligned span.
+        if (m.vertices.size() <= 2048) {
+            for (auto v: m.vertices) for (auto w: m.vertices)
+                m.span = std::max(m.span,norm2(v-w));
+            m.span=std::sqrt(m.span);
+        }""")
+        return replace(data,'    static Mesh load(const std::filesystem::path& path,',"""    static Mesh iceFaces(const std::vector<std::vector<Vec>>& faces) {
+        Mesh m;
+        for(const auto& points : faces){
+            Polygon p;
+            for(Vec v : points){
+                p.push_back(int(m.vertices.size()));
+                m.vertices.push_back(v);
+            }
+            m.polygons.push_back(std::move(p));
+        }
+        return finish(std::move(m),false,true);
+    }
+    static Mesh load(const std::filesystem::path& path,""")
+    if n=='src/multilevel.hpp':
+        # The generic nonconvex host tracer has no affine absorption term.
+        # The convex panel transport supports both CPU and CUDA.
+        return replace(data,'if (c.mesh.convex && c.projected && !d.cpu)',
+                       'if (c.mesh.convex && c.projected)')
     if n=='src/model.hpp':
+        data=replace(data,'diameter <= 4. && mu >= 0.', 'diameter <= (mu == 0. ? 24. : 4.) && mu >= 0.')
+        data=replace(data,'0.05 <= D/H <= 4,', '0.05 <= D/H <= 24 (solid) or 4 (hollow),')
         return replace(data,'double n, mu, req;', 'double n, mu, req;\n    double kappa=0., extinction=0.;')
     if n=='src/transport.cuh':
         return replace(data,'    Jones value;\n};\nstruct Mode', '''    Jones value;
@@ -15,7 +48,7 @@ def overlay(n,data):
 struct Mode''')
     if n!='src/prism.cuh':return data
     data=replace(data,'namespace eik {','namespace eik {\n#include "mbs_loss.hpp"')
-    data=replace(data,'        int n = split(f, w.d, model->n, b);\n        if (direct)', '''        const bool loss = model->kappa > 0.;
+    data=replace(data,'        int n = split(f, w.d, model->n, b, {0}, model->mixedTrace);\n        if (direct)', '''        const bool loss = model->kappa > 0.;
         double eff=1.;
         int n = loss ? lossSplit(f,w.d,model->n,model->kappa,b,eff) : split(f,w.d,model->n,b);
         if (!n) return;

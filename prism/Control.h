@@ -20,10 +20,10 @@
 #endif
 namespace mbsprism {
 namespace fs=std::filesystem;
-constexpr char femRevision[]="ffbc03e4f4fdc89fae5bc7d5e0764cee18d113b1";
+constexpr char femRevision[]="d4270f59fe30cb431b6985104ebce8766d28e39a";
 constexpr char tileRelease[]="26c844a49777df5b6f0e0dcb50fa2043a9cc1a7a";
 constexpr char solver[]="MBS-fast / FEM projected pairs";
-constexpr char scheme[]="fem-prism-direct-3";
+constexpr char scheme[]="fem-ice-direct-4";
 constexpr double pi=3.1415926535897932384626433832795;
 inline void check(bool valid,const std::string& msg){if(!valid)throw std::runtime_error(msg);}
 inline std::string str(double value){
@@ -56,8 +56,11 @@ inline double unixTime(){return std::chrono::duration<double>(std::chrono::syste
 inline double monotonic(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 struct Options {
     double H=0.,D=0.,lambda=0.,re=0.,im=0.,epsilon=0.,a=0.,b=180.,tau=0.;
+    int kind=1; std::string file;
     int start=6,maxDepth=28,phi=32,seed=82091,cap=4194304,bins=128,rounds=512,threads=0;
-    int tile=1024,checkpointSeconds=300,memory=1024,grid=0;
+    int tile=1024,checkpointSeconds=0,memory=1024,grid=0;
+    bool tail=false;
+    mutable int batchLimit=0;
     bool joinDepth=false,shortPilot=false,independentDepth=false;
     bool mixed=true,cpu=false,checkpoint=false,finalChecks=true,explicitStart=false;
     fs::path out,importTiles;
@@ -92,13 +95,42 @@ struct Options {
     // A short n:n+2 test can miss a family returning after several facet
     // encounters. In an optically thin rear cone, test against the requested
     // ceiling. This bounds the comparison depth, not the physical series.
+    double span()const{
+        if(kind==2){
+            const double cap=std::sqrt(3.)*.25*std::tan(62.*pi/180.)*D;
+            return std::max(std::hypot(H,D),std::hypot(H+cap,D*.5));
+        }
+        return kind==1?std::hypot(H,D):D;
+    }
+    int beta()const{return kind==0||kind==2?1:2;}
+    int gamma()const{return kind==0?1:6;}
+    const char* habit()const{
+        switch(kind){
+            case 2:return "bullet";
+            case 4:return "droxtal";
+            case 0:return "arb";
+            default:return H<D?"plate":"column";
+        }
+    }
     double transverseOpticalDepth()const{return (4.*pi)*im*D/lambda;}
     bool useCeiling()const{
         return !explicitStart && b>=175. && maxDepth>20 && transverseOpticalDepth()<.1;
     }
     int depthFloor()const{
         const int base=std::min(maxDepth,b>=145.?18:6);
+        if(tail && kind==1 && D>8.*H && b>=175.)return 96;
+        if(tail)return transverseOpticalDepth()<.1?26:18;
         return useCeiling()?std::max(base,maxDepth-2):base;
+    }
+    int reference(int n)const{
+        if(!tail)return n+2;
+        return n>=192?256:n>=160?224:192;
+    }
+    int nextDepth(int n)const{
+        if(!tail)return n+2;
+        for(int candidate:{26,40,64,96,128,160,192})
+            if(candidate>n)return std::min(maxDepth,candidate);
+        return maxDepth;
     }
     double depthBudget()const{return .25*epsilon;}
     double reserve()const{return .2744140625*epsilon;}
@@ -114,11 +146,11 @@ struct Options {
         // Screened depth captures strong returning paths before the expensive
         // unscreened difference. Equal-prefix subtraction keeps the fine target.
         const int middle=n>=24?24:std::min(n,12);
-        return {H,D,lambda,re,im,tau,statBudget(),std::min(n,6),middle,n,n+2,
-                phi,bins,seed+(pilot?131071:0),cap,mixed,cpu,joinDepth};
+        return {H,D,lambda,re,im,tau,statBudget(),std::min(n,6),middle,n,reference(n),
+                phi,(tail&&pilot?0:bins),seed+(pilot?131071:0),cap,mixed,cpu,joinDepth,kind,file,batchLimit};
     }
     Options(int argc,char**argv){
-        bool customTile=false;
+        bool customTile=false, resized=false;int symBeta=0, symGamma=0;
         bool enabled=false,coherent=false,solid=false,symmetry=false,wave=false,material=false;
         std::set<std::string> seen;
         std::string sig=std::string(scheme)+" "+femRevision+" "+MBS_REV;
@@ -134,10 +166,31 @@ struct Options {
             auto integer=[&](int lo,int hi){double x=real();check(x>=lo&&x<=hi&&int(x)==x,"invalid integer for "+k);return int(x);};
             auto require=[&](const std::string& value){check(text()==value,"expected "+k+" "+value);};
             if(k=="--prism-fem")enabled=true;
+            else if(k=="--prism-depth-tail")tail=true;
             else if(k=="--method"){require("po");coherent=true;}
             else if(k=="--backend"){auto v=text();check(v=="cpu"||v=="cuda","invalid backend");cpu=v=="cpu";}
-            else if(k=="--particle"){require("1");H=real();D=real();solid=true;}
-            else if(k=="--symmetry"){require("2");require("6");symmetry=true;}
+            else if(k=="--particle"){
+                check(!solid,"specify only one particle");
+                kind=integer(1,4);
+                if(kind==1||kind==2){H=real();D=real();}
+                else {
+                    check(kind==4,"expected a solid column, plate, bullet or droxtal");
+                    check(real()==32.35&&real()==71.81,"expected standard droxtal facet angles");
+                    D=2.*real();
+                }
+                solid=true;
+            }
+            else if(k=="--particle-file"){
+                check(!solid,"specify only one particle");
+                kind=0;file=text();solid=true;
+                check(fs::is_regular_file(file)&&fs::file_size(file)<=1024*1024,"invalid convex mesh file");
+                std::ifstream in(file,std::ios::binary);
+                std::ostringstream bytes;bytes<<in.rdbuf();
+                check(in.good()&&bytes.str().size()==fs::file_size(file),"cannot read mesh");
+                sig+=" mesh="+digest(bytes.str());
+            }
+            else if(k=="--resize-dmax-um"){resized=true;D=real();}
+            else if(k=="--symmetry"){symBeta=integer(1,2);symGamma=integer(1,6);symmetry=true;}
             else if(k=="--wavelength-um"){lambda=real();wave=true;}
             else if(k=="--ri"){re=real();im=real();material=true;}
             else if(k=="--fullauto")epsilon=real();
@@ -145,12 +198,12 @@ struct Options {
             else if(k=="--theta-grid-file")sig+=" theta-values="+readGrid(text());
             else if(k=="--fullauto-depth-percent")integer(25,25);
             else if(k=="--fullauto-depth-start"){start=integer(6,28);explicitStart=true;}
-            else if(k=="--fullauto-depth-max")maxDepth=integer(6,28);
+            else if(k=="--fullauto-depth-max")maxDepth=integer(6,192);
             else if(k=="--fullauto-depth-search")require("on");
             else if(k=="--fullauto-cutoffs")require("staged");
             else if(k=="--fullauto-symmetry-checks")require("off");
             else if(k=="--fullauto-rotation-symmetry")require("off");
-            else if(k=="--fullauto-mirror")require("auto");
+            else if(k=="--fullauto-mirror")require(kind==0?"off":"auto");
             else if(k=="--fullauto-resources")require("off");
             else if(k=="--fullauto-workers")require("persistent");
             else if(k=="--fullauto-trace-backend")require("cuda");
@@ -188,8 +241,9 @@ struct Options {
             }
         }
         invocation+="]";
-        check(enabled&&coherent&&solid&&symmetry&&material&&wave,"expected --prism-fem --method po --particle 1 H D --symmetry 2 6 --ri n k --wavelength-um L");
-        check(H>0.&&D>0.&&D/H>=.05&&D/H<=4.&&lambda>0.&&re>1.&&re<=4.&&im>=0.&&im<=.0005,"unsupported geometry or material");
+        check(enabled&&coherent&&solid&&symmetry&&material&&wave,"expected --prism-fem --method po with a supported shape, --symmetry, --ri and --wavelength-um");
+        check(symBeta==beta() && symGamma==gamma() && (kind==0)==resized,"inconsistent shape symmetry or size");
+        check((kind==0||kind==4||(H>0.&&D/H>=.05&&D/H<=(kind==1?24.:4.)))&&D>0.&&lambda>0.&&re>1.&&re<=4.&&im>=0.&&im<=.0005,"unsupported geometry or material");
         check(start<=maxDepth&&start%2==0&&maxDepth%2==0,"even depth interval required");
         check(tau>=0.&&tau<=1e-7&&epsilon>0.&&epsilon<=.2&&a>=0.&&a<=b&&b<=180.,"invalid cutoff, range or target");
         check(dyadic(phi)&&dyadic(cap)&&!out.empty()&&out.filename()!=".."&&out.filename()!=".","invalid phi, sample limit or output path");
@@ -198,22 +252,36 @@ struct Options {
                 check(a==explicitAngles.front()&&b==explicitAngles.back(),"theta range does not match the grid");
             a=explicitAngles.front();b=explicitAngles.back();
         }
+        check(tail?(!explicitStart && maxDepth==192 && tau==1.e-7 && !checkpoint &&
+                    checkpointSeconds==0 && importTiles.empty()):maxDepth<=28,
+              "extended depth requires --prism-depth-tail --fullauto-depth-max 192 --trace-cutoff-jones 1e-7 and no checkpoint");
+        if(checkpoint && !seen.count("--fullauto-checkpoint-seconds"))checkpointSeconds=300;
         if(cpu)mixed=false;
         check(!independentDepth || !(joinDepth||shortPilot),"conflicting depth transport options");
         // Apply the shared prefix only on the tested CUDA path. The projected
         // high order and its audit use identical incident quadrature. Explicit
         // feature flags can also be benchmarked one at a time.
-        if(!cpu && mixed && !independentDepth && !joinDepth && !shortPilot && b>=145. &&
+        if(kind==1 && !cpu && mixed && !independentDepth && !joinDepth && !shortPilot && b>=145. &&
            (phi==16 || phi==32) && transverseOpticalDepth()<.1 && maxDepth>=18)
             joinDepth=shortPilot=true;
         // The diffraction kernel subtiles detectors independently. Sharing
         // a wider set of angles reuses the costly incidence traces in depth.
-        if(!cpu && !customTile && memory>=1024 && useCeiling())tile=2048;
+        if(kind!=1) {
+            check(importTiles.empty()&&!joinDepth,"only solid prisms can import earlier tiles or join depth prefixes");
+            shortPilot=true;
+        }
+        if(tail){
+            // Distinct incidence panels in a convex mesh exit in walk order.
+            // Compare to an extended order with the same incident light.
+            shortPilot=true;
+            joinDepth=!cpu && !independentDepth;
+        }
+        if(!cpu && !customTile && memory>=1024 && (useCeiling() || tail))tile=2048;
         if(!threads)threads=std::min(16,omp_get_max_threads());
         omp_set_num_threads(threads);
-        double n=std::ceil((b-a)*pi/180.*16.*std::hypot(H,D)/lambda);
+        double n=std::ceil((b-a)*pi/180.*16.*span()/lambda);
         if(explicitAngles.empty()){
-            check(n<=999999,"angular grid too large");
+            check(std::isfinite(n)&&n<=999999,"angular grid too large");
             grid=(a==b)?1:1+std::max(32,int(n));
         }else grid=static_cast<int>(explicitAngles.size());
         check(importTiles.empty() || checkpoint,"--prism-import-tiles requires --checkpoint");

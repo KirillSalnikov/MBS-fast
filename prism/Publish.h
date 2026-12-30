@@ -194,16 +194,17 @@ struct Report {
          <<",\"evaluated_theta\":"<<evaluated<<",\"accepted_theta\":"<<rows.size()
          <<",\"direct_theta\":"<<rows.size()<<",\"interpolated_theta\":0,\"theta_policy\":\"all_requested_direct\""
          <<",\"theta_grid_source\":"<<quote(o.explicitAngles.empty()?"size":"file")
+         <<",\"habit\":"<<quote(o.habit())<<",\"dmax_um\":"<<o.span()
          <<",\"theta_range\":["<<o.a<<","<<o.b<<"],\"H_um\":"<<o.H<<",\"D_um\":"<<o.D
          <<",\"wavelength_um\":"<<o.lambda<<",\"ri\":["<<o.re<<","<<o.im<<"],\"seeds\":"<<seeds
          <<",\"absorption_scheme\":"<<quote(o.im>0.?"complex_fresnel_affine_path_centroid":"lossless")
          <<",\"pair_reference\":\"real_analytic_pairs\""
          <<",\"counts_per_seed\":"<<numbers(counts)<<",\"counts_scope\":\"level maxima including depth audit\""
-         <<",\"target_depth\":"<<depth<<",\"levels\":["<<model.low<<','<<model.middle<<','<<depth<<','<<depth+2<<"]"
+         <<",\"target_depth\":"<<depth<<",\"levels\":["<<model.low<<','<<model.middle<<','<<depth<<','<<model.extra<<"]"
          <<",\"automatic_depth\":true,\"depth_selection_fallback\":false,\"depth_max\":"<<o.maxDepth
          <<",\"depth_start_effective\":"<<(o.explicitStart?o.start:std::max(o.start,o.depthFloor()))
-         <<",\"depth_reference\":"<<depth+2<<",\"depth_limited_to_model\":true"
-         <<",\"depth_policy\":"<<quote(o.explicitStart?"explicit_start":o.useCeiling()?"back_cone_ceiling":"local_pair")
+         <<",\"depth_reference\":"<<model.extra<<",\"depth_limited_to_model\":true"
+         <<",\"depth_policy\":"<<quote(o.tail?"extended_pair":o.explicitStart?"explicit_start":o.useCeiling()?"back_cone_ceiling":"local_pair")
          <<",\"transverse_optical_depth\":"<<o.transverseOpticalDepth()<<",\"theta_tile_size\":"<<o.tile
          <<",\"imported_theta\":"<<importedRows<<",\"imported_depth\":"<<importedDepth
          <<",\"imported_seconds\":"<<importedSeconds<<",\"imported_revision\":"<<quote(importedRevision)
@@ -211,10 +212,12 @@ struct Report {
          <<",\"pole_six_step_count\":"<<contrastCount
          <<",\"pole_six_step_change\":"<<(contrastCount?str(contrast):"null")
          <<",\"pole_six_step_upper95\":"<<(contrastCount?str(contrastUpper):"null")
-         <<",\"depth_accuracy_scope\":\"paired n to n+2 at every direct angle\",\"depth_budget\":"<<o.depthBudget()
+         <<",\"depth_accuracy_scope\":"<<quote(o.tail?"paired n to extended order at every direct angle":"paired n to n+2 at every direct angle")
+         <<",\"batch_limit\":"<<o.batchLimit<<",\"depth_budget\":"<<o.depthBudget()
          <<",\"estimated_depth95\":"<<std::max(paired,depthError)<<",\"phi\":"<<o.phi<<",\"phi_scope\":\"randomized conditional azimuth\""
          <<",\"selected_cutoff\":\"paired staged, final trace tau "<<o.tau<<"\",\"cutoff_budget\":0"
-         <<",\"mirror_gamma\":true,\"rotation_beta\":2,\"rotation_gamma\":6,\"sampling\":"<<quote(o.b>=175.?"prism extended + cone 175-180":"prism extended")<<",\"pair_bins\":"<<o.bins
+         <<",\"mirror_gamma\":"<<yes(o.gamma()!=1)<<",\"rotation_beta\":"<<o.beta()<<",\"rotation_gamma\":"<<o.gamma()
+         <<",\"sampling\":"<<quote(o.kind!=1?"convex mesh extended":o.b>=175.?"prism extended + cone 175-180":"prism extended")<<",\"pair_bins\":"<<o.bins
          <<",\"final_checks\":"<<yes(o.finalChecks)<<",\"independent_final_validation\":false"
          <<",\"epsilon\":"<<o.epsilon<<",\"statistical_budget\":"<<o.statBudget()<<",\"interpolation_budget\":0,\"fixed_reserve\":"<<o.reserve()
          <<",\"error_budget_policy\":\"direct-plus-depth-reserve-v1\",\"combined_error95\":"<<total

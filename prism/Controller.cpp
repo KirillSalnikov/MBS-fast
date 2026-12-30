@@ -32,7 +32,7 @@ void Report::finish(){
         }
         data<<'\n';stats<<'\n';ratios<<'\n';
         double e=minimumCoherency(m);minEigen=std::min(e,minEigen);maxOff=std::max(maxOff,std::abs(m[1]-m[4])/m[0]);
-        plan<<r.theta<<','<<depth<<','<<depth+2<<','<<o.phi<<",8";
+        plan<<r.theta<<','<<depth<<','<<o.reference(depth)<<','<<o.phi<<",8";
         for(auto n:r.counts)plan<<','<<n;
         plan<<','<<r.s.scaled<<','<<r.s.ratio<<','<<r.s.paired<<','<<r.s.worst()+o.reserve()<<','<<e<<'\n';
     }
@@ -67,7 +67,40 @@ std::vector<double> pilotGrid(const Options& o){
     std::vector<double> theta;for(int j:ids)theta.push_back(o.angle(j));
     return theta;
 }
+// Limit the global screening to a small, independent pilot. Only the
+// paired comparison on every output angle authorizes publication.
+int selectExtended(Report& out,int first) {
+    const auto& o=out.o;
+    auto x=pilotGrid(o);
+    // A very thin slab has families with many returns. A deeper initial
+    // order here changes the cost of the pilot only, never the tolerance.
+    const int initial=o.depthFloor();
+    for(int n=std::max(first,initial);;n=o.nextDepth(n)) {
+        out.depth=n;
+        out.publish("depth_selection");
+        auto m=o.model(n,true);
+        auto transport=make(m,x);
+        const int count=128;
+        transport->fillPilot(count,true);
+        double shift=0.,upper=0.,where=x[0];
+        for(size_t i=0;i<x.size();++i){
+            auto s=measure(transport->readPilot(int(i),true));
+            shift=std::max(shift,s.change);
+            if(s.paired>upper){upper=s.paired;where=x[i];}
+        }
+        const bool passed=upper<=o.depthBudget();
+        out.note("depth_trial","{\"depth\":"+std::to_string(n)+",\"reference\":"+std::to_string(m.extra)+
+                 ",\"samples_per_seed\":"+std::to_string(count)+",\"total_theta\":"+std::to_string(x.size())+
+                 ",\"paired_angle_orientations\":"+std::to_string(transport->timing().joined)+
+                 ",\"change\":"+str(shift)+",\"paired_depth95\":"+str(upper)+",\"theta_deg\":"+str(where)+
+                 ",\"passed\":"+yes(passed)+"}");
+        std::cout<<"n="<<n<<" vs "<<m.extra<<" theta="<<where<<" depth95="<<upper<<" samples="<<count<<std::endl;
+        if(interrupted)return 0;
+        if(passed||n==o.maxDepth)return n;
+    }
+}
 int select(Report& out,int first){
+    if(out.o.tail)return selectExtended(out,first);
     const Options& o=out.o;
     auto x=pilotGrid(o);
     // A small n to n+2 difference need not precede a small later pair.
@@ -248,6 +281,21 @@ Decision process(Report& out){
         if(stuck||!more)return Decision::unresolved;
     }
 }
+// Only restart a not-yet-published tile on a pre-allocation budget
+// failure. No partial sums are reused. The incidence set, material,
+// depth and estimator remain identical. Driver errors still propagate.
+template<class Work> auto bounded(Report& out,Work work) {
+    const auto& o=out.o;
+    for(;;){
+        try{return work();}
+        catch(const std::runtime_error& e){
+            if(!o.tail || o.cpu || interrupted || o.batchLimit==1 ||
+               std::string(e.what()).find("memory limit reached, reduce --batch")!=0)throw;
+            o.batchLimit=o.batchLimit?o.batchLimit/2:32;
+            out.note("reduce_batch","{\"max_incident_batch\":"+std::to_string(o.batchLimit)+"}");
+        }
+    }
+}
 int run(Report& out){
     const auto& o=out.o;
     if(!out.resuming||!out.depth){
@@ -255,17 +303,18 @@ int run(Report& out){
         // ever promoting a partially checked candidate into an output depth.
         out.depth=0;
         out.saveIndex();
-        out.depth=select(out,o.start);
+        out.depth=bounded(out,[&](){return select(out,o.start);});
         if(!out.depth){out.depth=o.start;out.publish("stopped");return 130;}
         out.saveIndex();
     }
     while(int(out.rows.size())<o.grid){
-        auto d=process(out);
+        auto d=bounded(out,[&](){return process(out);});
         if(d==Decision::stopped){out.publish("stopped",-1.,int(out.rows.size()));return 130;}
         if(d==Decision::unresolved){out.publish("unresolved");return 3;}
         if(d==Decision::deeper){
             if(out.depth==o.maxDepth){out.publish("depth_unresolved");return 3;}
-            int next=select(out,out.depth+2);
+            const int first=o.nextDepth(out.depth);
+            int next=bounded(out,[&](){return select(out,first);});
             if(!next){out.publish("stopped");return 130;}
             out.rows.clear();out.maxima={};out.stat=out.ratio=out.paired=0.;out.depth=next;
             out.saveIndex();

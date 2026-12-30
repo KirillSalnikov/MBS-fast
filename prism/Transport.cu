@@ -1,5 +1,6 @@
 #include "Transport.h"
 #include "multilevel.hpp"
+#include "IceGeometry.h"
 
 // Reuse the same quadrature, trace, panel diffraction and pair tables as the
 // pinned FEM CLI. The fourth term is a paired depth audit and is not added
@@ -28,29 +29,34 @@ std::string number(double v) {
 }
 eik::Config configure(const Model& m, const std::vector<double>& theta) {
     if (!(m.im>=0. && m.im<=.0005)) throw std::invalid_argument("unsupported extinction index");
-    if (m.extra!=m.depth+2 || m.middle>m.depth || m.low>m.middle || m.low<1 ||
+    if (m.extra<=m.depth || m.extra>512 || m.middle>m.depth || m.low>m.middle || m.low<1 ||
         theta.empty() || theta.size()>2048) throw std::invalid_argument("invalid depth ladder or tile");
-    std::vector<std::string> flags{
-        "mbs_prism_fem","--backend",m.cpu?"cpu":"cuda","--caps","whole",
-        "--particle","1",number(m.H),number(m.D),"--ri",number(m.re),"0",
-        "--wavelength-um",number(m.lambda),"--trace-cutoff-jones",number(m.tau),
+    eik::Mesh mesh=icePanels(m);
+    std::vector<std::string> flags{"mbs_prism_fem","--backend",m.cpu?"cpu":"cuda"};
+    if(m.mesh())flags.insert(flags.end(),{"--particle-file","in-memory.mesh","--mesh-panels","whole",
+                                          "--sampling","uniform"});
+    else flags.insert(flags.end(),{"--caps","whole","--particle","1",number(m.H),number(m.D),
+                                   "--sampling",theta.back()>=175.?"cone":"prism"});
+    flags.insert(flags.end(),{
+        "--ri",number(m.re),"0","--wavelength-um",number(m.lambda),"--trace-cutoff-jones",number(m.tau),
         "--depth",number(m.depth),"--precision",m.mixed?"mixed":"double",
-        "--sampling",theta.back()>=175.?"cone":"prism","--phi-points",number(m.phi),"--seed",number(m.seed),
+        "--phi-points",number(m.phi),"--seed",number(m.seed),
         "--fullauto","--allocation","individual","--lattice","extended",
         "--rtol",number(m.target),"--max-orientations",number(m.cap),"--fast",
         "--low-depth",number(m.low),"--mid-depth",number(m.middle),
-        "--min-flux","0","--min-aperture","0"};
-    if (m.bins) flags.insert(flags.end(), {"--pair-control",number(m.bins),"--pair-depth",number(m.low)});
+        "--min-flux","0","--min-aperture","0"});
+    if (m.bins) flags.insert(flags.end(), {"--pair-control",number(m.bins),"--pair-depth",number(m.mesh()?std::min(2,m.low):m.low)});
     std::vector<char*> argv;
     for (auto& f: flags) argv.push_back(f.data());
-    eik::Config c(int(flags.size()),argv.data());
-    if (!c.prismFocus || c.coneFocus!=(theta.back()>=175.) || !c.three || !c.wholeCaps || !c.projected || c.automatic ||
-        c.minFlux || c.minAperture || !c.domain.mirror || c.sizes.size()!=1)
+    eik::Config c(int(flags.size()),argv.data(),m.mesh()?&mesh:nullptr);
+    if (c.prismFocus==m.mesh() || c.coneFocus!=(!m.mesh()&&theta.back()>=175.) ||
+        c.mesh.present()!=m.mesh() || !c.three || c.wholeCaps==m.mesh() || !c.projected || c.automatic ||
+        c.minFlux || c.minAperture || c.domain.mirror!=(m.kind!=0) || c.sizes.size()!=1)
         throw std::runtime_error("unexpected FEM sampling policy");
-    // Analytical pair means are computed in a real reference medium.
-    // The full sample and every multilevel difference use the complex
-    // Fresnel coefficients and geometric loss. All levels share one PDF.
-    if(m.im>0.)c.tirCycles=0;
+    // All transported levels use complex Fresnel amplitudes. The analytic
+    // pair table is a lossless reference and has the same expectation in
+    // both terms of its control variate.
+    if(m.im>0. || m.mesh() || m.extra>m.depth+2)c.tirCycles=0;
     c.theta=theta;
     c.restore=true;
     c.minRestored=128;
@@ -61,6 +67,8 @@ class Engine final : public Transport {
     eik::Shape shape;
     eik::Device d;
     eik::Buffer<eik::Shape> body;
+    eik::Buffer<eik::Rim> rims;
+    eik::Buffer<eik::Face> panels;
     eik::Transport stats{};
     eik::Times times{};
     std::unique_ptr<eik::Integrator> integrator;
@@ -89,32 +97,49 @@ class Engine final : public Transport {
     }
   public:
     Engine(const Model& m,const std::vector<double>& x):
-        c(configure(m,x)),shape(c.n,c.diameter,c.mu,c.wholeCaps),d(c.cpu),body(d,1) {
+        c(configure(m,x)),shape(c.n,c.diameter,c.mu,c.wholeCaps),d(c.cpu),body(d,1),
+        rims(d,c.mesh.rims.size()),panels(d,c.mesh.panels.size()) {
+        if(m.mesh()){
+            panels.set(c.mesh.panels.data());
+            if(!c.mesh.rims.empty())rims.set(c.mesh.rims.data());
+            shape.attach(panels.p,int(c.mesh.panels.size()),c.mesh.req,rims.p);
+        }
         // The CPU reference for the analytic pair integral is lossless.
         // Only the transported modes use the physical, absorbing material.
         eik::Shape sample=shape;
         sample.kappa=m.im;
         sample.extinction=m.im*c.sizes.at(0)/sample.req;
         body.set(&sample);
-        if (!d.cpu) d.budget=std::min(d.budget,size_t(2800)<<20);
+        // One grazing incidence through a wide plate can produce millions
+        // of exits. Even a batch of one requires more than the normal cap.
+        // Device already limits us to 80 percent of free VRAM. Keep the
+        // ordinary 2.73 GiB ceiling for non-plate runs and short ladders.
+        const bool plateTail=!m.mesh() && m.extra>m.depth+2 && m.D>2.*m.H;
+        if (!d.cpu) d.budget=std::min(d.budget,size_t(plateTail?10240:2800)<<20);
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
         auto& levels=integrator->levels;
         levels[3].depth=m.extra;
         // Beyond order 29, an orbit-reduced walk can visit several orders
         // inside one launch. There is no single prefix in that case.
-        joint=m.joint && !c.cpu && (m.extra<30 || c.tirCycles==0);
+        joint=m.joint && (!m.mesh()||c.mesh.convex) && !c.cpu && (m.extra<30 || c.tirCycles==0);
         // Very deep unscreened trajectories have a much wider live front.
         // Reduce the incidence batch, never the number of trajectories.
         if (!c.cpu) {
             for (int i=2;i<4;i++) {
                 int n=levels[i].depth;
-                // Only the independent probe sets bins to zero. At its
-                // explicit 1e-7 power threshold the incidence frontier is
-                // much smaller. Leave unscreened fullauto batches alone.
-                const bool boundedProbe=m.bins==0 && m.tau==1.e-7 && n<=192;
-                const int limit=boundedProbe ? 128 : (n>=28?16:n>=24?32:n>=20?64:n>=16?128:256);
+                int limit=n>=28?16:n>=24?32:n>=20?64:n>=16?128:256;
+                if(m.tau==1.e-7) {
+                    // The number of exits from a thin plate grows with
+                    // diameter/thickness as well as with the path length.
+                    // A fixed 128 incidence batch can exceed 2.8 GiB.
+                    const double ratio=m.mesh()?1.:std::max(1.,m.D/m.H);
+                    const int safe=int((plateTail?16777216.:12582912.)/(n*n*ratio));
+                    limit=std::max(1,std::min(m.mesh()?64:128,safe));
+                }
                 levels[i].batch=std::min(levels[i].batch,limit);
             }
+            if(m.batchLimit>0)for(int j=0;j<4;j++)
+                levels[j].batch=std::min(levels[j].batch,m.batchLimit);
         }
         if (levels[2].flux || levels[3].flux || levels[2].aperture || levels[3].aperture)
             throw std::runtime_error("the fine transports must be unscreened");

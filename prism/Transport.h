@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <string>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -16,6 +17,11 @@ struct Model {
     int low, middle, depth, extra, phi, bins, seed, cap;
     bool mixed, cpu;
     bool joint=false;
+    // 1 solid hexagon, 2 bullet, 4 droxtal, 0 convex file scaled to Dmax.
+    int kind=1;
+    std::string file={};
+    int batchLimit=0;
+    bool mesh() const { return kind!=1; }
 };
 struct Row {
     Samples final{}, deeper{};

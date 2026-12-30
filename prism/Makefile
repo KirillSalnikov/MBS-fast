@@ -1,4 +1,4 @@
-# Optional accelerator for coherent solid columns. The standard solver has no FEM dependency.
+# Optional accelerator for coherent convex particles. The standard solver has no FEM dependency.
 CXX ?= g++
 HOST ?= $(CXX)
 NVCC ?= nvcc
@@ -17,9 +17,9 @@ verify:
 	python3 prepare.py "$(FEM_DIR)" build/fem
 build/main-$(REV).o: Controller.cpp Publish.h Control.h Diagnostics.h Transport.h | verify
 	$(HOST) $(CFLAGS_HOST) $(TAG) -c $< -o $@
-build/cpu.o: Transport.cu Transport.h fem-source.sha256 prepare.py overlay.py paired.py Loss.h | verify
+build/cpu.o: Transport.cu Transport.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py Loss.h | verify
 	$(HOST) $(CFLAGS_HOST) -Ibuild/fem/src -x c++ -c $< -o $@
-build/transport%.o: Transport.cu Transport.h fem-source.sha256 prepare.py overlay.py paired.py Loss.h | verify
+build/transport%.o: Transport.cu Transport.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py Loss.h | verify
 	$(NVCC) -x cu -Ibuild/fem/src $(GPUFLAGS) -arch=sm_$* -ccbin $(HOST) -Xcompiler -fopenmp -c $< -o $@
 bin/mbs_prism_fem_cpu: $(OBJS) build/cpu.o
 	$(HOST) -fopenmp $^ -o $@
@@ -56,3 +56,7 @@ test-far: cpu far-cpu
 	OMP_NUM_THREADS=3 python3 test_check_return.py bin/mbs_prism_fem_cpu bin/mbs_prism_depth_cpu cpu
 test-far-gpu: cuda far-cuda
 	OMP_NUM_THREADS=3 python3 test_check_return.py bin/mbs_prism_fem_sm$(ARCH) bin/mbs_prism_depth_sm$(ARCH) cuda
+
+.PHONY: test-ice
+test-ice: cpu
+	OMP_NUM_THREADS=3 python3 test_ice.py bin/mbs_prism_fem_cpu cpu
