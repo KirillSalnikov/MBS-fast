@@ -125,6 +125,8 @@ DEPS = $(OBJECTS:.o=.d)
 
 # Only the isolated, host-side FEM pilot needs C++17.
 $(filter %/PrismPairControl.o,$(OBJECTS)): override CXXFLAGS += -std=gnu++17
+# Preserve double-precision geometry at the grazing auxiliary paths.
+$(ROOT_CUDA_OBJDIR)/src/cuda/PrismPairs.o: override NVCCFLAGS := $(filter-out -std=% --use_fast_math,$(NVCCFLAGS)) -std=c++17 --fmad=false --prec-div=true --prec-sqrt=true
 
 TARGET = bin/mbs_po
 TARGET_FLOAT = bin/mbs_po_float

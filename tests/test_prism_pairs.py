@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Independent FEM reference for the *difference*, not the MBS solution."""
 import argparse
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -60,7 +61,12 @@ def main():
                 assert p.returncode and "--pair-control" in p.stdout, p.stdout[-500:]
                 return
             assert p.returncode == 0, p.stdout[-1200:]
-            data = np.loadtxt(folder / (name + ".dat"), skiprows=1)
+            suffix = ""
+            if "--orientation-prefix-output" in flags:
+                suffix = "_prefix64"
+                if args.backend == "cuda" and "--pair-control" in flags:
+                    assert re.search(r"gpu_rows=[1-9]", p.stdout), p.stdout[-2400:]
+            data = np.loadtxt(folder / (name + suffix + ".dat"), skiprows=1)
             assert np.isfinite(data).all() and (data[:, 2] > 0).all()
             assert np.allclose(data[:, 0], angles, rtol=0., atol=1e-11)
             return data[:, 2:]
@@ -75,7 +81,15 @@ def main():
         worst = np.unravel_index(diff.argmax(), diff.shape)
         error = float(diff[worst])
         assert error <= args.tolerance, (angles[worst[0]], worst[1], error, diff.max(1))
-        print(f"PASS {args.backend} prism pairs vs FEM, worst |delta|/M11 {error:.3g}")
+        # A larger population exercises the CUDA tile kernel. Compare the
+        # exact prefix of 64 against the same independent CPU fixture.
+        base[base.index("--sobol-seed")+1] = "2048"
+        both = ["--orientation-prefix-output", "64"]
+        unadjusted = run("raw-prefix", both, True)
+        corrected = run("pair-prefix", [*both, "--pair-control", "64"], True)
+        tiled = np.max(np.abs(corrected-unadjusted-expected)/raw[:, :1])
+        assert tiled <= args.tolerance, tiled
+        print(f"PASS {args.backend} prism pairs vs FEM, worst |delta|/M11 {error:.3g}, tile {tiled:.3g}")
 
 
 if __name__ == "__main__":

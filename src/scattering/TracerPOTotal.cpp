@@ -8047,13 +8047,6 @@ void TracerPOTotal::TraceWeightedOrientations(
         if(!m_prismPairBins || !myCount)return;
         if(!m_haarAlpha || !m_azimuthAspect || computeNoShadow)
             throw std::invalid_argument("invalid angular context for --pair-control");
-        std::vector<PrismPairControl::Pose> poses;
-        poses.reserve(myCount);
-        for(int i=myStart;i<myEnd;++i){
-            const auto& o=orientations[i];
-            if(o.useQuaternion)throw std::invalid_argument("pair control requires Haar Euler angles");
-            poses.push_back({o.alpha,o.beta,o.gamma,o.weight});
-        }
         std::vector<double> theta(nZen+1);
         for(int t=0;t<=nZen;++t)theta[t]=handlerPO->m_sphere.GetZenith(t);
         std::vector<int> ends=m_orientationPrefixCounts;
@@ -8070,13 +8063,36 @@ void TracerPOTotal::TraceWeightedOrientations(
                 if(size_t(part)<extraPrefixes.size())include(*extraPrefixes[part].matrix);
             }
         };
-        const auto stats=PrismPairControl::Apply(
-            {prismKH,m_azimuthAspect,m_scattering->m_wave,prismIndex,m_prismPairBins,nAz,nOrient,nThreads},
-            poses,ends,theta,add);
+        // A FullAuto block normally fits in one slice. Large manual
+        // runs must not allocate another complete orientation array.
+        constexpr int sliceLimit=65536;
+        PrismPairControl::Stats stats;
+        for(int start=0;start<myCount;){
+            const int stop=start+std::min(sliceLimit,myCount-start);
+            const auto part=std::upper_bound(ends.begin(),ends.end(),start);
+            const int shift=int(part-ends.begin());
+            std::vector<int> localEnds;
+            for(auto i=part;i!=ends.end()&&*i<stop;++i)localEnds.push_back(*i-start);
+            localEnds.push_back(stop-start);
+            std::vector<PrismPairControl::Pose> poses;
+            poses.reserve(stop-start);
+            for(int i=myStart+start;i<myStart+stop;++i){
+                const auto& o=orientations[i];
+                if(o.useQuaternion)throw std::invalid_argument("pair control requires Haar Euler angles");
+                poses.push_back({o.alpha,o.beta,o.gamma,o.weight});
+            }
+            const auto partStats=PrismPairControl::Apply(
+                {prismKH,m_azimuthAspect,m_scattering->m_wave,prismIndex,m_prismPairBins,nAz,nOrient,nThreads,handlerPO->IsGpuEnabled()},
+                poses,localEnds,theta,[&](int i,int p,int t,const double* matrix){add(shift+i,p,t,matrix);});
+            stats.active+=partStats.active;stats.cached+=partStats.cached;
+            stats.gpuRows+=partStats.gpuRows;stats.residentBytes=partStats.residentBytes;
+            stats.setup+=partStats.setup;stats.evaluate+=partStats.evaluate;
+            start=stop;
+        }
         if(m_mpiRank==0)
             std::cout<<"Prism pair control: FEM 6356149 bins="<<m_prismPairBins
                 <<" pilot_depth=6 active="<<stats.active<<" cached="<<stats.cached
-                <<" cache_MiB="<<stats.residentBytes/1048576.
+                <<" gpu_rows="<<stats.gpuRows<<" cache_MiB="<<stats.residentBytes/1048576.
                 <<" setup_seconds="<<stats.setup<<" correction_seconds="<<stats.evaluate<<std::endl;
     };
     if(!fillPrismTail)traceWithPairs();

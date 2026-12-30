@@ -13,12 +13,13 @@ struct Pose {
 struct Work {
     double kH, aspect, wavelength, refractiveIndex;
     int bins, phi, population, threads;
-    Work(double h,double ratio,double wave,double real,int size,int angles,int count,int workers)
+    bool cuda;
+    Work(double h,double ratio,double wave,double real,int size,int angles,int count,int workers,bool gpu)
         : kH(h),aspect(ratio),wavelength(wave),refractiveIndex(real),
-          bins(size),phi(angles),population(count),threads(workers) {}
+          bins(size),phi(angles),population(count),threads(workers),cuda(gpu) {}
 };
 struct Stats {
-    std::size_t active=0, cached=0, residentBytes=0;
+    std::size_t active=0, cached=0, residentBytes=0, gpuRows=0;
     double setup=0., evaluate=0.;
 };
 // Consecutive, disjoint orientation intervals, in local indices. The sink

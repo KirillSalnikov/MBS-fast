@@ -1,7 +1,7 @@
 // CPU control for a coherent solid prism. The pilot alone comes from the
 // pinned FEM headers. No projected model replaces any physical MBS term.
 #include "PrismPairControl.h"
-#include "math/PrismAzimuth.h"
+#include "cuda/PrismPairs.h"
 #include "math/PrismHaar.h"
 #include "../third_party/fem_pairs/pair_average.hpp"
 #include <exception>
@@ -137,14 +137,8 @@ RowPtr build(const Work& w,const Shape& shape,Plan& p,Packet* packets,Device& ho
         row->amplitudes.insert(row->amplitudes.end(),packets[j].entries,packets[j].entries+packets[j].n);
     return row;
 }
-struct Sample {
-    Light light;
-    PrismAzimuth::Frame f;
-    double ca,sa,weight;
-};
-
 void cell(const Work& w,const Plan& plan,const std::vector<Sample>& nodes,
-          const std::vector<int>& ends,int p,double cp,double sp,double scale2,const Sink& sink){
+          const std::vector<int>& ends,int p,double cp,double sp,double scale2,const Sum* sums,std::size_t stride,const Sink& sink){
     // The azimuth mapping rotates the detector, not the body. Map the
     // sampled direction to the same body frame used to build the pilot.
     const double phase=double(p)/w.phi;
@@ -152,27 +146,21 @@ void cell(const Work& w,const Plan& plan,const std::vector<Sample>& nodes,
     int first=0;
     for(std::size_t part=0;part<ends.size();++part){
         const int stop=ends[part];
-        Mueller value{};
-        for(int i=first;i<stop;++i) {
-            const Sample& node=nodes[i];
-            const auto v=node.f.draw(plan.ct,plan.st,phase,cp,sp);
-            const double c=-(v.c*node.ca+v.s*node.sa),s=v.s*node.ca-v.c*node.sa;
-            const auto& l=node.light;
-            const Vec ray=l.d*plan.ct+(l.axes.p*c+l.axes.s*s)*plan.st;
-            Jones a;double jac;
-            const auto add=[&](){
-                const auto m=Mueller::from(a);
-                const double factor=node.weight*v.densityInv*jac;
-                for(int j:active)value.m[j]+=factor*m.m[j];
-            };
-            if(plan.tab.sample(l.d,ray,a,jac))add();
-            if(plan.tab.turns && plan.tab.turnSample(l.d,ray,a,jac))add();
+        Sum sampled{};
+        if(sums)sampled=sums[part*stride];
+        else{
+            const Detector detector{plan.tab,plan.ct,plan.st};
+            for(int i=first;i<stop;++i)sampled.observe(nodes[i],detector,phase,cp,sp);
         }
+        Mueller value{};
         // Integral of C is added with segment_length/N, independently of
         // the realized sum of importance weights. A prefix is normalized
         // later by the usual N/length multiplier of the native writer.
         const double mass=double(stop-first)/w.population;
-        for(int j:active)value.m[j]=scale2*plan.amount*(mass*plan.row->expectation.m[j]-value.m[j]);
+        for(int k=0;k<8;++k){
+            const int j=active[k];
+            value.m[j]=scale2*plan.amount*(mass*plan.row->expectation.m[j]-sampled.x[k]);
+        }
         // Undo the subsequent M*L(-phi_grid) in HandlerPOTotal.
         for(int j=0;j<16;j+=4){
             const double a=value.m[j+1],b=value.m[j+2];
@@ -250,10 +238,24 @@ Stats Apply(const Work& w,const std::vector<Pose>& poses,const std::vector<int>&
         for(const auto& plan:plans)cache.put(plan.theta,plan.row);
         stats.setup+=std::chrono::duration<double>(Clock::now()-begin).count();
         begin=Clock::now();
-        #pragma omp parallel for num_threads(threads) schedule(static)
-        for(long long i=0;i<(long long)plans.size()*w.phi;++i){
+        const std::size_t stride=plans.size()*w.phi;
+        std::vector<Sum> sums;
+#ifdef USE_CUDA
+        // Avoid staging a table to service a handful of samples. A failed
+        // capacity check returns to the host before touching the destination.
+        if(w.cuda && double(stride)*nodes.size()>=131072.){
+            std::vector<Detector> rows;
+            rows.reserve(plans.size());
+            for(const auto& plan:plans)rows.push_back({plan.tab,plan.ct,plan.st});
+            if(GpuMoments(nodes,ends,rows,packets,cp,sp,sums))
+                stats.gpuRows+=plans.size();
+        }
+#endif
+        #pragma omp parallel for num_threads(threads) schedule(static) if(sums.empty()||stride>8192)
+        for(long long i=0;i<(long long)stride;++i){
             const int p=int(i%w.phi);
-            cell(w,plans[i/w.phi],nodes,ends,p,cp[p],sp[p],scale*scale,sink);
+            cell(w,plans[i/w.phi],nodes,ends,p,cp[p],sp[p],scale*scale,
+                 sums.empty()?nullptr:&sums[i],stride,sink);
         }
         stats.evaluate+=std::chrono::duration<double>(Clock::now()-begin).count();
     }

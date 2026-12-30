@@ -183,6 +183,8 @@ include $(ROOT)/scripts/build_version.mk
 
 # Only the isolated, host-side FEM pilot needs C++17.
 $(filter %/PrismPairControl.o,$(OBJECTS)): override CXXFLAGS += -std=gnu++17
+# Preserve double-precision geometry at the grazing auxiliary paths.
+$(OBJDIR)/src/cuda/PrismPairs.o: override NVCCFLAGS := $(filter-out -std=% --use_fast_math,$(NVCCFLAGS)) -std=c++17 --fmad=false --prec-div=true --prec-sqrt=true
 
 # Preserve the scalar primitive's operation order in the FP64 analytic mean,
 # independently of the diffraction kernel's precision/trigonometry profile.
