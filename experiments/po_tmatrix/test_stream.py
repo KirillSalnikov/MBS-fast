@@ -143,6 +143,26 @@ class DiskTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incompatible"):
                     stream.run(root, *settings("1e-7"), passes=1, sector_ram_gib=0)
 
+    def test_absorption_path_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "job"
+            args = stream.parser().parse_args(
+                [str(root), "--ka", "5", "--ri", "1.31", ".01"]
+            )
+            with (
+                patch.object(stream, "acquire"),
+                patch.object(torch.cuda, "reset_peak_memory_stats"),
+            ):
+                self.assertFalse(
+                    stream.run(root, *stream.settings(args), passes=1, sector_ram_gib=0)
+                )
+                marker = root / "stream.json"
+                before = json.loads(marker.read_text())
+                self.assertEqual(before.pop("absorption_path"), "material-only")
+                marker.write_text(json.dumps(before))
+                with self.assertRaisesRegex(ValueError, "incompatible"):
+                    stream.run(root, *stream.settings(args), passes=1, sector_ram_gib=0)
+
     def test_geometry_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "shape.dat"

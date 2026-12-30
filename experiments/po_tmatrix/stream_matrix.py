@@ -175,6 +175,9 @@ def run_locked(
     cache = root / "rings"
     marker = root / "stream.json"
     cfg = {"version": 1, "optics": opts, "projection": params, "passes": passes}
+    if opts.get("optical_shape", {}).get("kappa", 0):
+        # Older streams can include spurious damping on external flights.
+        cfg["absorption_path"] = "material-only"
     if filename := opts.get("optical_shape", {}).get("filename"):
         cfg["geometry_sha256"] = hashlib.sha256(Path(filename).read_bytes()).hexdigest()
     if marker.is_file():

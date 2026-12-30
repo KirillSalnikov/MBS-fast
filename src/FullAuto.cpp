@@ -1734,6 +1734,7 @@ struct Engine {
             if(certifiedCutoffOrigin)compatibleProfile=newVersion.substr(newLine);
         }
         std::ostringstream fingerprint;fingerprint<<(compatibleHash.empty()?binaryHash:compatibleHash)<<'\n';
+        if(config.refractiveImag!=0.)fingerprint<<"absorption_material_only_v1\n";
         const auto planningReceipt=root+"/coherent_cuda_planning_v1.txt";
         const bool newDefaults=config.useGpu&&coherent&&!go&&(compatibleHash.empty()
             ||(Exists(planningReceipt)&&Read(planningReceipt)=="1\n"));

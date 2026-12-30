@@ -308,6 +308,16 @@ gpu/bin/mbs_po_gpu_float_ds_contour --tmatrix --ka 20 --particle 2 1.3 1 \
 
 Use one passive relative index $m=n+i\kappa$ throughout the particle, with $n>0$ and $\kappa\ge 0$. An exact match (`--ri 1 0`) gives zero scattering. Gain, layers and anisotropic media are unsupported. For strong absorption check sensitivity to the number of absorption points. Even a converged expansion retains the physical-optics approximation.
 
+A ray in a concave or disconnected particle can leave the material and
+enter it again. Its amplitude factor is
+$\exp[-2\pi\kappa\,\ell_{\rm in}/\lambda]$, where $\ell_{\rm in}$
+sums only the distances inside the material. Free flights through air
+still contribute to phase. Earlier versions also counted air gaps toward
+absorption. For these geometries with $\kappa>0$, start a fresh run in a
+new directory. Averaging an old T matrix again cannot update the paths.
+Run `bash tests/run_internal_optical_paths_test.sh` to check two slabs
+of thickness 1 and 2. Gaps of 0.25, 4 and 128 each give $\ell_{\rm in}=3$.
+
 | Options | Meaning |
 |---|---|
 | `--ka X` or `--k-eq X` | Required size $X=2\pi r_{eq}/\lambda$, with equal-volume radius $r_{eq}$. |

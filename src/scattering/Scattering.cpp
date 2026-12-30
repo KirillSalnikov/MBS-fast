@@ -1330,7 +1330,10 @@ double Scattering::ComputeInternalOpticalPath(const Beam &beam,
 //        len1 *= sqrt(real(splitting.GetRi()));
 //        path1 += len1;
 //#endif
-        path += len;
+        // While walking backwards, nextLoc is the medium on the
+        // segment that led to this interface. Propagate through air
+        // too, but do not apply the particle extinction to its length.
+        if (nextLoc == Location::In) path += len;
 
         p1 = p2;
         loc = nextLoc;
@@ -1399,7 +1402,7 @@ void Scattering::ComputeInternalOpticalPathsBatch(
             points[j] = Point3f(x, y, z);
             const double len = std::fabs(rayParameter)
                 * (m_unitFacetNormals ? 1.0 : std::sqrt(dirNorm2));
-            paths[j] += len;
+            if (nextLoc == Location::In) paths[j] += len;
         }
         loc = nextLoc;
     }

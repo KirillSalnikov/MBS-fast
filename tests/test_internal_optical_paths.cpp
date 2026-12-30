@@ -46,7 +46,47 @@ static void CheckTrackDecoding()
     }
 }
 #endif
+// Normal ray through slabs of thickness 1 and 2, separated by air.
+// Only the four oriented planes matter to backward reconstruction.
+static void CheckAirGap()
+{
+    std::unique_ptr<Particle> p(new Hexagonal(complex(1.31, .001), 4, 12));
+    Light light;
+    light.direction = {0, 0, 1};
+    light.polarizationBasis = {0, 1, 0};
+    light.direction.d_param = p->LongRadius();
+    std::unique_ptr<NonConvex> s(new NonConvex(p.get(), &light, true, 6));
+    const std::vector<int> track{0, 1, 2, 3};
+    for (double gap : {.25, 4., 128.})
+    {
+        const double z[4]{0., 1., 1. + gap, 3. + gap};
+        Beam beam;
+        beam.direction = {0, 0, 1};
+        for (int j = 0; j < 4; ++j)
+        {
+            const double n = j % 2 ? 1. : -1.;
+            auto& f = p->facets[j];
+            f.ex_normal = Point3f(0, 0, n);
+            f.in_normal = Point3f(0, 0, -n);
+            f.ex_normal.d_param = -n*z[j];
+            f.in_normal.d_param = n*z[j];
+            beam.SetTracingParams(j, j, j % 2 ? Location::Out : Location::In);
+        }
+        Point3f points[4]{{0,0,z[3]}, {.2,.1,z[3]}, {-.1,.1,z[3]}, {0,.1,z[3]}};
+        double four[4], three[3];
+        s->ComputeInternalOpticalPaths4(beam, points, track, four);
+        s->ComputeInternalOpticalPaths3(beam, points, track, three);
+        for (int j = 0; j < 4; ++j)
+        {
+            const double length = s->ComputeInternalOpticalPath(beam, points[j], track);
+            assert(std::fabs(length-3.) < 1.e-10);
+            assert(std::fabs(four[j]-3.) < 1.e-10);
+            if (j < 3) assert(std::fabs(three[j]-3.) < 1.e-10);
+        }
+    }
+}
 int main(int argc,char**argv){assert(argc==2);
+ CheckAirGap();
 #ifndef _DEBUG
  CheckTrackDecoding();
 #endif
