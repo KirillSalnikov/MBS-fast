@@ -255,6 +255,10 @@ struct Options {
         check(tail?(!explicitStart && maxDepth==192 && tau==1.e-7 && !checkpoint &&
                     checkpointSeconds==0 && importTiles.empty()):maxDepth<=28,
               "extended depth requires --prism-depth-tail --fullauto-depth-max 192 --trace-cutoff-jones 1e-7 and no checkpoint");
+        // A wide, thin plate can require more than 2^22 samples on its
+        // cheapest level at 180 degrees. Avoid forcing expensive reflected
+        // levels to grow simply because the cheap one hit the old cap.
+        if(tail && !seen.count("--max-orientations"))cap=16777216;
         if(checkpoint && !seen.count("--fullauto-checkpoint-seconds"))checkpointSeconds=300;
         if(cpu)mixed=false;
         check(!independentDepth || !(joinDepth||shortPilot),"conflicting depth transport options");

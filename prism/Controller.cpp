@@ -206,12 +206,37 @@ Decision decide(const Options& o,const Row& row,const Statistics& s,Counts& coun
 }
 Decision process(Report& out){
     const auto& o=out.o;
-    const int j=int(out.rows.size()),end=std::min(j+o.tile,o.grid);
-    out.tileStart=j;out.tileEnd=end;
-    std::vector<double> x;for(int k=j;k<end;k++)x.push_back(o.angle(k));
-    auto m=o.model(out.depth);
-    out.publish("evaluating",-1.,j);
-    auto transport=make(m,x);
+    const int j=int(out.rows.size());
+    const auto m=o.model(out.depth);
+    int end=0;
+    std::vector<double> x;
+    std::unique_ptr<Transport> transport;
+    // The pair quadrature is stored per detector. Split only before any
+    // sample is traced. Preserve the angle, seed and pilot resolution of
+    // every row, and keep the remaining angles on the same global grid.
+    for(;;){
+        end=std::min(j+out.tileLimit,o.grid);
+        out.tileStart=j;out.tileEnd=end;
+        x.clear();
+        for(int k=j;k<end;k++)x.push_back(o.angle(k));
+        out.publish("evaluating",-1.,j);
+        try{
+            transport=make(m,x);
+            break;
+        }catch(const std::runtime_error& e){
+            const std::string cause=e.what();
+            const bool pairLimit=cause.find("facet pilot exceeds memory budget,")==0 ||
+                cause.find("facet charts exceed memory budget,")==0 ||
+                cause.find("pair pilot exceeds memory budget,")==0;
+            if(!o.tail || o.checkpoint || !pairLimit || end-j<=1 || interrupted)throw;
+            out.tileLimit=(end-j+1)/2;
+            out.note("split_angle_tile","{\"first_index\":"+std::to_string(j)+
+                     ",\"from_count\":"+std::to_string(end-j)+",\"to_count\":"+
+                     std::to_string(out.tileLimit)+",\"reason\":"+quote(cause)+"}");
+            std::cout<<"pair table: split "<<end-j<<" angles to "<<out.tileLimit
+                     <<" starting at "<<j<<std::endl;
+        }
+    }
     const auto cp=out.prefix(j);
     bool loaded=o.checkpoint&&out.resuming&&fs::is_regular_file(cp);
     if(loaded)transport->load(cp);

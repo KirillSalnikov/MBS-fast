@@ -31,6 +31,7 @@ struct Report {
     const Options& o;
     std::vector<Record> rows;
     int lock=-1,depth=0,rounds=0,tileStart=0,tileEnd=0;
+    int tileLimit=o.tile;
     double start=monotonic(),prior=0.,lastWrite=0.;
     std::string id;
     Counts maxima{};
@@ -206,6 +207,7 @@ struct Report {
          <<",\"depth_reference\":"<<model.extra<<",\"depth_limited_to_model\":true"
          <<",\"depth_policy\":"<<quote(o.tail?"extended_pair":o.explicitStart?"explicit_start":o.useCeiling()?"back_cone_ceiling":"local_pair")
          <<",\"transverse_optical_depth\":"<<o.transverseOpticalDepth()<<",\"theta_tile_size\":"<<o.tile
+         <<",\"theta_tile_limit\":"<<tileLimit<<",\"max_per_seed\":"<<o.cap
          <<",\"imported_theta\":"<<importedRows<<",\"imported_depth\":"<<importedDepth
          <<",\"imported_seconds\":"<<importedSeconds<<",\"imported_revision\":"<<quote(importedRevision)
          <<",\"joint_depth_requested\":"<<yes(o.joinDepth)<<",\"unscreened_pilot_only\":"<<yes(o.shortPilot)
