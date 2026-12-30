@@ -74,7 +74,9 @@ class CheckedFileCache {
         size_t common=first,lines=1;
         for(size_t at=first+1;at<text.size();){++lines;const auto newline=text.find('\n',at);const size_t end=newline==std::string::npos?text.size():newline;
             common=std::min(common,end-at);size_t k=0;while(k<common&&text[k]==text[at+k])++k;common=k;
-            if(common<16)return result;at=end+(newline!=std::string::npos);}
+            if(common<16)return result;
+            at=end+(newline!=std::string::npos);
+        }
         if(lines<2||common<16||common*(lines-1)<text.size()/4)return result;
         auto encoded=std::make_shared<Entry>();encoded->stamp=value->stamp;encoded->hash=value->hash;
         encoded->text.reserve(text.size()-common*lines);result->prefix=text.substr(0,common);

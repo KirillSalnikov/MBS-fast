@@ -23,7 +23,10 @@ ValidationRootPlan PlanValidationRoots(const std::vector<std::string>& roots,Rea
         size_t maxRoots=512,size_t byteLimit=8*1024*1024,size_t edgeLimit=8192){
     ValidationRootPlan plan;
     auto fallback=[&](const char* reason){plan.first.clear();plan.second.clear();
-        for(size_t i=0;i<roots.size();++i)plan.first.push_back(i);plan.reason=reason;return plan;};
+        for(size_t i=0;i<roots.size();++i)plan.first.push_back(i);
+        plan.reason=reason;
+        return plan;
+    };
     if(roots.size()<2)return fallback("fewer than two roots");
     if(roots.size()>maxRoots){plan.incomplete=true;return fallback("root planning limit");}
     std::map<std::string,size_t> ids;
@@ -50,7 +53,8 @@ ValidationRootPlan PlanValidationRoots(const std::vector<std::string>& roots,Rea
                     children[i].push_back(child);++indegree[child];++plan.edges;
                 }
             }
-            if(end==std::string::npos)break;begin=end+1;
+            if(end==std::string::npos)break;
+            begin=end+1;
         }
         if(plan.incomplete)break;
         inspected[i]=true;

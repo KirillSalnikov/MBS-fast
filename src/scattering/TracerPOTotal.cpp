@@ -7958,7 +7958,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         const bool feed=EnvEnabled("MBS_GPU_STREAM_BEAMS") && !heavyRosette && !orderedResidentFacet;
         const int firstTarget=std::max(overlapMinimum,4*preparationThreads);
         int target=feed?std::min(firstTarget,overlapCap):overlapCap;
-        const auto pipelineChunk=[&](int remaining,long long occupied=0)
+        const auto pipelineChunk=[&](int remaining,long long occupied)
         {
             const int limit=std::min(memoryChunks.Next(remaining,occupied),target);
             // Do not leave a handful of orientations for the last GPU launch.
@@ -7968,7 +7968,7 @@ void TracerPOTotal::TraceWeightedOrientations(
         };
         try
         {
-            int nextStart=myStart;const int initial=prefixBoundedChunk(nextStart,pipelineChunk(myEnd-nextStart));
+            int nextStart=myStart;const int initial=prefixBoundedChunk(nextStart,pipelineChunk(myEnd-nextStart,0));
             request(nextStart,initial);nextStart+=initial;
             double initialWait = 0.0, consumerSeconds = 0.0;
             size_t consumerPackets = 0;

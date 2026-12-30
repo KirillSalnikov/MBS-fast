@@ -138,13 +138,15 @@ void CleanupMemoryAbandonedPublications(){
     }
     const auto parent=root+"/public_snapshots";DIR* directory=opendir(parent.c_str());if(!directory)return;
     while(auto* entry=readdir(directory)){const std::string name=entry->d_name;
-        if(name.compare(0,9,".pending-")!=0)continue;const auto dash=name.find('-',9);
+        if(name.compare(0,9,".pending-")!=0)continue;
+        const auto dash=name.find('-',9);
         if(dash==std::string::npos||dash==9||name.size()!=dash+7)continue;
         const auto digits=name.substr(9,dash-9),suffix=name.substr(dash+1);
         if(digits.find_first_not_of("0123456789")!=std::string::npos
             ||suffix.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")!=std::string::npos)continue;
         long long number=0;try{number=std::stoll(digits);}catch(...){continue;}
-        if(number<=0||number>std::numeric_limits<pid_t>::max())continue;const auto pid=pid_t(number);
+        if(number<=0||number>std::numeric_limits<pid_t>::max())continue;
+        const auto pid=pid_t(number);
         errno=0;if(kill(pid,0)==0||errno!=ESRCH)continue;
         const auto path=parent+"/"+name;struct stat st{};
         if(lstat(path.c_str(),&st)!=0||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&0777)!=0700)continue;

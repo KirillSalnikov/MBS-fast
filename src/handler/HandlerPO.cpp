@@ -689,7 +689,7 @@ matrixC HandlerPO::ApplyDiffractionFast2(const Beam &beam, const BeamInfo &info,
                                          const BeamEdgeData &edgeData,
                                          const Point3d &beamDirD,
                                          const matrixC &J_phased,
-                                         bool isExternal,
+                                         bool /*isExternal*/,
                                          const Vector3d &direction,
                                          const Vector3d &vf)
 {
@@ -717,7 +717,7 @@ matrixC HandlerPO::ApplyDiffractionFast3(const BeamPolData &polData,
                                           const BeamEdgeData &edgeData,
                                           const Point3d &beamDirD,
                                           const matrixC &J_phased,
-                                          bool isExternal,
+                                          bool /*isExternal*/,
                                           const Vector3d &direction,
                                           const Vector3d &vf)
 {
@@ -2662,7 +2662,6 @@ void HandlerPO::DiffractControlPoints(const PreparedOrientation &prepared,
         double jp01r = pb.jp01r, jp01i = pb.jp01i;
         double jp10r = pb.jp10r, jp10i = pb.jp10i;
         double jp11r = pb.jp11r, jp11i = pb.jp11i;
-        bool isExternal = pb.isExternal;
         int nv = edgeData.nVertices;
 
         // Loop over ALL phi bins (same as HandleBeamsToLocal)
@@ -2833,7 +2832,6 @@ void HandlerPO::DiffractAtThetas(const PreparedOrientation &prepared,
         double pnxDPx=pb.pnxDPx,pnxDPy=pb.pnxDPy,pnxDPz=pb.pnxDPz;
         double jp00r=pb.jp00r,jp00i=pb.jp00i,jp01r=pb.jp01r,jp01i=pb.jp01i;
         double jp10r=pb.jp10r,jp10i=pb.jp10i,jp11r=pb.jp11r,jp11i=pb.jp11i;
-        bool isExternal=pb.isExternal;
         int nv=edgeData.nVertices;
 
         for (int iPhi = 0; iPhi < nAz; ++iPhi)

@@ -330,7 +330,7 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
     struct Recipe {size_t parent;bool embeddedPrefix=false,balancedPrefix=false,staged=false,equalBalancedTerms=false;std::vector<size_t> children;};std::vector<Recipe> recipes;
     std::vector<Job> native;std::vector<std::vector<std::string>> nativeCommands;std::vector<size_t> launch;
     std::map<size_t,size_t> direct;
-    auto add=[&](const Job& parent,const std::vector<std::string>& command,int n,int depth,int pairedDepth,bool balanced,int prefix,const std::string& overrideProfile="")->size_t{
+    auto add=[&](const Job& parent,const std::vector<std::string>& command,int n,int depth,int pairedDepth,bool balanced,int prefix,const std::string& overrideProfile)->size_t{
         Job j=parent;j.count=n;j.depth=depth;j.pairedDepth=pairedDepth;j.assembled=false;
         // Separate child identities from production targets: a corrected target
         // must never recursively consume its own correction source.
@@ -435,7 +435,7 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
         const bool saveHalf=HollowCorrection() && !recipe.embeddedPrefix && SaveLevelHalf(j,commands[i],true);
         const int residualPrefix=saveHalf && CorrectionSamples(j.count/2)<m ? m/2 : 0;
         recipe.children.push_back(add(j,commands[i],j.count,j.depth,pairedBalanced?j.pairedDepth:0,true,
-                                      recipe.embeddedPrefix?m:(saveHalf?j.count/2:0)));
+                                      recipe.embeddedPrefix?m:(saveHalf?j.count/2:0),""));
         const bool needBalanced=recipe.staged&&!recipe.equalBalancedTerms;
         if(needBalanced&&recipe.embeddedPrefix&&coherent&&!j.hasControls&&!j.pairedDepth){
             const auto key=balancedKeys.find(i);
@@ -449,14 +449,14 @@ bool ExecuteCorrected(std::vector<Job>& result,std::vector<std::vector<std::stri
             // The view becomes ready only after its native source has a durable
             // completion marker. It consumes no worker slot.
             recipe.children.push_back(native.size());Job view=j;view.count=m;native.push_back(view);nativeCommands.emplace_back();
-        }else recipe.children.push_back(add(j,commands[i],m,j.depth,pairedBalanced?j.pairedDepth:0,true,residualPrefix));
+        }else recipe.children.push_back(add(j,commands[i],m,j.depth,pairedBalanced?j.pairedDepth:0,true,residualPrefix,""));
         if(needBalanced){
-            recipe.children.push_back(add(j,commands[i],k,j.depth,j.pairedDepth,false,0));
+            recipe.children.push_back(add(j,commands[i],k,j.depth,j.pairedDepth,false,0,""));
             if(recipe.balancedPrefix){
                 recipe.children.push_back(native.size());Job view=j;view.count=k;native.push_back(view);nativeCommands.emplace_back();
                 Log("cutoff_balanced_prefix","{\"balanced_count\":"+Number(m)+",\"prefix_count\":"+Number(k)+",\"parent\":"+Quoted(j.folder)+"}");
             }else recipe.children.push_back(add(j,commands[i],k,j.depth,j.pairedDepth,true,0,"balanced"));}
-        if(j.pairedDepth&&!pairedBalanced){recipe.children.push_back(add(j,commands[i],j.count,j.pairedDepth,0,true,0));recipe.children.push_back(add(j,commands[i],m,j.pairedDepth,0,true,0));}
+        if(j.pairedDepth&&!pairedBalanced){recipe.children.push_back(add(j,commands[i],j.count,j.pairedDepth,0,true,0,""));recipe.children.push_back(add(j,commands[i],m,j.pairedDepth,0,true,0,""));}
         recipes.push_back(recipe);
         if(recipe.equalBalancedTerms)Log("cutoff_equal_balanced_terms","{\"count\":"+Number(j.count)+",\"equal_prefix\":"+Number(m)+",\"analytic_refinement_allowance_preserved\":true}");
         if(needBalanced)Log("cutoff_staged_recipe","{\"estimator\":\"F_N+B_m-F_m+O_k-B_k\",\"N\":"+Number(j.count)+",\"m\":"+Number(m)+",\"k\":"+Number(std::max(64,j.count/64))+",\"fixed_before_samples\":true}");

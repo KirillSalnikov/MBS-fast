@@ -78,7 +78,9 @@ void ExportCompactResults(bool force=false){
         std::string round="unknown";
         const auto roundKey=current.find("\"round\":");
         if(roundKey!=std::string::npos){size_t at=roundKey+8;while(at<current.size()&&current[at]==' ')++at;const auto begin=at;
-            while(at<current.size()&&current[at]>='0'&&current[at]<='9')++at;if(at>begin)round=current.substr(begin,at-begin);}
+            while(at<current.size()&&current[at]>='0'&&current[at]<='9')++at;
+            if(at>begin)round=current.substr(begin,at-begin);
+        }
         const auto id="round_"+round+"_"+Hash(manifest.str()),relative="results/"+id,destination=publicRoot+"/"+relative;
         if(id!=lastCompactGeneration){
             PhysicalStorageScope disk;

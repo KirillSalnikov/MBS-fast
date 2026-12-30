@@ -969,7 +969,7 @@ public:
            occupied<2||width<occupied+4||width>64)return 0.;
         const Engine::CutoffSampleCounts next(n),prev(n/2);
         double base=0.,wide=0.,overhead=0.,busyOff=0.;
-        auto leg=[&](int role,int count,bool cached=false){
+        auto leg=[&](int role,int count,bool cached){
             const auto p=profiles.find(Depth{depth,0,role});
             if(p==profiles.end())return false;
             overhead+=p->second.setup;
@@ -1010,7 +1010,7 @@ public:
             }
             return false;
         };
-        if(!leg(1,n/2)||!leg(3,prev.correction)||!leg(2,prev.off,next.off==prev.off)||
+        if(!leg(1,n/2,false)||!leg(3,prev.correction,false)||!leg(2,prev.off,next.off==prev.off)||
            !leg(1,next.correction,true)||!leg(3,next.off,true)||
            wide>1.20*base||busyOff>.15*wide)return 0.;
         return 1.20*seeds.size()*(wide+overhead);
@@ -1078,7 +1078,7 @@ public:
             const auto it=planned.find(Key(r.count,r.offset,r.depth,r.pairedDepth,seed));
             return it!=planned.end()&&std::binary_search(it->second.begin(),it->second.end(),angle);
         };
-        auto missingFor=[&](const Engine::WorkRequest& r,bool requireAny,size_t* unpadded=nullptr){
+        auto missingFor=[&](const Engine::WorkRequest& r,bool requireAny,size_t* unpadded){
             bool any=true;std::vector<double> missing;
             if(requireAny)for(unsigned seed:seeds){bool found=false;for(double q:r.angles)found=found||covered(r,seed,q);any=any&&found;}
             for(double q:r.angles){bool complete=true;for(unsigned seed:seeds)complete=complete&&covered(r,seed,q);if(!complete)missing.push_back(q);}
@@ -1140,7 +1140,7 @@ public:
                 for(auto& item:leaves){auto& r=item.second;std::sort(r.angles.begin(),r.angles.end());r.angles.erase(std::unique(r.angles.begin(),r.angles.end()),r.angles.end());leaf(r);}}
         }else{
             for(const auto& request:requests){auto r=request;
-                if(!r.pairedDepth&&e.angularCache){r.angles=missingFor(r,true);if(r.angles.empty())continue;}
+                if(!r.pairedDepth&&e.angularCache){r.angles=missingFor(r,true,nullptr);if(r.angles.empty())continue;}
                 // Without the angular cache only exact native/prefix commands
                 // are reusable; decline decisions rather than assume row reuse.
                 if(!e.angularCache){result.profiled=false;}

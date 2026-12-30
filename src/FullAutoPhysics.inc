@@ -93,7 +93,7 @@ void PrepareDepthStartup(Engine& e){
     Atomic(checkpoint,Hash(payload.str())+"\n"+payload.str());
     e.Record(e.root+"/depth_startup.json","{\"order\":\"kernel-first\",\"phi\":"+Number(e.phi)+",\"kernel_pipeline\":"+(e.kernel.pipeline?std::string("true"):"false")+",\"pilot_count\":"+Number(std::min(oldPilot,64))+",\"theta_rows\":"+Number(x.size())+",\"seconds\":"+Number(Seconds()-begin)+",\"full_phi_search_deferred\":true,\"scope\":\"bounded kernel pilot before paired depth; complete phi/control selection and resource tuning follow at the selected physical depth\"}");
 }
-bool DepthPilotFailureResolved(double lower,double interval,double budget,bool terminal){
+inline bool DepthPilotFailureResolved(double lower,double interval,double budget,bool terminal){
     return lower>budget&&(!terminal||interval<=budget/4);
 }
 #include "FullAutoDepthPromotion.inc"

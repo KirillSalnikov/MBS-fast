@@ -110,7 +110,8 @@ std::string ReadValidationText(const std::string& path) { return MemoryPath(path
 std::string ReadVerifiedText(const std::string& path,const std::string& expected) { if(MemoryPath(path)){Require(FileHash(path)==expected,"memory source digest changed");return Read(path);}return ValidationFiles().VerifiedText(path,expected); }
 bool Exists(const std::string& p) { if(MemoryPath(p))return FullAutoMemoryStore::Active()->Exists(p);struct stat s;return stat(p.c_str(),&s)==0||PackedJobStore::Exists(p); }
 void RequireMutableMemoryPath(const std::string& path){
-    if(!MemoryPath(path))return;const auto canonical=FullAutoMemoryStore::Canonical(path);
+    if(!MemoryPath(path))return;
+    const auto canonical=FullAutoMemoryStore::Canonical(path);
     const auto root=FullAutoMemoryStore::Active()->Root();const auto prefix=root+"/jobs/";
     Require(canonical!=root&&canonical!=root+"/jobs","cannot mutate the memory job namespace");
     if(canonical.compare(0,prefix.size(),prefix)!=0)return;
@@ -1327,7 +1328,9 @@ struct Engine {
             // The name deliberately lacks the MBS_ prefix, so it stays out of run signatures.
             static const bool logAll=[]{const char* v=getenv("MBSDEV_LOG_ALL");return v&&std::string(v)=="1";}();
             if(noisy&&!logAll){const auto previous=memoryLogTimes.find(event);const double now=Seconds();
-                if(previous!=memoryLogTimes.end()&&now-previous->second<10)return;memoryLogTimes[event]=now;}
+                if(previous!=memoryLogTimes.end()&&now-previous->second<10)return;
+                memoryLogTimes[event]=now;
+            }
         }
         if(!journal.is_open()){
             const std::string path=root+(publicRoot.empty()?"/fullauto_history.jsonl":"/run.log");

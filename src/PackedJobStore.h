@@ -50,7 +50,9 @@ inline std::string CanonicalRoot(const std::string& root){
     static std::mutex mutex;static std::map<std::string,std::string> roots;std::lock_guard<std::mutex> lock(mutex);
     const auto found=roots.find(root);if(found!=roots.end())return found->second;
     char* resolved=realpath(root.c_str(),nullptr);if(!resolved)return root;const std::string actual=resolved;free(resolved);
-    if(roots.size()>=64)roots.clear();roots[root]=actual;return actual;
+    if(roots.size()>=64)roots.clear();
+    roots[root]=actual;
+    return actual;
 }
 inline std::string Shard(const std::string& root,const std::string& name){std::ostringstream out;out<<CanonicalRoot(root)<<"/job_packs/"<<std::hex<<std::setw(2)<<std::setfill('0')<<(Digest(name)&255)<<".pack";return out.str();}
 inline std::string Encode(const std::string& value){const char* digits="0123456789abcdef";std::string out;out.reserve(2*value.size());for(unsigned char c:value){out+=digits[c>>4];out+=digits[c&15];}return out;}
@@ -175,7 +177,11 @@ inline std::vector<std::string> Jobs(const std::string& root){
 struct Source {std::string name,bytes;bool directory=false,generated=false;struct stat stamp{};};
 inline void Collect(const std::string& folder,const std::string& prefix,std::vector<Source>& sources,uint64_t& bytes){
     DIR* directory=opendir((folder+(prefix.empty()?"":"/"+prefix)).c_str());Check(directory,"cannot list job tree");std::vector<std::string> names;
-    while(auto* entry=readdir(directory))if(std::string(entry->d_name)!="."&&std::string(entry->d_name)!="..")names.push_back(entry->d_name);closedir(directory);std::sort(names.begin(),names.end());
+    while(auto* entry=readdir(directory)){
+        if(std::string(entry->d_name)!="."&&std::string(entry->d_name)!="..")names.push_back(entry->d_name);
+    }
+    closedir(directory);
+    std::sort(names.begin(),names.end());
     for(const auto& name:names){Source source;source.name=prefix.empty()?name:prefix+"/"+name;Check(Relative(source.name),"unsafe job member");const auto path=folder+"/"+source.name;
         Check(lstat(path.c_str(),&source.stamp)==0,"job member disappeared");source.directory=S_ISDIR(source.stamp.st_mode);
         Check(source.directory||S_ISREG(source.stamp.st_mode),"symlink or special file in completed job");
@@ -197,7 +203,9 @@ inline size_t PackImpl(const std::string& folder,const std::string* preparedComp
     const auto archive=Shard(root,name);const auto packRoot=CanonicalRoot(root)+"/job_packs";
     std::vector<Source> sources;uint64_t bytes=0;
     if(preparedComplete){Check(!preparedComplete->empty(),"empty prepared completion");
-        if(preparedComplete->size()>MaximumRecordBytes)throw Oversize("prepared completion exceeds pack bound; private source retained");bytes=preparedComplete->size();}
+        if(preparedComplete->size()>MaximumRecordBytes)throw Oversize("prepared completion exceeds pack bound; private source retained");
+        bytes=preparedComplete->size();
+    }
     if(folderPresent)Collect(folder,"",sources,bytes);
     if(preparedComplete){for(const auto& source:sources)Check(source.name!="complete.txt","prepared job already has a loose completion marker");
         Source marker;marker.name="complete.txt";marker.bytes=*preparedComplete;marker.generated=true;sources.push_back(std::move(marker));}
@@ -306,6 +314,8 @@ inline size_t Extract(const std::string& folder){
         if(lstat(path.c_str(),&old)==0){Check(S_ISREG(old.st_mode),"unsafe existing export member");Descriptor previous(CheckpointRead::Open(path.c_str(),O_NOFOLLOW));Check(previous.fd>=0&&uint64_t(old.st_size)==item.second.size&&Bytes(previous.fd,0,size_t(old.st_size))==bytes,"existing export member differs");continue;}
         Check(errno==ENOENT,"cannot inspect export path");const auto temporary=path+".unpack.tmp";Descriptor output(open(temporary.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0644));Check(output.fd>=0,"cannot create exported member");Write(output.fd,bytes);Flush(output.fd);Check(rename(temporary.c_str(),path.c_str())==0,"cannot publish exported member");++created;
     }
-    for(auto at=directories.rbegin();at!=directories.rend();++at)FlushDirectory(*at);FlushDirectory(root+"/jobs");return created;
+    for(auto at=directories.rbegin();at!=directories.rend();++at)FlushDirectory(*at);
+    FlushDirectory(root+"/jobs");
+    return created;
 }
 } // namespace PackedJobStore

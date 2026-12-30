@@ -84,7 +84,7 @@ double StagedPrefixCompanion(Engine& e,int count,int depth,double angle,double f
     // Start from a short packet rather than scanning the requested grid.
     // If a scramble is missing even one leg, leave the original plan intact.
     std::set<double> possible;
-    auto common=[&](const std::string& tag,int n,bool first=false){
+    auto common=[&](const std::string& tag,int n,bool first){
         for(unsigned seed:e.seeds){
             std::set<double> seen;
             for(const auto& item:e.SamplingCandidates(n,seed,depth,0)){
@@ -104,8 +104,8 @@ double StagedPrefixCompanion(Engine& e,int count,int depth,double angle,double f
         }
         return true;
     };
-    if(!common(fast,count/2,true)||!common(fast,prior.correction)||!common(balanced,prior.correction)||
-       !common(balanced,prior.off)||!common(off,prior.off)||possible.count(fallback))return fallback;
+    if(!common(fast,count/2,true)||!common(fast,prior.correction,false)||!common(balanced,prior.correction,false)||
+       !common(balanced,prior.off,false)||!common(off,prior.off,false)||possible.count(fallback))return fallback;
     // DirectStage writes the grid before creating its first parent, even
     // when an interruption precedes the first durable native child.
     const auto oldGrid=Number(std::min(angle,fallback))+"\n"+Number(std::max(angle,fallback))+"\n";
