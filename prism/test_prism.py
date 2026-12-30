@@ -1,0 +1,70 @@
+"""Finite controller checks. No access to the site, queue, or user data."""
+import csv
+import json
+import math
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+
+def run_tests(exe, backend):
+    exe=str(Path(exe).resolve())
+    args=[exe,'--prism-fem','--method','po','--backend',backend,
+          '--particle','1','8.6','6.11','--ri','1.3194','0','--symmetry','2','6',
+          '--fullauto','.16','--wavelength-um','.4','--fullauto-theta-range','0','0',
+          '--phi-points','4','--prism-seed','8731','--pair-control','16',
+          '--threads','3','--fullauto-depth-max','14','--checkpoint','--close']
+    def cmd(directory,extra=(),rc=0,base=None):
+        p=sp.run((args if base is None else base)+list(extra)+['--output',str(directory)],
+                 stdout=sp.PIPE,stderr=sp.STDOUT,timeout=300,universal_newlines=True)
+        assert p.returncode==rc,(p.returncode,rc,p.stdout[-1200:])
+        return p.stdout
+    def read(directory):
+        a=json.loads((directory/'fullauto_status.json').read_text())
+        assert a['status']=='converged' and a['combined_error95']<=a['epsilon']
+        assert a['estimated_depth95']<=a['depth_budget']
+        assert a['interpolated_theta']==0 and a['accepted_theta']==a['requested_theta']
+        assert a['requested_theta']==a['evaluated_theta']
+        x=(directory/'mueller_fullauto.dat').read_bytes()
+        assert (directory/'mueller_evaluated.dat').read_bytes()==x
+        assert len(x.splitlines())==a['requested_theta']+1
+        for line in x.splitlines()[1:]:
+            r=list(map(float,line.split()))
+            assert len(r)==18 and r[2]>0 and all(math.isfinite(z) for z in r)
+        with open(str(directory/'prism_counts.csv')) as f:
+            s=list(csv.DictReader(f))
+            assert len(s)==a['requested_theta'] and all(int(v['seeds'])==8 for v in s)
+            assert all(float(v['combined95'])<=a['epsilon'] for v in s)
+        assert all(json.loads(z).get('event') for z in (directory/'fullauto_history.jsonl').read_text().splitlines())
+        return x
+    with tempfile.TemporaryDirectory() as folder:
+        root=Path(folder)
+        for k,arg in [('--particle','10'),('--ri','bad'),('--method','go'),('--symmetry','1')]:
+            invalid=args.copy()
+            invalid[invalid.index(k)+(2 if k=='--ri' else 1)]='0.000001' if k=='--ri' else arg
+            cmd(root/'input',rc=2,base=invalid)
+        cmd(root/'input',['--incoherent'],2)
+        assert not (root/'input').exists()
+        out=root/'ok'
+        cmd(out)
+        original=read(out)
+        cmd(out,rc=2)
+        assert original==read(out)
+        # Reconstruct a process loss between the last durable tile and publication.
+        (out/'mueller_fullauto.dat').unlink()
+        changed=args.copy()
+        changed[changed.index('--prism-seed')+1]='2174'
+        cmd(out,rc=2,base=changed)
+        cmd(out)
+        assert read(out)==original and json.loads((out/'fullauto_status.json').read_text())['resumed']
+        (out/'mueller_fullauto.dat').unlink()
+        part=next((out/'work').glob('tile-*.bin'))
+        part.write_bytes(part.read_bytes()[:-1])
+        cmd(out,rc=2)
+        assert not (out/'mueller_fullauto.dat').exists()
+        if backend=='cuda':
+            cone=args.copy();cone[cone.index('--fullauto-theta-range')+2]='.4'
+            cmd(root/'small',['--prism-tile','11'],base=cone)
+            read(root/'small')
+    print('prism fullauto checks passed on',backend)
+if __name__=='__main__':run_tests(sys.argv[1],sys.argv[2])

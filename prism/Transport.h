@@ -1,0 +1,39 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+// The ABI contains physical quantities, not FEM device types. Only Transport.cu
+// includes FEM. The controller can be compiled with an ordinary C++17 compiler.
+namespace mbsprism {
+using Cell = std::array<double,16>;
+using Samples = std::array<Cell,8>;
+using Counts = std::array<int,4>; // low, middle, high, paired depth test
+struct Model {
+    double H, D, lambda, re, im, tau, target;
+    int low, middle, depth, extra, phi, bins, seed, cap;
+    bool mixed, cpu;
+};
+struct Row {
+    Samples final{}, deeper{};
+    Counts counts{};
+    std::array<double,4> variation{};
+};
+struct Timing {
+    long long traced;
+    double transport, preparation, diffraction;
+    uint64_t peak;
+};
+class Transport {
+  public:
+    virtual ~Transport() = default;
+    virtual void fill(const std::vector<Counts>& target)=0;
+    virtual Row read(int i)const=0;
+    virtual Timing timing()const=0;
+    virtual void save(const std::string& path, double elapsed)=0;
+    virtual void load(const std::string& path)=0;
+};
+std::unique_ptr<Transport> make(const Model&,const std::vector<double>&);
+}

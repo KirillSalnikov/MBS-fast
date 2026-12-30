@@ -1,0 +1,166 @@
+#pragma once
+#include "Control.h"
+#include <cerrno>
+namespace mbsprism {
+inline void atomicFile(const fs::path& filename, const std::string& data) {
+    auto tmp=filename;tmp+=".writing";
+    std::ofstream out;
+    out.exceptions(std::ios_base::badbit|std::ios_base::failbit);
+    out.open(tmp,std::ios::out|std::ios::trunc|std::ios::binary);
+    out.write(data.data(),static_cast<std::streamsize>(data.size()));out.close();
+    fs::rename(tmp,filename);
+}
+inline std::string contents(const fs::path& p) {
+    check(fs::is_regular_file(p)&&fs::file_size(p)<(1ULL<<30),"missing or oversized file "+p.string());
+    std::ifstream in(p,std::ios::binary);check(bool(in),"cannot read "+p.string());
+    std::string data(static_cast<size_t>(fs::file_size(p)),0);
+    in.read(&data[0],static_cast<std::streamsize>(data.size()));
+    check(bool(in),"incomplete file "+p.string());
+    return data;
+}
+struct Record {
+    double theta{};
+    Statistics s{};
+    Counts counts{};
+    int depth{},phi{};
+};
+static_assert(std::is_trivially_copyable<Record>::value,"flat restart record");
+inline std::string cellLabel(int j){return "M"+std::to_string(j/4+1)+std::to_string(j%4+1);}
+inline std::string counted(int n,int m){return "["+std::to_string(n)+","+std::to_string(m)+"]";}
+struct Report {
+    const Options& o;
+    std::vector<Record> rows;
+    int lock=-1,depth=0,rounds=0,tileStart=0,tileEnd=0;
+    double start=monotonic(),prior=0.,lastWrite=0.;
+    std::string id;
+    Counts maxima{};
+    double stat=0.,ratio=0.,paired=0.,peak=0.;
+    long long traced=0;
+    bool resuming=false;
+    fs::path work;
+    Report(const Options& op):o(op),id(o.identity),work(o.out/"work"){
+        if(fs::exists(o.out)){
+            check(fs::is_directory(o.out)&&!fs::is_symlink(o.out),"invalid output directory");
+            if(!fs::is_empty(o.out)){
+                check(o.checkpoint && fs::is_regular_file(marker()),"output already exists, use a fresh path");
+                check(!fs::exists(o.out/"mueller_fullauto.dat") ||
+                      (fs::exists(o.out/"fullauto_status.json") &&
+                       contents(o.out/"fullauto_status.json").find("\"status\":\"converged\"")==std::string::npos),
+                      "refusing to overwrite a published matrix");
+                resuming=true;
+            }
+        }
+        check(!fs::is_symlink(work),"work directory must be local");
+        fs::create_directories(work);
+        lock=::open((work/"prism.lock").c_str(),O_RDWR|O_CREAT|O_NOFOLLOW,0600);
+        check(lock>=0 && flock(lock,LOCK_EX|LOCK_NB)==0,"another prism process owns this output");
+        if(resuming)restore();
+        else {
+            atomicFile(o.out/"prism_launch.json","{\"scheme\":"+quote(scheme)+",\"solver\":"+quote(solver)+
+                 ",\"fem_revision\":"+quote(femRevision)+",\"mbs_revision\":"+quote(MBS_REV)+
+                 ",\"configuration_fnv1a64\":"+quote(id)+",\"argv\":"+o.invocation+"}\n");
+        }
+    }
+    Report(const Report&)=delete;
+    ~Report(){if(lock>=0)::close(lock);}
+    double seconds()const{return prior+monotonic()-start;}
+    fs::path marker()const{return work/"prism_fem_checkpoint";}
+    fs::path tile(int j)const{return work/("tile-"+std::to_string(depth)+"-"+std::to_string(j)+".bin");}
+    fs::path prefix(int j)const{return work/("prefix-"+std::to_string(depth)+"-"+std::to_string(j)+".fem");}
+    void tally(const Record& row){
+        check(row.depth==depth && row.phi==o.phi && row.theta==o.angle(static_cast<int>(rows.size())),"tile index mismatch");
+        check(row.s.worst()<=o.statBudget() && row.s.paired<=o.depthBudget() && physical(row.s.mean),"unverified tile row");
+        rows.push_back(row);stat=std::max(stat,row.s.scaled);ratio=std::max(ratio,row.s.ratio);paired=std::max(paired,row.s.paired);
+        for(int i=0;i<4;i++)maxima[i]=std::max(maxima[i],row.counts[i]);
+    }
+    void saveIndex(){
+        if(!o.checkpoint)return;
+        auto data=std::string(scheme)+" "+id+" "+std::to_string(depth)+" "+std::to_string(rows.size())+" "+
+                  std::to_string(rounds)+" "+str(seconds())+" "+std::to_string(traced)+" "+str(peak);
+        atomicFile(marker(),data+" "+digest(data)+"\n");
+    }
+    void restore(){
+        auto content=contents(marker());
+        size_t sep=content.find_last_of(' ');
+        check(sep!=std::string::npos && content.substr(sep+1)==digest(content.substr(0,sep))+"\n","bad checkpoint index");
+        std::istringstream s(content);
+        int n;std::string version,identity;
+        check(bool(s>>version>>identity>>depth>>n>>rounds>>prior>>traced>>peak)&&version==scheme&&id==identity&&
+              n>=0 && n<=o.grid && (n==o.grid||n%o.tile==0) && depth>=o.start && depth<=o.maxDepth,
+              "incompatible prism checkpoint");
+        for(int j=0;j<n;j+=o.tile){
+            const auto part=contents(tile(j));
+            int width=std::min(n-j,o.tile);
+            size_t bytes=width*sizeof(Record);
+            check(part.size()==bytes+16&&part.substr(bytes)==digest(part.substr(0,bytes)),"damaged tile");
+            for(int k=0;k<width;k++){
+                Record r;std::memcpy(&r,part.data()+k*sizeof(r),sizeof(r));tally(r);
+            }
+        }
+    }
+    void complete(const std::vector<Record>& part,const Timing& t){
+        int j=static_cast<int>(rows.size());
+        for(const auto& r:part)tally(r);
+        traced+=t.traced;peak=std::max(peak,t.peak/1048576.);
+        if(o.checkpoint){
+            std::string data(reinterpret_cast<const char*>(part.data()),part.size()*sizeof(Record));
+            atomicFile(tile(j),data+digest(data));saveIndex();
+            std::error_code e;fs::remove(prefix(j),e);
+        }
+    }
+    void note(const std::string& event,const std::string& data){
+        std::ofstream f;
+        f.exceptions(std::ios_base::badbit|std::ios_base::failbit);
+        f.open(o.out/"fullauto_history.jsonl",std::ios::app);
+        f<<"{\"schema\":1,\"unix_seconds\":"<<str(unixTime())<<",\"elapsed_seconds\":"<<str(seconds())<<
+           ",\"method\":\"po\",\"controller_pid\":"<<getpid()<<",\"event\":"<<quote(event)<<",\"data\":"<<data<<"}\n";
+        f.close();
+    }
+    std::string status(std::string phase,double error=-1.,int evaluated=0,Counts counts={},double depthError=0.){
+        bool done=phase=="converged";
+        auto model=o.model(depth);
+        if(done){
+            counts=maxima;error=std::max(stat,ratio);depthError=paired;evaluated=o.grid;
+        }
+        for(int i=0;i<4;++i)counts[i]=std::max(maxima[i],counts[i]);
+        std::string total=error<0.?"null":str(std::max({stat,ratio,error})+o.reserve()+std::max(0.,depthError-o.depthBudget()));
+        std::string seeds="[";
+        for(int s:{11,23,37,53,71,89,107,131}){if(seeds.size()>1)seeds+=",";seeds+=std::to_string(s+o.seed);}
+        seeds+="]";
+        std::ostringstream x;
+        x<<std::setprecision(17)<<"{\"status\":"<<quote(phase)<<",\"unix_seconds\":"<<unixTime()<<",\"solver\":"<<quote(solver)
+         <<",\"method\":\"po\",\"coherent\":true,\"fem_revision\":"<<quote(femRevision)<<",\"mbs_revision\":"<<quote(MBS_REV)
+         <<",\"configuration_fnv1a64\":"<<quote(id)<<",\"controller_pid\":"<<getpid()
+         <<",\"transport_backend\":"<<quote(o.cpu?"cpu":"cuda")<<",\"precision\":"<<quote(o.mixed?"mixed":"double")
+         <<",\"round\":"<<rounds<<",\"elapsed_seconds\":"<<seconds()<<",\"requested_theta\":"<<o.grid
+         <<",\"evaluated_theta\":"<<evaluated<<",\"accepted_theta\":"<<rows.size()
+         <<",\"direct_theta\":"<<rows.size()<<",\"interpolated_theta\":0,\"theta_policy\":\"all_requested_direct\""
+         <<",\"theta_range\":["<<o.a<<","<<o.b<<"],\"H_um\":"<<o.H<<",\"D_um\":"<<o.D
+         <<",\"wavelength_um\":"<<o.lambda<<",\"ri\":["<<o.re<<","<<o.im<<"],\"seeds\":"<<seeds
+         <<",\"counts_per_seed\":"<<numbers(counts)<<",\"counts_scope\":\"level maxima including depth audit\""
+         <<",\"target_depth\":"<<depth<<",\"levels\":["<<model.low<<','<<model.middle<<','<<depth<<','<<depth+2<<"]"
+         <<",\"automatic_depth\":true,\"depth_selection_fallback\":false,\"depth_max\":"<<o.maxDepth
+         <<",\"depth_accuracy_scope\":\"paired n to n+2 at every direct angle\",\"depth_budget\":"<<o.depthBudget()
+         <<",\"estimated_depth95\":"<<std::max(paired,depthError)<<",\"phi\":"<<o.phi<<",\"phi_scope\":\"randomized conditional azimuth\""
+         <<",\"selected_cutoff\":\"paired staged, final trace tau "<<o.tau<<"\",\"cutoff_budget\":0"
+         <<",\"mirror_gamma\":true,\"rotation_beta\":2,\"rotation_gamma\":6,\"sampling\":\"prism extended\",\"pair_bins\":"<<o.bins
+         <<",\"final_checks\":"<<yes(o.finalChecks)<<",\"independent_final_validation\":false"
+         <<",\"epsilon\":"<<o.epsilon<<",\"statistical_budget\":"<<o.statBudget()<<",\"interpolation_budget\":0,\"fixed_reserve\":"<<o.reserve()
+         <<",\"error_budget_policy\":\"direct-plus-depth-reserve-v1\",\"combined_error95\":"<<total
+         <<",\"max_pointwise95_scaled_M11\":"<<(done?str(stat):"null")<<",\"max_pointwise_ratio95\":"<<(done?str(ratio):"null")
+         <<",\"max_guard_residual95_scaled_M11\":0,\"ratio_accuracy\":true,\"accuracy_scope\":"
+         <<quote(done?"production":"partial direct grid")<<",\"accuracy_resolved\":"<<yes(done)
+         <<",\"max_tile_memory_mib\":"<<peak<<",\"traced\":"<<traced<<",\"checkpoint\":"<<yes(o.checkpoint)
+         <<",\"resumed\":"<<yes(resuming)<<"}";
+        return x.str();
+    }
+    void publish(const std::string& phase,double error=-1.,int evaluated=0,Counts counts={},double depthError=0.){
+        const auto data=status(phase,error,evaluated,counts,depthError);
+        atomicFile(o.out/"execution_progress.json","{\"schema\":1,\"phase\":"+quote(phase)+",\"native_blocks_completed\":"+
+                   std::to_string(rows.size())+",\"theta_first_index\":"+std::to_string(tileStart)+",\"theta_end_index\":"+
+                   std::to_string(tileEnd)+","+data.substr(1)+"\n");
+        atomicFile(o.out/"fullauto_status.json",data+"\n");
+    }
+    void finish();
+};
+}

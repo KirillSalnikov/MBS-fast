@@ -1,0 +1,22 @@
+"""Generate a private build include tree. Never edit the user's FEM checkout."""
+import hashlib
+from pathlib import Path
+import sys
+
+REVISION='12c85dc6943d70da590f9177b5d6ea7bdbdfb476'
+here=Path(__file__).resolve().parent
+def prepare(source,dest):
+    files=(here/'fem-source.sha256').read_text().splitlines()
+    for line in files:
+        h,n=line.split(None,1)
+        data=(source/n).read_bytes()
+        if hashlib.sha256(data).hexdigest()!=h:
+            raise ValueError('Expected FEM '+REVISION+' at '+n)
+        if n=='src/multilevel.hpp':
+            key=b'class Integrator {'
+            if data.count(key)!=1:raise ValueError(n)
+            data=data.replace(key,key+b'\n    friend struct MbsAccess;',1)
+        out=dest/n
+        out.parent.mkdir(exist_ok=True,parents=True)
+        if not out.exists() or out.read_bytes()!=data:out.write_bytes(data)
+if __name__=='__main__':prepare(Path(sys.argv[1]),Path(sys.argv[2]))
