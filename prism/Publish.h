@@ -37,6 +37,9 @@ struct Report {
     double stat=0.,ratio=0.,paired=0.,peak=0.;
     long long traced=0;
     bool resuming=false;
+    int contrastCount=0;
+    double contrast=0.,contrastUpper=0.;
+
     fs::path work;
     Report(const Options& op):o(op),id(o.identity),work(o.out/"work"){
         if(fs::exists(o.out)){
@@ -76,7 +79,8 @@ struct Report {
     void saveIndex(){
         if(!o.checkpoint)return;
         auto data=std::string(scheme)+" "+id+" "+std::to_string(depth)+" "+std::to_string(rows.size())+" "+
-                  std::to_string(rounds)+" "+str(seconds())+" "+std::to_string(traced)+" "+str(peak);
+                  std::to_string(rounds)+" "+str(seconds())+" "+std::to_string(traced)+" "+str(peak)+" "+
+                  std::to_string(contrastCount)+" "+str(contrast)+" "+str(contrastUpper);
         atomicFile(marker(),data+" "+digest(data)+"\n");
     }
     void restore(){
@@ -85,8 +89,10 @@ struct Report {
         check(sep!=std::string::npos && content.substr(sep+1)==digest(content.substr(0,sep))+"\n","bad checkpoint index");
         std::istringstream s(content);
         int n;std::string version,identity;
-        check(bool(s>>version>>identity>>depth>>n>>rounds>>prior>>traced>>peak)&&version==scheme&&id==identity&&
-              n>=0 && n<=o.grid && (n==o.grid||n%o.tile==0) && depth>=o.start && depth<=o.maxDepth,
+        check(bool(s>>version>>identity>>depth>>n>>rounds>>prior>>traced>>peak>>contrastCount>>contrast>>contrastUpper)&&version==scheme&&id==identity&&
+              n>=0 && n<=o.grid && (n==o.grid||n%o.tile==0) &&
+              ((depth==0 && n==0) || (depth>=o.start && depth<=o.maxDepth && depth%2==0)) &&
+              contrastCount>=0 && contrastCount<=o.cap && contrast>=0. && contrastUpper>=contrast,
               "incompatible prism checkpoint");
         for(int j=0;j<n;j+=o.tile){
             const auto part=contents(tile(j));
@@ -142,6 +148,13 @@ struct Report {
          <<",\"counts_per_seed\":"<<numbers(counts)<<",\"counts_scope\":\"level maxima including depth audit\""
          <<",\"target_depth\":"<<depth<<",\"levels\":["<<model.low<<','<<model.middle<<','<<depth<<','<<depth+2<<"]"
          <<",\"automatic_depth\":true,\"depth_selection_fallback\":false,\"depth_max\":"<<o.maxDepth
+         <<",\"depth_start_effective\":"<<(o.explicitStart?o.start:std::max(o.start,o.depthFloor()))
+         <<",\"depth_reference\":"<<depth+2<<",\"depth_limited_to_model\":true"
+         <<",\"depth_policy\":"<<quote(o.explicitStart?"explicit_start":o.useCeiling()?"back_cone_ceiling":"local_pair")
+         <<",\"transverse_optical_depth\":"<<o.transverseOpticalDepth()<<",\"theta_tile_size\":"<<o.tile
+         <<",\"pole_six_step_count\":"<<contrastCount
+         <<",\"pole_six_step_change\":"<<(contrastCount?str(contrast):"null")
+         <<",\"pole_six_step_upper95\":"<<(contrastCount?str(contrastUpper):"null")
          <<",\"depth_accuracy_scope\":\"paired n to n+2 at every direct angle\",\"depth_budget\":"<<o.depthBudget()
          <<",\"estimated_depth95\":"<<std::max(paired,depthError)<<",\"phi\":"<<o.phi<<",\"phi_scope\":\"randomized conditional azimuth\""
          <<",\"selected_cutoff\":\"paired staged, final trace tau "<<o.tau<<"\",\"cutoff_budget\":0"

@@ -25,5 +25,8 @@ bin/mbs_prism_fem_cpu: $(OBJS) build/cpu.o
 	$(HOST) -fopenmp $^ -o $@
 bin/mbs_prism_fem_sm$(ARCH): $(OBJS) build/transport$(ARCH).o
 	$(NVCC) -std=c++17 -ccbin $(HOST) -Xcompiler -fopenmp $^ -o $@ -lcufft -lcublas
-test: cpu
+build/test_depth: TestDepth.cpp Control.h Diagnostics.h Transport.h | verify
+	$(HOST) $(CFLAGS_HOST) $< -o $@
+test: cpu build/test_depth
+	./build/test_depth
 	python3 test_prism.py bin/mbs_prism_fem_cpu cpu

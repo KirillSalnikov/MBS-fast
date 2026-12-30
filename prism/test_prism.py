@@ -61,6 +61,21 @@ def run_tests(exe, backend):
         cmd(root/'loss',rc=2)
         cmd(root/'loss',base=loss)
         assert read(root/'loss')==lossy
+        # Recreate an interrupted initial depth pilot. No unapproved depth
+        # and no partially accepted rows are available on restart.
+        (root/'loss'/'mueller_fullauto.dat').unlink()
+        cp=root/'loss'/'work'/'prism_fem_checkpoint'
+        head=' '.join(cp.read_text().split()[:2])+' 0 0 0 1 0 0 0 0 0'
+        value=14695981039346656037
+        for b in head.encode():
+            value=((value^b)*1099511628211)&((1<<64)-1)
+        cp.write_text(head+' '+('%016x'%value)+'\n')
+        cmd(root/'loss',base=loss)
+        replay=json.loads((root/'loss'/'fullauto_status.json').read_text())
+        assert replay['resumed'] and replay['target_depth']>=6
+        assert replay['depth_reference']==replay['target_depth']+2
+        assert replay['pole_six_step_count']==0 and replay['depth_policy']=='local_pair'
+        assert replay['requested_theta']==1 and replay['status']=='converged'
         # Reconstruct a process loss between the last durable tile and publication.
         (out/'mueller_fullauto.dat').unlink()
         changed=args.copy()

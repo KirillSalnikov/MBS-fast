@@ -22,7 +22,7 @@ namespace mbsprism {
 namespace fs=std::filesystem;
 constexpr char femRevision[]="ffbc03e4f4fdc89fae5bc7d5e0764cee18d113b1";
 constexpr char solver[]="MBS-fast / FEM projected pairs";
-constexpr char scheme[]="fem-prism-direct-2";
+constexpr char scheme[]="fem-prism-direct-3";
 constexpr double pi=3.1415926535897932384626433832795;
 inline void check(bool valid,const std::string& msg){if(!valid)throw std::runtime_error(msg);}
 inline std::string str(double value){
@@ -60,6 +60,17 @@ struct Options {
     bool mixed=true,cpu=false,checkpoint=false,finalChecks=true,explicitStart=false;
     fs::path out;
     std::string identity,invocation;
+    // A short n:n+2 test can miss a family returning after several facet
+    // encounters. In an optically thin rear cone, test against the requested
+    // ceiling. This bounds the comparison depth, not the physical series.
+    double transverseOpticalDepth()const{return (4.*pi)*im*D/lambda;}
+    bool useCeiling()const{
+        return !explicitStart && b>=175. && maxDepth>20 && transverseOpticalDepth()<.1;
+    }
+    int depthFloor()const{
+        const int base=std::min(maxDepth,b>=145.?18:6);
+        return useCeiling()?std::max(base,maxDepth-2):base;
+    }
     double depthBudget()const{return .25*epsilon;}
     double reserve()const{return .2744140625*epsilon;}
     // Do not consume the whole interpolation allowance merely because
@@ -68,10 +79,14 @@ struct Options {
     double statBudget()const{return (b>=145.?.40:.53)*epsilon;}
     double angle(int j)const{return j==0?a:j==grid-1?b:a+(b-a)*j/(grid-1);}
     Model model(int n,bool pilot=false)const{
-        return {H,D,lambda,re,im,tau,statBudget(),std::min(n,6),std::min(n,12),n,n+2,
+        // Screened depth captures strong returning paths before the expensive
+        // unscreened difference. Equal-prefix subtraction keeps the fine target.
+        const int middle=n>=24?24:std::min(n,12);
+        return {H,D,lambda,re,im,tau,statBudget(),std::min(n,6),middle,n,n+2,
                 phi,bins,seed+(pilot?131071:0),cap,mixed,cpu};
     }
     Options(int argc,char**argv){
+        bool customTile=false;
         bool enabled=false,coherent=false,solid=false,symmetry=false,wave=false,material=false;
         std::set<std::string> seen;
         std::string sig=std::string(scheme)+" "+femRevision+" "+MBS_REV;
@@ -122,7 +137,7 @@ struct Options {
             else if(k=="--max-orientations")cap=integer(1024,16777216);
             else if(k=="--trace-cutoff-jones")tau=real();
             else if(k=="--prism-precision"){auto v=text();check(v=="double"||v=="mixed","precision");mixed=v=="mixed";}
-            else if(k=="--prism-tile")tile=integer(1,1536);
+            else if(k=="--prism-tile"){tile=integer(1,2048);customTile=true;}
             else if(k=="--checkpoint")checkpoint=true;
             else if(k=="--close"){}
             else if(k=="--output")out=text();
@@ -141,6 +156,9 @@ struct Options {
         check(tau>=0.&&tau<=1e-7&&epsilon>0.&&epsilon<=.2&&a>=0.&&a<=b&&b<=180.,"invalid cutoff, range or target");
         check(dyadic(phi)&&dyadic(cap)&&!out.empty()&&out.filename()!=".."&&out.filename()!=".","invalid phi, sample limit or output path");
         if(cpu)mixed=false;
+        // The diffraction kernel subtiles detectors independently. Sharing
+        // a wider set of angles reuses the costly incidence traces in depth.
+        if(!cpu && !customTile && memory>=1024 && useCeiling())tile=2048;
         if(!threads)threads=std::min(16,omp_get_max_threads());
         omp_set_num_threads(threads);
         double n=std::ceil((b-a)*pi/180.*16.*std::hypot(H,D)/lambda);

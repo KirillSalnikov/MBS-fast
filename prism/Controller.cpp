@@ -72,15 +72,19 @@ int select(Report& out,int first){
     auto x=pilotGrid(o);
     // A small n to n+2 difference need not precede a small later pair.
     // For side and backward scattering the 16 -> 18 family can be dominant.
-    const int lower=std::min(o.maxDepth,o.b>=145.?18:6);
+    const int lower=o.depthFloor();
     int n=o.explicitStart?first:std::max(first,lower);
     for(;;n+=2){
         check(n<=o.maxDepth,"no resolved depth within the requested interval");
-        out.depth=n;out.publish("depth_selection");
+        out.depth=n;
+        out.contrastCount=0;out.contrast=out.contrastUpper=0.;
+        out.publish("depth_selection");
         auto m=o.model(n,true);
         auto transport=make(m,x);
-        int count=std::min(o.cap,n>=14?1024:512);
-        bool accept=false;
+        // Grow a small pilot only if its uncertainty changes the decision.
+        // Every output angle still has to pass the full paired test.
+        int count=std::min(o.cap,o.useCeiling()?256:(n>=14?1024:512));
+        bool accept=false,provisional=false;
         for(;;){
             std::vector<Counts> k(x.size(),{count,count,count,count});
             transport->fill(k);
@@ -96,13 +100,35 @@ int select(Report& out,int first){
                      ",\"passed\":"+yes(upper<=o.depthBudget())+"}");
             std::cout<<"n="<<n<<" vs "<<n+2<<" theta="<<where<<" depth95="<<upper<<" samples="<<count<<std::endl;
             if(upper<=o.depthBudget()){accept=true;break;}
-            if(diff>1.3*o.depthBudget()||count>=std::min(o.cap,2048))break;
+            // The first ceiling pair is only a pilot. If uncertainty, rather
+            // than a resolved discrepancy, dominates, refine it in the final
+            // all-angle run instead of repeating all pilot directions.
+            if(o.useCeiling() && n==o.maxDepth-2 && diff<=o.depthBudget()){
+                provisional=true;break;
+            }
+            if((diff>1.3*o.depthBudget() && (!o.useCeiling() || count>=1024))
+                || count>=std::min(o.cap,2048))break;
             count*=2;
         }
         if(interrupted)return 0;
         if(n<lower){n=lower-2;continue;}
-        if(accept)return n;
-        if(n==o.maxDepth) {
+        if(accept||provisional||n==o.maxDepth){
+            // A short paired difference is a local check. Log an independent
+            // diagnostic over six orders at the pole to expose plateaus.
+            // Compare common pilot shifts, never add this to the estimate.
+            if(o.b==180. && n>=18 && o.transverseOpticalDepth()<.1){
+                const auto ref=transport->read(int(x.size()-1)).final;
+                transport.reset();
+                auto probe=make(o.model(n-6,true),std::vector<double>{180.});
+                probe->fill(std::vector<Counts>(1,{count,count,count,count}));
+                auto diff=measure(probe->read(0).final,ref);
+                out.contrastCount=count;out.contrast=diff.change;out.contrastUpper=diff.paired;
+                out.note("pole_six_step","{\"theta_deg\":180,\"lower\":"+std::to_string(n-6)+
+                   ",\"depth\":"+std::to_string(n)+",\"samples_per_seed\":"+std::to_string(count)+
+                   ",\"change\":"+str(diff.change)+",\"upper95\":"+str(diff.paired)+"}");
+            }
+            if(interrupted)return 0;
+            if(accept)return n;
             // A noisy pilot can fail. The final paired test remains compulsory.
             out.note("depth_pending","{\"depth\":"+std::to_string(n)+"}");
             return n;
@@ -209,7 +235,11 @@ Decision process(Report& out){
 }
 int run(Report& out){
     const auto& o=out.o;
-    if(!out.resuming){
+    if(!out.resuming||!out.depth){
+        // A crash during a long depth pilot must remain restartable without
+        // ever promoting a partially checked candidate into an output depth.
+        out.depth=0;
+        out.saveIndex();
         out.depth=select(out,o.start);
         if(!out.depth){out.depth=o.start;out.publish("stopped");return 130;}
         out.saveIndex();
