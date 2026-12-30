@@ -21,6 +21,7 @@
 namespace mbsprism {
 namespace fs=std::filesystem;
 constexpr char femRevision[]="ffbc03e4f4fdc89fae5bc7d5e0764cee18d113b1";
+constexpr char tileRelease[]="26c844a49777df5b6f0e0dcb50fa2043a9cc1a7a";
 constexpr char solver[]="MBS-fast / FEM projected pairs";
 constexpr char scheme[]="fem-prism-direct-3";
 constexpr double pi=3.1415926535897932384626433832795;
@@ -59,7 +60,8 @@ struct Options {
     int tile=1024,checkpointSeconds=300,memory=1024,grid=0;
     bool joinDepth=false,shortPilot=false,independentDepth=false;
     bool mixed=true,cpu=false,checkpoint=false,finalChecks=true,explicitStart=false;
-    fs::path out;
+    fs::path out,importTiles;
+    std::string priorIdentity;
     std::vector<double> explicitAngles;
     std::string readGrid(const std::string& path){
         check(fs::is_regular_file(path)&&fs::file_size(path)<=64u*1024u*1024u,
@@ -120,6 +122,7 @@ struct Options {
         bool enabled=false,coherent=false,solid=false,symmetry=false,wave=false,material=false;
         std::set<std::string> seen;
         std::string sig=std::string(scheme)+" "+femRevision+" "+MBS_REV;
+        const auto prefixBytes=sig.size();
         invocation="[";
         for(int i=1;i<argc;++i){
             const int pos=i;
@@ -172,6 +175,7 @@ struct Options {
             else if(k=="--prism-independent-depth")independentDepth=true;
             else if(k=="--prism-join-depth")joinDepth=true;
             else if(k=="--prism-short-pilot")shortPilot=true;
+            else if(k=="--prism-import-tiles"){importTiles=text();check(!importTiles.empty(),"empty checkpoint source");}
             else if(k=="--checkpoint")checkpoint=true;
             else if(k=="--close"){}
             else if(k=="--output")out=text();
@@ -179,7 +183,7 @@ struct Options {
             for(int j=pos;j<=i;++j){
                 if(j>1)invocation+=",";
                 invocation+=quote(argv[j]);
-                if(k!="--output" && k!="--close" && k!="--fullauto-checkpoint-seconds" && k!="--threads" &&
+                if(k!="--prism-import-tiles" && k!="--output" && k!="--close" && k!="--fullauto-checkpoint-seconds" && k!="--threads" &&
                    k!="--fullauto-dispatch-threads" && k!="--fullauto-max-rounds")sig+=" "+quote(argv[j]);
             }
         }
@@ -212,6 +216,8 @@ struct Options {
             check(n<=999999,"angular grid too large");
             grid=(a==b)?1:1+std::max(32,int(n));
         }else grid=static_cast<int>(explicitAngles.size());
+        check(importTiles.empty() || checkpoint,"--prism-import-tiles requires --checkpoint");
+        priorIdentity=digest(std::string(scheme)+" "+femRevision+" "+tileRelease+sig.substr(prefixBytes));
         identity=digest(sig);
     }
 };

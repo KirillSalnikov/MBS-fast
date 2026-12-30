@@ -37,6 +37,9 @@ struct Report {
     double stat=0.,ratio=0.,paired=0.,peak=0.;
     long long traced=0;
     bool resuming=false;
+    int importedRows=0,importedDepth=0;
+    double importedSeconds=0.;
+    std::string importedRevision;
     int contrastCount=0;
     double contrast=0.,contrastUpper=0.;
 
@@ -57,11 +60,31 @@ struct Report {
         fs::create_directories(work);
         lock=::open((work/"prism.lock").c_str(),O_RDWR|O_CREAT|O_NOFOLLOW,0600);
         check(lock>=0 && flock(lock,LOCK_EX|LOCK_NB)==0,"another prism process owns this output");
-        if(resuming)restore();
-        else {
+        if(resuming){
+            restore();
+            if(fs::exists(work/"import.tsv")){
+                std::istringstream meta(contents(work/"import.tsv"));
+                check(bool(meta>>importedRevision>>importedRows>>importedDepth>>importedSeconds) &&
+                      (importedRevision==tileRelease || importedRevision==MBS_REV) &&
+                      importedRows>0 && importedRows<=o.grid && importedDepth>=o.start &&
+                      importedDepth<=o.maxDepth && importedSeconds>=0.,"invalid imported block metadata");
+            }
+        }else {
             atomicFile(o.out/"prism_launch.json","{\"scheme\":"+quote(scheme)+",\"solver\":"+quote(solver)+
                  ",\"fem_revision\":"+quote(femRevision)+",\"mbs_revision\":"+quote(MBS_REV)+
                  ",\"configuration_fnv1a64\":"+quote(id)+",\"argv\":"+o.invocation+"}\n");
+            if(!o.importTiles.empty()){
+                restore(true);
+                // Only complete, validated blocks are copied. The old
+                // controller and its in-progress orientation sums stay intact.
+                resuming=true;
+                atomicFile(work/"import.tsv",importedRevision+" "+std::to_string(importedRows)+" "+
+                           std::to_string(importedDepth)+" "+str(importedSeconds)+"\n");
+                saveIndex();
+                note("import_verified_tiles","{\"source_revision\":"+quote(importedRevision)+
+                     ",\"rows\":"+std::to_string(importedRows)+",\"depth\":"+std::to_string(importedDepth)+
+                     ",\"prior_seconds\":"+str(importedSeconds)+"}");
+            }
         }
     }
     Report(const Report&)=delete;
@@ -83,26 +106,55 @@ struct Report {
                   std::to_string(contrastCount)+" "+str(contrast)+" "+str(contrastUpper);
         atomicFile(marker(),data+" "+digest(data)+"\n");
     }
-    void restore(){
-        auto content=contents(marker());
+    void restore(bool importing=false){
+        const auto dir=importing?o.importTiles/"work":work;
+        if(importing)
+            check(fs::is_directory(dir) && !fs::is_symlink(o.importTiles) && !fs::is_symlink(dir) &&
+                  !fs::equivalent(dir,work),"expected a separate saved prism folder");
+        const auto index=dir/marker().filename();
+        check(!fs::is_symlink(index),"invalid checkpoint path");
+        auto content=contents(index);
         size_t sep=content.find_last_of(' ');
         check(sep!=std::string::npos && content.substr(sep+1)==digest(content.substr(0,sep))+"\n","bad checkpoint index");
         std::istringstream s(content);
         int n;std::string version,identity;
-        check(bool(s>>version>>identity>>depth>>n>>rounds>>prior>>traced>>peak>>contrastCount>>contrast>>contrastUpper)&&version==scheme&&id==identity&&
+        check(bool(s>>version>>identity>>depth>>n>>rounds>>prior>>traced>>peak>>contrastCount>>contrast>>contrastUpper)&&version==scheme&&
+              (id==identity || (importing && o.priorIdentity==identity)) &&
+              (rounds>=0 && prior>=0. && traced>=0 && peak>=0.) &&
               n>=0 && n<=o.grid && (n==o.grid||n%o.tile==0) &&
               ((depth==0 && n==0) || (depth>=o.start && depth<=o.maxDepth && depth%2==0)) &&
               contrastCount>=0 && contrastCount<=o.cap && contrast>=0. && contrastUpper>=contrast,
               "incompatible prism checkpoint");
+        if(importing){
+            check(n>0 && !fs::is_symlink(o.importTiles/"prism_launch.json"),"no verified blocks in source");
+            const auto launch=contents(o.importTiles/"prism_launch.json");
+            importedRevision=id==identity?MBS_REV:tileRelease;
+            const auto prefix=std::string("{\"scheme\":")+quote(scheme)+",\"solver\":"+quote(solver)+
+                     ",\"fem_revision\":"+quote(femRevision)+",\"mbs_revision\":"+quote(importedRevision)+
+                     ",\"configuration_fnv1a64\":"+quote(identity)+",\"argv\":[";
+            check(launch.compare(0,prefix.size(),prefix)==0,"inconsistent publication metadata");
+            importedRows=n;importedDepth=depth;importedSeconds=prior;
+        }
         for(int j=0;j<n;j+=o.tile){
-            const auto part=contents(tile(j));
+            const auto path=dir/tile(j).filename();
+            check(!fs::is_symlink(path),"invalid tile path");
+            const auto part=contents(path);
             int width=std::min(n-j,o.tile);
             size_t bytes=width*sizeof(Record);
             check(part.size()==bytes+16&&part.substr(bytes)==digest(part.substr(0,bytes)),"damaged tile");
             for(int k=0;k<width;k++){
-                Record r;std::memcpy(&r,part.data()+k*sizeof(r),sizeof(r));tally(r);
+                Record r;std::memcpy(&r,part.data()+k*sizeof(r),sizeof(r));
+                for(int l=0;l<4;l++){
+                    check(dyadic(r.counts[l])&&r.counts[l]>=128&&r.counts[l]<=o.cap&&
+                          (l==0||r.counts[l]<=r.counts[l-1]),"invalid saved prefix length");
+                }
+                check(r.s.scaled>=0. && r.s.ratio>=0. && r.s.paired>=r.s.change && r.s.change>=0.,
+                      "invalid saved uncertainty");
+                tally(r);
             }
+            if(importing)atomicFile(tile(j),part);
         }
+        if(importing)check(contents(index)==content,"source changed during copy");
     }
     void complete(const std::vector<Record>& part,const Timing& t){
         int j=static_cast<int>(rows.size());
@@ -153,6 +205,8 @@ struct Report {
          <<",\"depth_reference\":"<<depth+2<<",\"depth_limited_to_model\":true"
          <<",\"depth_policy\":"<<quote(o.explicitStart?"explicit_start":o.useCeiling()?"back_cone_ceiling":"local_pair")
          <<",\"transverse_optical_depth\":"<<o.transverseOpticalDepth()<<",\"theta_tile_size\":"<<o.tile
+         <<",\"imported_theta\":"<<importedRows<<",\"imported_depth\":"<<importedDepth
+         <<",\"imported_seconds\":"<<importedSeconds<<",\"imported_revision\":"<<quote(importedRevision)
          <<",\"joint_depth_requested\":"<<yes(o.joinDepth)<<",\"unscreened_pilot_only\":"<<yes(o.shortPilot)
          <<",\"pole_six_step_count\":"<<contrastCount
          <<",\"pole_six_step_change\":"<<(contrastCount?str(contrast):"null")

@@ -13,6 +13,22 @@ struct Statistics {
     double scaled=0.,ratio=0.,paired=0.,change=0.;
     double worst()const{return std::max(scaled,ratio);}
 };
+// A wide interval calls for more orientations. The largest observed
+// shift and the largest upper bound need not belong to the same entry.
+// For the entry with the largest shift, paired - change is an upper
+// bound on its own half-width. Do not reject an entire depth from a
+// large but noisy shift on one of thousands of detector angles.
+inline bool rejectDepth(const Statistics& s,int count,int cap,double budget){
+    if(s.paired<=budget)return false;
+    if(count>=std::min(cap,65536))return true;
+    const double marginBound=std::max(0.,s.paired-s.change);
+    return count>=2048 && s.change>budget+2.*marginBound && s.worst()<=std::max(.05,2.*budget);
+}
+// A pilot is only for scheduling. A marginal estimate with a broad
+// interval must pass the full per-angle test just like an accepted pilot.
+inline bool refineOnGrid(double shift,double upper,double budget){
+    return shift<=budget || shift-budget<=2.*std::max(0.,upper-shift);
+}
 inline Cell meanOf(const Samples& a) {
     Cell m{};
     for(auto& row:a)for(int j=0;j<16;++j){

@@ -69,6 +69,20 @@ def run_tests(exe, backend):
             cmd(pairdir,rc=2)
             cmd(pairdir,extra)
             assert read(pairdir)==paired
+        # Only complete tiles are eligible. The copy is independent of its parent.
+        source_idx=out/'work'/'prism_fem_checkpoint'
+        old_index=source_idx.read_bytes()
+        cmd(root/'child',['--prism-import-tiles',str(out)])
+        assert read(root/'child')==original and source_idx.read_bytes()==old_index
+        md=json.loads((root/'child'/'fullauto_status.json').read_text())
+        assert md['imported_theta']==1 and md['imported_depth']==md['target_depth']
+        (root/'child'/'mueller_fullauto.dat').unlink()
+        cmd(root/'child')
+        assert read(root/'child')==original
+        changed=args.copy()
+        changed[changed.index('--wavelength-um')+1]='.41'
+        cmd(root/'wrong-parent',['--prism-import-tiles',str(out)],2,changed)
+        assert not (root/'wrong-parent'/'mueller_fullauto.dat').exists()
         theta=root/'theta.txt'
         custom=args.copy()
         idx=custom.index('--fullauto-theta-range')
@@ -127,6 +141,8 @@ def run_tests(exe, backend):
         (out/'mueller_fullauto.dat').unlink()
         part=next((out/'work').glob('tile-*.bin'))
         part.write_bytes(part.read_bytes()[:-1])
+        cmd(root/'corrupt-parent',['--prism-import-tiles',str(out)],2)
+        assert not (root/'corrupt-parent'/'mueller_fullauto.dat').exists()
         cmd(out,rc=2)
         assert not (out/'mueller_fullauto.dat').exists()
         if backend=='cuda':

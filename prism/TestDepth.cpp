@@ -29,5 +29,19 @@ int main(){
     check(fixture(".532","0",28,0,"180",512).tile==1024,"small RAM");
     check(fixture(".532","0",28,0,"180",1024,51).tile==51,"custom tile");
     check(weak.grid==4805&&weak.depthBudget()==.01&&weak.statBudget()==.016,"unchanged grid and budget");
+    check(refineOnGrid(.02184,.06048,.01),"noisy 174.75-degree pilot");
+    check(!refineOnGrid(.031,.035,.01),"resolved pilot");
+    Statistics s{};
+    s.change=.018;s.paired=.055;s.scaled=.18;
+    check(!rejectDepth(s,512,1<<20,.01),"no premature global restart");
+    check(!rejectDepth(s,8192,1<<20,.01),"uncertain at doubled sample");
+    s.scaled=.01;s.change=.012;s.paired=.016;
+    check(!rejectDepth(s,16384,1<<20,.01),"crossing interval");
+    s.paired=.0128;
+    check(rejectDepth(s,4096,1<<20,.01),"resolved increase");
+    s.change=.006;s.paired=.011;
+    check(rejectDepth(s,65536,1<<20,.01)&&rejectDepth(s,512,512,.01),"finite limit");
+    s.paired=.01;
+    check(!rejectDepth(s,65536,1<<20,.01),"tight resolved bound");
     std::cout<<"depth policy and grid passed\n";
 }

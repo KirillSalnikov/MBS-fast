@@ -104,11 +104,16 @@ int select(Report& out,int first){
             // The first ceiling pair is only a pilot. If uncertainty, rather
             // than a resolved discrepancy, dominates, refine it in the final
             // all-angle run instead of repeating all pilot directions.
-            if(o.useCeiling() && n==o.maxDepth-2 && diff<=o.depthBudget()){
+            const bool uncertain=refineOnGrid(diff,upper,o.depthBudget());
+            if((o.useCeiling() && n==o.maxDepth-2 && uncertain) ||
+               (n==o.maxDepth && n>=18 && o.b>=145.)){
                 provisional=true;break;
             }
-            if((diff>1.3*o.depthBudget() && (!o.useCeiling() || count>=1024))
-                || count>=std::min(o.cap,2048))break;
+            if(count>=std::min(o.cap,2048)){
+                provisional=uncertain && n>=18 && o.b>=145.;
+                break;
+            }
+            if(diff>1.3*o.depthBudget() && !uncertain && (!o.useCeiling() || count>=1024))break;
             count*=2;
         }
         if(interrupted)return 0;
@@ -147,10 +152,7 @@ Decision decide(const Options& o,const Row& row,const Statistics& s,Counts& coun
     Counts k=row.counts;
     auto increase=[&](int i){k[i]=std::min(2*k[i],o.cap);};
     if(!depth){
-        if(row.counts[3]>=512 && (s.change>1.6*o.depthBudget() ||
-           (s.change>o.depthBudget() && s.paired-s.change<.25*o.depthBudget())))
-            return Decision::deeper;
-        if(row.counts[3]>=8192 || row.counts[3]>=o.cap)return Decision::deeper;
+        if(rejectDepth(s,row.counts[3],o.cap,o.depthBudget()))return Decision::deeper;
         increase(3);
     }
     if(!stable||!valid){
@@ -195,6 +197,8 @@ Decision process(Report& out){
         bool more=false,badDepth=false,stuck=false;
         int remain=0;
         Counts maxima{};
+        int doubtful=0,largeCount=0;
+        double maxShift=0.,largeAngle=x[0],largeUpper=0.;
         double error=0.,depth=0.,worst=x[0],worstDepth=x[0];
         for(size_t i=0;i<width;++i){
             auto r=transport->read(int(i));auto s=measure(r);
@@ -204,6 +208,12 @@ Decision process(Report& out){
             if(s.worst()>error){error=s.worst();worst=x[i];}
             if(s.paired>depth){depth=s.paired;worstDepth=x[i];}
             auto decision=decide(o,r,s,targets[i]);
+            if(s.paired>o.depthBudget()){
+                if(decision==Decision::more)++doubtful;
+                if(s.change>maxShift){
+                    maxShift=s.change;largeUpper=s.paired;largeAngle=x[i];largeCount=r.counts[3];
+                }
+            }
             more|=decision==Decision::more;
             badDepth|=decision==Decision::deeper;
             stuck|=decision==Decision::unresolved;
@@ -215,6 +225,9 @@ Decision process(Report& out){
           ",\"theta_index_range\":"+counted(j,end-1)+",\"theta_range\":["+str(x.front())+","+str(x.back())+
           "],\"remaining_in_tile\":"+std::to_string(remain)+",\"counts_per_seed\":"+numbers(maxima)+
           ",\"paired_depth95\":"+str(depth)+",\"theta_depth\":"+str(worstDepth)+",\"theta_stat\":"+str(worst)+
+          ",\"depth_points_refining\":"+std::to_string(doubtful)+",\"depth_escalation\":"+yes(badDepth)+
+          ",\"max_pending_depth_shift\":"+str(maxShift)+",\"shift_angle\":"+str(largeAngle)+
+          ",\"shift_upper95\":"+str(largeUpper)+",\"shift_samples_per_seed\":"+std::to_string(largeCount)+
           ",\"target_depth\":"+std::to_string(out.depth)+",\"phi\":"+std::to_string(o.phi)+
           ",\"estimated95\":"+str(error)+",\"combined_error95\":"+str(std::max(out.stat,std::max(out.ratio,error))+o.reserve()+std::max(0.,depth-o.depthBudget()))+
           ",\"output_statistics_pass\":"+yes(error<=o.statBudget())+",\"depth_pass\":"+yes(depth<=o.depthBudget())+
