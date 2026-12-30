@@ -162,20 +162,33 @@ class Engine final : public Transport {
     // With equal prefix lengths all cheap levels telescope out. No
     // screened fields are needed to measure the two unscreened means.
     void fillPilot(int count,bool audit)override{
-        if(!eik::powerOfTwo(count)||count<128||count>c.maxSamples)
-            throw std::invalid_argument("invalid depth pilot length");
+        fillPilot(std::vector<int>(c.theta.size(),count),audit);
+    }
+    void fillPilot(const std::vector<int>& counts,bool audit)override{
         const auto& rows=eik::MbsAccess::rows(*integrator);
-        for(const auto& row:rows)
+        if(counts.size()!=rows.size())throw std::invalid_argument("missing depth pilot targets");
+        std::vector<eik::Counts> targets;
+        targets.reserve(rows.size());
+        for(size_t i=0;i<rows.size();++i){
+            const auto& row=rows[i];
+            const int count=counts[i];
+            if(!eik::powerOfTwo(count)||count<128||count>c.maxSamples)
+                throw std::invalid_argument("invalid depth pilot length");
             if(row.count(0)||row.count(1)||row.count(2)>count||
                row.count(3)!=(audit?row.count(2):0))
                 throw std::invalid_argument("invalid depth pilot prefix");
-        high(std::vector<eik::Counts>(rows.size(),{count,count,count,count}),audit);
+            targets.push_back({count,count,count,count});
+        }
+        // Already resolved rows retain both sums. The integrator traces
+        // only the missing suffix for rows whose target has increased.
+        high(targets,audit);
     }
     Row readPilot(int i,bool audit)const override{
         Row out;
         const auto& r=eik::MbsAccess::rows(*integrator).at(i);
         const int n=r.count(2);
         if(n<=0 || (audit && r.count(3)!=n))throw std::logic_error("incomplete depth pilot");
+        out.counts={0,0,n,audit?n:0};
         const auto& a=r.prefix[2].at(n);
         const auto& b=r.prefix[audit?3:2].at(n);
         for(int k=0;k<8;++k)for(int j=0;j<16;++j){

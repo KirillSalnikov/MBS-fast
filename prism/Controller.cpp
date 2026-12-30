@@ -80,23 +80,55 @@ int selectExtended(Report& out,int first) {
         out.publish("depth_selection");
         auto m=o.model(n,true);
         auto transport=make(m,x);
-        const int count=128;
-        transport->fillPilot(count,true);
-        double shift=0.,upper=0.,where=x[0];
-        for(size_t i=0;i<x.size();++i){
-            auto s=measure(transport->readPilot(int(i),true));
-            shift=std::max(shift,s.change);
-            if(s.paired>upper){upper=s.paired;where=x[i];}
+        std::vector<int> counts(x.size(),pilotStart);
+        std::vector<Statistics> rows(x.size());
+        for(;;){
+            transport->fillPilot(counts,true);
+            double shift=0.,upper=0.;
+            size_t worst=0,changed=0;
+            int samples=0;
+            long long total=0;
+            for(size_t i=0;i<x.size();++i){
+                auto r=transport->readPilot(int(i),true);
+                check(r.counts[2]==counts[i]&&r.counts[3]==counts[i],"pilot prefix length mismatch");
+                rows[i]=measure(r);
+                if(rows[i].change>shift){shift=rows[i].change;changed=i;}
+                if(rows[i].paired>upper){upper=rows[i].paired;worst=i;}
+                samples=std::max(samples,counts[i]);
+                total+=counts[i];
+            }
+            auto targets=counts;
+            const auto action=depthPilotStep(rows,o.depthBudget(),o.cap,targets);
+            const bool passed=action==PilotAction::accept;
+            const char* decision=passed?"accept":action==PilotAction::deepen?"shift_exceeds_budget":
+                action==PilotAction::refine?"extend_uncertain_angles":"sample_limit";
+            std::string extra="[";
+            int active=0;
+            for(size_t i=0;i<x.size();++i)if(targets[i]>counts[i]){
+                if(active++)extra+=",";
+                extra+=str(x[i]);
+            }
+            extra+="]";
+            out.note("depth_trial","{\"depth\":"+std::to_string(n)+",\"reference\":"+std::to_string(m.extra)+
+                     ",\"samples_per_seed\":"+std::to_string(samples)+",\"total_theta\":"+std::to_string(x.size())+
+                     ",\"angle_samples_per_seed\":"+std::to_string(total)+
+                     ",\"paired_angle_orientations\":"+std::to_string(transport->timing().joined)+
+                     ",\"change\":"+str(shift)+",\"change_theta_deg\":"+str(x[changed])+
+                     ",\"paired_depth95\":"+str(upper)+",\"theta_deg\":"+str(x[worst])+
+                     ",\"depth_budget\":"+str(o.depthBudget())+",\"decision\":"+quote(decision)+
+                     ",\"extend_theta_deg\":"+extra+",\"passed\":"+yes(passed)+"}");
+            std::cout<<"n="<<n<<" vs "<<m.extra<<" theta="<<x[worst]<<" change="<<shift
+                     <<" depth95="<<upper<<" samples="<<samples<<" extend="<<active
+                     <<" decision="<<decision<<std::endl;
+            if(interrupted)return 0;
+            if(action==PilotAction::refine){counts.swap(targets);continue;}
+            if(passed)return n;
+            if(n==o.maxDepth){
+                out.note("depth_pending","{\"depth\":"+std::to_string(n)+"}");
+                return n; // Publication still requires a paired pass at every angle.
+            }
+            break;
         }
-        const bool passed=upper<=o.depthBudget();
-        out.note("depth_trial","{\"depth\":"+std::to_string(n)+",\"reference\":"+std::to_string(m.extra)+
-                 ",\"samples_per_seed\":"+std::to_string(count)+",\"total_theta\":"+std::to_string(x.size())+
-                 ",\"paired_angle_orientations\":"+std::to_string(transport->timing().joined)+
-                 ",\"change\":"+str(shift)+",\"paired_depth95\":"+str(upper)+",\"theta_deg\":"+str(where)+
-                 ",\"passed\":"+yes(passed)+"}");
-        std::cout<<"n="<<n<<" vs "<<m.extra<<" theta="<<where<<" depth95="<<upper<<" samples="<<count<<std::endl;
-        if(interrupted)return 0;
-        if(passed||n==o.maxDepth)return n;
     }
 }
 int select(Report& out,int first){

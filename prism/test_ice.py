@@ -44,6 +44,21 @@ def main(exe, backend):
             assert p['depth_policy']=='extended_pair' and not p['checkpoint']
             assert p['estimated_depth95']<=p['depth_budget'] and p['combined_error95']<=p['epsilon']
             assert all(a.name=='prism.lock' for a in (destination/'work').iterdir())
+            history=[json.loads(line) for line in (destination/'fullauto_history.jsonl').read_text().splitlines()]
+            trials=[r['data'] for r in history if r['event']=='depth_trial']
+            assert trials and trials[0]['samples_per_seed']==128
+            for k,t in enumerate(trials):
+                assert t['depth_budget']==p['depth_budget']
+                assert t['samples_per_seed'] in (128,256,512,1024,2048)
+                assert t['angle_samples_per_seed']==t['samples_per_seed']
+                if t['decision']=='extend_uncertain_angles':
+                    assert t['extend_theta_deg']==[180] and t['change']<=p['depth_budget']<t['paired_depth95']
+                    nxt=trials[k+1]
+                    assert nxt['depth']==t['depth'] and nxt['samples_per_seed']==2*t['samples_per_seed']
+                else:
+                    assert t['extend_theta_deg']==[]
+                    assert t['passed']==(t['paired_depth95']<=p['depth_budget'])
+            assert any(r['event']=='round_decision' and r['data']['round_pass'] for r in history)
             line=(destination/'mueller_fullauto.dat').read_text().splitlines()[-1]
             row=list(map(float,line.split()))
             assert len(row)==18 and row[0]==180 and row[2]>0 and all(map(math.isfinite,row))

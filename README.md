@@ -62,6 +62,14 @@ gpu/bin/mbs_po_gpu_float_ds_contour --method po --particle 1 1 0.7 \
     --k-eq 40 --ri 1.3116 0 --wavelength-um 0.532 --fullauto 0.04 --output results/FA40
 ```
 
+For **direct coherent PO over 0–180°**, the optional
+[paired-depth solver](prism/README.md) handles solid columns, plates, bullets,
+droxtals and convex meshes. Its extended mode compares two depths on shared
+orientations. During depth selection it adds samples only at angles where
+uncertainty prevents a decision. Every output angle must then pass the
+paired check. This mode requires the pinned FEM sources at build time and
+runs without checkpoints.
+
 For **solid hexagonal columns** (type 1), add `--prism-backscatter` to a
 coherent PO run to sample the narrow backward peak on CPU or CUDA.
 Use `--prism-azimuth` for conditional detector sampling across scattering

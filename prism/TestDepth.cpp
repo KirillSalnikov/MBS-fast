@@ -13,7 +13,37 @@ static Options fixture(std::string wave, std::string k, int limit=28, int start=
     for(auto& s:flags)argv.push_back(s.data());
     return Options(int(argv.size()),argv.data());
 }
+static void extendedPilot(){
+    constexpr double limit=.0025;
+    std::vector<Statistics> rows(3);
+    std::vector<int> counts(3,128);
+    // Actual 60-degree pilot for a 31.62 x 20.35 bullet at 0.355 um.
+    rows[1].change=.0010962893916099392;
+    rows[1].paired=.003110033709141992;
+    rows[0].change=limit;
+    rows[0].paired=limit;
+    rows[2].change=.0032;
+    rows[2].paired=.0073;
+    auto step=[&](int cap=16384){return depthPilotStep(rows,limit,cap,counts);};
+    check(step()==PilotAction::deepen && counts==std::vector<int>({128,128,128}),
+          "a resolved discrepancy did not advance depth immediately");
+    rows[2].change=.001;
+    rows[2].paired=.003;
+    check(step()==PilotAction::refine && counts==std::vector<int>({128,256,256}),
+          "pilot changed a settled row");
+    rows[2].paired=limit;
+    for(int n:{512,1024,2048}){
+        check(step()==PilotAction::refine && counts==std::vector<int>({128,n,256}),
+              "pilot must extend only the remaining uncertain angle");
+        if(n==1024)check(step(n)==PilotAction::limit && counts[1]==n,"user sample cap ignored");
+    }
+    check(step()==PilotAction::limit && counts[1]==2048,"uncertain pilot was accepted at its cap");
+    rows[1].paired=limit;
+    check(step()==PilotAction::accept && counts==std::vector<int>({128,2048,256}),
+          "resolved pilot was not accepted");
+}
 int main(){
+    extendedPilot();
     auto weak=fixture(".532","1.4898e-9"), real=fixture(".4","0"), high=fixture("1.55",".00042407");
     check(weak.depthFloor()==26&&weak.useCeiling()&&weak.model(26).extra==28&&weak.tile==2048,"thin rear");
     check(weak.model(26).middle==24 && weak.model(26).extra==28 && high.model(18).middle==12,"paired correction");

@@ -40,6 +40,7 @@ class Transport {
     virtual void fill(const std::vector<Counts>& target)=0;
     virtual Row read(int i)const=0;
     virtual void fillPilot(int count,bool audit)=0;
+    virtual void fillPilot(const std::vector<int>& counts,bool audit)=0;
     virtual Row readPilot(int i,bool audit)const=0;
     virtual Timing timing()const=0;
     virtual void save(const std::string& path, double elapsed)=0;

@@ -13,6 +13,29 @@ struct Statistics {
     double scaled=0.,ratio=0.,paired=0.,change=0.;
     double worst()const{return std::max(scaled,ratio);}
 };
+// This is an independent scheduling pilot, never the production gate.
+// If one measured shift exceeds the budget, extra samples on the other
+// rows cannot make this depth pass the pilot. Otherwise keep settled
+// rows fixed and extend just the paired prefixes that straddle the budget.
+enum class PilotAction { accept, deepen, refine, limit };
+constexpr int pilotStart=128, pilotCeiling=2048;
+inline PilotAction depthPilotStep(const std::vector<Statistics>& rows,
+                                  double budget,int cap,std::vector<int>& counts){
+    const int limit=std::min(cap,pilotCeiling);
+    if(rows.empty()||rows.size()!=counts.size()||limit<pilotStart)
+        throw std::invalid_argument("invalid depth pilot grid");
+    bool pending=false;
+    for(size_t i=0;i<rows.size();++i){
+        if(rows[i].change>budget)return PilotAction::deepen;
+        if(rows[i].paired>budget)pending=true;
+    }
+    if(!pending)return PilotAction::accept;
+    for(size_t i=0;i<rows.size();++i)
+        if(rows[i].paired>budget && counts[i]>=limit)return PilotAction::limit;
+    for(size_t i=0;i<rows.size();++i)
+        if(rows[i].paired>budget)counts[i]=std::min(limit,2*counts[i]);
+    return PilotAction::refine;
+}
 // A wide interval calls for more orientations. The largest observed
 // shift and the largest upper bound need not belong to the same entry.
 // For the entry with the largest shift, paired - change is an upper

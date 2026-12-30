@@ -52,6 +52,39 @@ void test(int n,int phi,double loss,bool cpu,bool mixed){
         try{check->readPilot(0,true);}catch(const std::logic_error&){rejected=true;}
         require(rejected,"pilot returned an absent audit");
     }
+    if(n==8 || n==18){
+        // A sparse extension has to reuse its old prefixes and leave every
+        // settled angle untouched. Compare with a fresh uniform calculation.
+        auto perAngle=make(m,angles);
+        perAngle->fillPilot(128,true);
+        const auto settled=perAngle->readPilot(0,true);
+        const auto before=perAngle->timing();
+        std::vector<int> counts(angles.size(),128);
+        counts[2]=counts.back()=256;
+        perAngle->fillPilot(counts,true);
+        const auto after=perAngle->timing();
+        require(after.traced>before.traced,"pilot extension was skipped");
+        perAngle->fillPilot(counts,true);
+        require(perAngle->timing().traced==after.traced,"equal targets repeated traces");
+        require(perAngle->readPilot(0,true).final==settled.final &&
+                perAngle->readPilot(0,true).deeper==settled.deeper,"settled pilot changed");
+        auto fresh=make(m,angles);
+        fresh->fillPilot(256,true);
+        for(size_t i=0;i<angles.size();++i){
+            auto a=perAngle->readPilot(int(i),true);
+            require(a.counts[2]==counts[i] && a.counts[3]==counts[i],"pilot extended the wrong row");
+            if(counts[i]==256){
+                auto b=fresh->readPilot(int(i),true);
+                delta=std::max({delta,compare(a.final,b.final),compare(a.deeper,b.deeper)});
+            }
+        }
+        for(const auto& bad:{std::vector<int>{128},std::vector<int>(angles.size(),128),
+                             std::vector<int>(angles.size(),257),std::vector<int>(angles.size(),4096)}){
+            bool rejected=false;
+            try {perAngle->fillPilot(bad,true);} catch(const std::invalid_argument&) {rejected=true;}
+            require(rejected,"pilot accepted a missing, shrinking or invalid prefix");
+        }
+    }
     auto coupled=make(m,angles);
     for(const auto* batch:{&equal,&unequal,&follow}){
         independent->fill(*batch);
