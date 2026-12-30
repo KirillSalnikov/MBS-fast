@@ -61,6 +61,13 @@ def run(root, args, height, diameter, lo, hi, count):
         elapsed = time.monotonic()-start
         assert result.returncode == 0, result.stdout[-2048:]
         assert 'Analytic mean CUDA fallback' not in result.stdout, result.stdout[-2048:]
+        paired = 'Analytic mean paired edge rules: rows='
+        if label == 'dense' and height >= 1000:
+            assert paired in result.stdout, result.stdout[-2048:]
+            reused = int(result.stdout.split(paired)[1].split()[0])
+            assert 0 < reused <= count, reused
+        if label in ('unshared', 'warm', 'sliced'):
+            assert paired not in result.stdout
         if label == 'warm':
             assert 'missing=0' in result.stdout
         else:

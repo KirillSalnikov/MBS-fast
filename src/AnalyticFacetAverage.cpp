@@ -698,16 +698,27 @@ void Control::PrepareMeans(const std::vector<double>&theta,const std::vector<dou
     meanErrors.assign(theta.size(),0);std::vector<unsigned char> converged(theta.size(),0);refinementError=0;
     std::vector<Components>previous(theta.size(),Components{0,0});
     double lastReflection=0,lastShadow=0,lastAngle=0;
+    // Rules 2 and 3 share degree, step and all radial coefficients.
+    // The finer rule may consume the radial values before they leave the
+    // worker. The ordinary pass reductions still test both quadratures.
+    const auto edgeRule=[](int nodes,std::vector<double>& x,std::vector<double>& w){
+        Gauss(nodes,x,w);
+        for(int i=0;i<nodes;++i){x[i]=(x[i]+1.)/2.;w[i]/=2.;}
+    };
+    constexpr int fineNodes=384;
+    constexpr double fineStep=.015;
+    std::vector<double> fineReflection;
+    const bool retainScratch=meanDevice>=0 && maxDiameter*maxQ/fineStep>200000;
+    std::vector<Green> retained(retainScratch?size_t(setupThreads):0,Green{});
     for(int pass=0;pass<5;++pass)
     {
         const auto passStarted=std::chrono::steady_clock::now();
         if(meanThreads>0)std::clog<<"Analytic mean refinement: pass="<<pass<<" pending_rows="
             <<std::count(converged.begin(),converged.end(),0)<<std::endl;
-        int degree=pass==0 ? 128:(pass==1 ? 192:320),nodes=pass==0 ? 64:(pass==1 ? 128:(pass==2 ? 192:(pass==3 ? 384:768)));
-        double step=pass==0 ? .06:(pass==1 ? .03:.015);
+        int degree=pass==0 ? 128:(pass==1 ? 192:320),nodes=pass==0 ? 64:(pass==1 ? 128:(pass==2 ? 192:(pass==3 ? fineNodes:768)));
+        double step=pass==0 ? .06:(pass==1 ? .03:fineStep);
         Moments moments(index,degree);Basis basis(degree,maxQ*maxDiameter+step*4,step);
-        std::vector<double> edgeX,edgeW;Gauss(nodes,edgeX,edgeW);
-        for(int i=0;i<nodes;++i){edgeX[i]=(edgeX[i]+1)/2;edgeW[i]/=2;}
+        std::vector<double> edgeX,edgeW;edgeRule(nodes,edgeX,edgeW);
         size_t edgeBudget=64*size_t(1024)*1024;
         BinnedEdgeMeasure measure;
         // Construct the distance table only when many active rows share
@@ -742,13 +753,30 @@ void Control::PrepareMeans(const std::vector<double>&theta,const std::vector<dou
             basis.PrepareExactTable(ends,useCommonCore||!measure.bins.empty()?edgeBudget:edgeBudget/4);
             edgeBudget-=basis.exactTable.size()*sizeof(double);
         }
+        // Both distance caches consume the same 64 MiB allowance. Give
+        // priority to the more expensive fine rule. Always retain the
+        // separate path for binned rules, facet shadows and tiny jobs.
+        std::vector<double> fineX,fineW;
+        std::vector<EdgeDistances> fineGeometry;
+        const bool fuse=pass==2 && retainScratch && shadowMode!="facets" &&
+            !BinnedEdgesEnabled() && (!shareRadial || std::string(shareRadial)=="1") &&
+            edgePairs<=24 && pendingRows>=16;
+        if(fuse){
+            fineReflection.assign(theta.size(),-1.);
+            edgeRule(fineNodes,fineX,fineW);
+            for(size_t g:representatives){
+                const Patch& p=patches[g];
+                fineGeometry.emplace_back(p.x,p.y,fineX,edgeBudget);
+            }
+        }
         std::vector<EdgeDistances> edgeGeometry;edgeGeometry.reserve(representatives.size());
         for(size_t g=0;g<representatives.size();++g){const Patch& p=patches[representatives[g]];
             edgeGeometry.emplace_back(p.x,p.y,edgeX,edgeBudget);}
 
         double worst=0;
         std::vector<std::exception_ptr> errors(theta.size());
-        std::vector<Green> radialScratch(size_t(setupThreads),Green{});
+        std::vector<Green> localScratch(retainScratch?0:size_t(setupThreads),Green{});
+        auto& radialScratch=retainScratch?retained:localScratch;
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic,1) num_threads(setupThreads) if(theta.size()>=8)
 #endif
@@ -758,7 +786,9 @@ void Control::PrepareMeans(const std::vector<double>&theta,const std::vector<dou
             if(converged[row])continue;
             try {
             double h2,c2;Angles(theta[row],h2,c2);double reflection=0,shadow=0,Q=4*pi/wave*std::sqrt(h2);
-            if(Q>0)
+            if(pass==3 && !fineReflection.empty() && fineReflection[row]>=0.)
+                reflection=fineReflection[row];
+            else if(Q>0)
             {
                 int thread=0;
 #ifdef _OPENMP
@@ -767,10 +797,21 @@ void Control::PrepareMeans(const std::vector<double>&theta,const std::vector<dou
                 auto& green=radialScratch[thread];
                 basis.CombineInto(green,moments.At(theta[row]),Q*maxDiameter+step,meanDevice);
                 if(measure.Evaluate(green,Q,reflection)){reflection/=(wave*wave);}
-                else for(size_t g=0;g<representatives.size();++g)
-                {
-                    const Patch &p=patches[representatives[g]];
-                    reflection+=multiplicity[g]*EdgeMean(p.x,p.y,Q,edgeX,edgeW,edgeGeometry[g],[&green](double z){return green.Value(z);},[&green](double z){return green.Same(z);})/(wave*wave);
+                else {
+                    auto boundary=[&](const std::vector<double>& x,const std::vector<double>& w,
+                                      const std::vector<EdgeDistances>& geo){
+                        double result=0;
+                        for(size_t g=0;g<representatives.size();++g){
+                            const Patch& p=patches[representatives[g]];
+                            result+=multiplicity[g]*EdgeMean(p.x,p.y,Q,x,w,geo[g],[&green](double z){return green.Value(z);},[&green](double z){return green.Same(z);})/(wave*wave);
+                        }
+                        return result;
+                    };
+                    reflection=boundary(edgeX,edgeW,edgeGeometry);
+                    // A circular or disabled shadow stays identical during
+                    // refinement. A miss here simply takes the ordinary path.
+                    if(fuse && std::fabs(reflection-previous[row].reflection)/std::max(std::fabs(reflection),1e-100)>=1e-4)
+                        fineReflection[row]=boundary(fineX,fineW,fineGeometry);
                 }
             }
             if(shadowMode!="off")
@@ -808,6 +849,9 @@ void Control::PrepareMeans(const std::vector<double>&theta,const std::vector<dou
             }
             previous[row]=means[row];
         }
+        if(fuse && meanThreads>0)std::clog<<"Analytic mean paired edge rules: rows="
+            <<std::count_if(fineReflection.begin(),fineReflection.end(),[](double x){return x>=0.;})
+            <<" nodes="<<nodes<<","<<fineNodes<<std::endl;
         if(meanThreads>0)std::clog<<"Analytic mean refinement complete: pass="<<pass<<" pending_rows="
             <<std::count(converged.begin(),converged.end(),0)<<" seconds="
             <<std::chrono::duration<double>(std::chrono::steady_clock::now()-passStarted).count()<<std::endl;
