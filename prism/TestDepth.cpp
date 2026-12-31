@@ -30,11 +30,14 @@ static void extendedPilot(){
     {
         auto o=grid;
         o.a=0.;o.b=180.;o.tail=true;o.maxDepth=192;
+        o.epsilon=.01;
+        const Counts shortPrefix{1024,128,128,128},protectedPrefix{8192,128,128,128};
         o.H=o.D=100.;
         for(int shape:{0,2,4}){
             o.kind=shape;
             auto m=o.model(40);
             check(m.beamAzimuth() && o.model(40,true).beamAzimuth(),"mixed mesh pilot proposal");
+            check(o.firstSample(m,90.)==shortPrefix,"mesh sample floor changed");
             check(!m.beamAzimuth({0.,15.,175.1,180.}) && m.beamAzimuth({0.,90.,180.}),
                   "mesh angular eligibility");
             check(m.guides(m.beamFirst()) && m.guides(m.beamLast()) &&
@@ -49,12 +52,24 @@ static void extendedPilot(){
         }
         o.kind=1;
         auto solid=o.model(40);
+        check(o.firstSample(solid,44.)==protectedPrefix && o.firstSample(solid,124.)==protectedPrefix &&
+              o.firstSample(solid,43.99)==shortPrefix && o.firstSample(solid,124.01)==shortPrefix,
+              "column prefix crossed the proposal boundary");
         check(solid.beamAzimuth({44.,124.}) && solid.guides(44.) && solid.guides(124.) &&
               !solid.beamAzimuth({0.,43.99,124.01,175.,180.}),"column proposal interval");
         solid.H=solid.D=139.*solid.lambda;
         check(!solid.beamAzimuth(),"small column changed");
         o.H=14.;
         solid=o.model(40);
+        check(o.firstSample(solid,6.)==protectedPrefix && o.firstSample(solid,174.)==protectedPrefix &&
+              o.firstSample(solid,5.99)==shortPrefix && o.firstSample(solid,174.01)==shortPrefix,
+              "plate prefix crossed the proposal boundary");
+        auto looser=o;looser.epsilon=.02;
+        check(looser.firstSample(solid,90.)==shortPrefix,"loose prefix");
+        auto limited=o;limited.cap=2048;
+        check(limited.firstSample(solid,90.)==Counts{2048,128,128,128},"guided sample cap ignored");
+        auto classic=solid;classic.guideAzimuth=false;
+        check(o.firstSample(classic,90.)==shortPrefix,"classic prefix");
         check(solid.beamAzimuth() && solid.guides(6.) && solid.guides(174.) &&
               !solid.beamAzimuth({0.,5.99,174.01,179.5,180.}),"plate proposal interval");
         check(solid.plateCone() && solid.basalPole(),"plate incidence distribution lost");

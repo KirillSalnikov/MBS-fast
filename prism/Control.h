@@ -165,11 +165,17 @@ struct Options {
     // every output row is direct. Keep extra room for independent shifts
     // on a dense rear cone. This is not a familywise confidence guarantee.
     double statBudget()const{return (b>=145.?.40:.53)*epsilon;}
+    int guidedStart(const Model& m)const{
+        // On dense grids eight short shifts occasionally agree before
+        // the first level resolves the broad side-scattering lobes.
+        return epsilon<=.01 && !m.mesh() && m.beamAzimuth() ? std::min(cap,8192) : 1024;
+    }
     Counts firstSample(const Model& m,double theta)const{
-        // Protect the very narrow specular peak without multiplying the
-        // cost of the high-order correction or of any neighbouring angle.
+        // Extend just the cheap prefix. The three corrections and the
+        // depth pilot keep their independent starting budgets.
         const bool pole=m.basalPole() && theta==180. && epsilon<=.01;
-        return {pole ? std::min(cap,8192) : 1024,128,128,128};
+        const int base=pole ? std::min(cap,8192) : m.guides(theta) ? guidedStart(m) : 1024;
+        return {base,128,128,128};
     }
     double angle(int j)const{
         if(!explicitAngles.empty())return explicitAngles[j];
