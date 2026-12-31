@@ -58,6 +58,7 @@ void checkWindow(Model m,int width){
     }
     std::cout<<"group "<<width<<" kind "<<m.kind<<" orders "<<t.interiorOrders
              <<" reads "<<t.interiorReads<<" grows "<<t.interiorGrows
+             <<" front hints "<<t.frontReuse<<" retries "<<t.frontRetries
              <<" max replica difference/M11 "<<e<<std::endl;
     require(e<1.e-5,"window changed the estimator");
 }
@@ -85,6 +86,19 @@ int main(){
             32,128,82091,16777216,true,false,true};
     m.gpuBudgetMiB=2800;
     checkWindow(m,16);
+    m.predictFronts=false;
+    auto cold=run(m);
+    m.predictFronts=true;
+    auto predicted=run(m);
+    require(!cold.t.frontReuse && predicted.t.frontReuse>0,"front capacity reuse not exercised");
+    require(cold.t.traced==predicted.t.traced && cold.t.joined==predicted.t.joined,
+            "capacity prediction changed the trace count");
+    require(predicted.t.peak<=uint64_t(m.gpuBudgetMiB)*1048576,"capacity prediction exceeded budget");
+    for(size_t j=0;j<cold.rows.size();++j){
+        const auto& a=cold.rows[j]; const auto& b=predicted.rows[j];
+        require(a.counts==b.counts && difference(a.final,b.final)<1.e-5 &&
+                difference(a.deeper,b.deeper)<1.e-5,"capacity prediction changed the estimate");
+    }
     auto imported=m;
     imported.kind=4;
     imported.D=112.2;

@@ -43,6 +43,7 @@ def main(exe, backend):
             assert p['depth_reference']>=192 and p['depth_reference']>p['target_depth']
             assert p['depth_policy']=='extended_pair' and not p['checkpoint']
             assert p['basal_pole_focus'] == (tag in ('plate','column'))
+            assert not p['plate_cone_focus']
             assert p['estimated_depth95']<=p['depth_budget'] and p['combined_error95']<=p['epsilon']
             assert all(a.name=='prism.lock' for a in (destination/'work').iterdir())
             history=[json.loads(line) for line in (destination/'fullauto_history.jsonl').read_text().splitlines()]

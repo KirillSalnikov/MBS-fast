@@ -4,6 +4,35 @@
 using namespace eik;
 namespace {
 void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
+void frontCapacity(){
+    FrontCapacity fronts;
+    fronts.enabled=true;
+    int calls=0,resets=0;
+    auto grow=[&](FrontSizes& v){
+        ++calls;
+        require(v.left==512 && v.right==512,"unexpected cold size");
+        v={1300,1024};return 27;
+    };
+    auto clear=[&](){++resets;};
+    require(fronts.trace(96,8,24000,grow,clear)==27,"first front");
+    fronts.trace(24,8,24000,grow,clear);
+    // At low headroom the solver leaves the initial sizes unchanged.
+    fronts.trace(96,8,8192,grow,clear);
+    auto limited=[&](FrontSizes& v){
+        if (v.left==1300 && v.right==1024)throw BatchBudget();
+        return grow(v);
+    };
+    require(fronts.trace(96,8,24000,limited,clear)==27,"capacity retry failed");
+    require(calls==4 && resets==1 && fronts.reused==1 && fronts.retries==1,"capacity retry count");
+    auto invalid=[](FrontSizes&)->int{throw std::logic_error("other failure");};
+    bool propagated=false;
+    try { fronts.trace(96,8,24000,invalid,clear); } catch (const std::logic_error&) {propagated=true;}
+    require(propagated && resets==1,"hid an unrelated failure");
+    auto small=[](FrontSizes& v){
+        require(v.left==128 && v.right==128,"length from a different packet");return 9;
+    };
+    fronts.trace(96,2,24000,small,clear);
+}
 void normalization(double kd){
     BasalIncidence b;
     double fixed=.09;
@@ -24,6 +53,53 @@ void normalization(double kd){
     }
     require(std::abs(mass/n-1.)<2.e-6 && std::abs(moment/n-1./3.)<1.e-9 &&
             std::abs(spike/n-1.)<1.5e-5,"wrong Jacobian of the normal-incidence channel");
+}
+void plateCone(){
+    PlateCone polar;
+    require(polar.draw(.7)==.7 && polar.correction(.7,.57)==0.,"disabled plate proposal");
+    for (double kd:{400.,1500.,18000.}) {
+        polar.enable(kd);
+        // The inverse map has two increasing branches. The weights
+        // must account for both branches even where they overlap.
+        constexpr int count=1<<18;
+        double mass=0.,second=0.,ridge=0.;
+        for(int i=0;i<count;++i){
+            double x=polar.draw((i+.5)/count);
+            double q=1.+polar.correction(x,1.);
+            require(x>=0. && x<=1. && q>=1.-PlateCone::share,"invalid plate density");
+            mass+=1./q;
+            second+=x*x/q;
+            ridge+=1./(polar.span*(polar.h+(1.-x))*q);
+        }
+        require(std::abs(mass/count-1.)<2.e-8 && std::abs(second/count-1./3.)<2.e-8 &&
+                std::abs(ridge/count-1.)<2.e-7,"incorrect polar marginal");
+    }
+    // Include overlap with the original horizontal, critical and side channels.
+    // The test probes both the base normal and the azimuthal conditional law.
+    constexpr double kd=1500.,kh=220.;
+    std::vector<double> grid{175.,177.3,179.1,179.98,180.};
+    Lattice previous(82091,.01,32,false,false,true),focus=previous;
+    focus.focusPlateCone();
+    for(int k=0;k<256;k++){
+        Light l(0.,0.),r(0.,0.);Rotation a{},b{};
+        previous.sample(l,a,k,2);focus.sample(r,b,k,2);
+        require(l.d.x==r.d.x && l.d.z==r.d.z && a.weight==b.weight,"plate focus leaked into side angles");
+    }
+    focus.focusCone(kh,kd/kh,1.3116,grid);
+    constexpr int n=1<<16;
+    double mass=0.,moment=0.,azimuth=0.,near=0.;
+    for(int k=0;k<shifts;++k)for(int j=0;j<n;++j){
+        Light l(0.,0.);Rotation r{};
+        focus.sample(l,r,j,k);
+        require(r.replica==k && r.weight>0 && std::isfinite(r.weight),"invalid plate weight");
+        const double w=r.weight/(n*shifts);
+        mass+=w;moment+=w*l.d.z*l.d.z;
+        azimuth+=w*std::cos(6.*std::atan2(-l.d.y,l.d.x));
+        if (1.+l.d.z<1.e-4)near+=w;
+    }
+    std::cout<<"plate cone moments "<<mass<<" "<<moment<<" "<<azimuth<<" near "<<near<<std::endl;
+    require(std::abs(mass-1.)<5.e-4 && std::abs(moment-1./3.)<5.e-4 &&
+            std::abs(azimuth)<5.e-4 && std::abs(near-1.e-4)<2.e-6,"incorrect plate cone Jacobian");
 }
 void composite(){
     constexpr double kd=1200.,kh=180.;
@@ -57,6 +133,8 @@ void composite(){
 }
 }
 int main(){
+    frontCapacity();
     for(double kd:{1.,42.,1200.,18000.,4.e5})normalization(kd);
+    plateCone();
     composite();
 }

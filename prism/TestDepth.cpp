@@ -15,6 +15,22 @@ static Options fixture(std::string wave, std::string k, int limit=28, int start=
     return Options(int(argv.size()),argv.data());
 }
 static void extendedPilot(){
+    auto grid=fixture(".532","0");
+    auto plate=grid.model(26);
+    plate.H=17.71356272746;plate.D=125.9;
+    check(!plate.plateCone(),"local depth test must retain original sampling");
+    plate.extra=192;
+    check(plate.plateCone() && grid.containsRearAngles(),"missed plate cone");
+    auto other=plate;other.kind=2;
+    check(!other.plateCone(),"bullet treated as a plate");
+    other=plate;other.H=150.;
+    check(!other.plateCone(),"column treated as a plate");
+    other=plate;other.D=24.;other.H=7.;
+    check(!other.plateCone(),"small particle treated as a large plate");
+    grid.explicitAngles={0.,174.9,180.};grid.grid=3;
+    check(!grid.containsRearAngles(),"sparse grid has no angle in the open cone");
+    grid.explicitAngles[1]=175.;
+    check(grid.containsRearAngles(),"missed the first angle in the cone");
     constexpr double limit=.0025;
     std::vector<Statistics> rows(3);
     std::vector<int> counts(3,128);

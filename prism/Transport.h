@@ -28,10 +28,14 @@ struct Model {
     // for the original per-order traversal in comparison tests.
     int reflectionWindow=16;
     bool parallelPole=true;
+    bool predictFronts=true;
     bool mesh() const { return kind!=1; }
     // The local n:n+2 comparison and the general mesh sampler keep
     // their previous quadratures. Only extended solid prisms use this.
     bool basalPole() const { return !mesh() && extra>depth+2; }
+    bool plateCone() const {
+        return basalPole() && H>0. && D>=3.*H && 6.283185307179586*D>=400.*lambda;
+    }
 };
 struct Row {
     Samples final{}, deeper{};
@@ -47,6 +51,7 @@ struct Timing {
     Counts batches{}, reductions{};
     long long interiorOrders=0, interiorReads=0, interiorGrows=0;
     long long poleTiles=0;
+    long long frontReuse=0,frontRetries=0;
 };
 class Transport {
   public:

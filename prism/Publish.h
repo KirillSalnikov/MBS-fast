@@ -225,6 +225,7 @@ struct Report {
          <<",\"mirror_gamma\":"<<yes(o.gamma()!=1)<<",\"rotation_beta\":"<<o.beta()<<",\"rotation_gamma\":"<<o.gamma()
          <<",\"sampling\":"<<quote(o.kind!=1?"convex mesh extended":o.b>=175.?"prism extended + cone 175-180":"prism extended")<<",\"pair_bins\":"<<o.bins
          <<",\"basal_pole_focus\":"<<yes(model.basalPole()&&o.b==180.)
+         <<",\"plate_cone_focus\":"<<yes(model.plateCone()&&o.containsRearAngles())
          <<",\"final_checks\":"<<yes(o.finalChecks)<<",\"independent_final_validation\":false"
          <<",\"epsilon\":"<<o.epsilon<<",\"statistical_budget\":"<<o.statBudget()<<",\"interpolation_budget\":0,\"fixed_reserve\":"<<o.reserve()
          <<",\"error_budget_policy\":\"direct-plus-depth-reserve-v1\",\"combined_error95\":"<<total

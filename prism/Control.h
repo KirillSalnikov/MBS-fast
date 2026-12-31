@@ -173,6 +173,12 @@ struct Options {
         if(!explicitAngles.empty())return explicitAngles[j];
         return j==0?a:j==grid-1?b:a+(b-a)*j/(grid-1);
     }
+    bool containsRearAngles()const{
+        if(b<175. || a==180.)return false;
+        // A sparse explicit grid can jump straight from the side to the pole.
+        const int last=grid-1-int(b==180.);
+        return last>=0 && angle(last)>=175.;
+    }
     Model model(int n,bool pilot=false)const{
         // Screened depth captures strong returning paths before the expensive
         // unscreened difference. Equal-prefix subtraction keeps the fine target.

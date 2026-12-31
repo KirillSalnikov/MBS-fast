@@ -10,6 +10,8 @@ static std::string patchInfo(const Timing& t){
            ",\"interior_orders\":"+std::to_string(t.interiorOrders)+
            ",\"interior_reads\":"+std::to_string(t.interiorReads)+
            ",\"interior_grows\":"+std::to_string(t.interiorGrows)+
+           ",\"front_capacity_reuse\":"+std::to_string(t.frontReuse)+
+           ",\"front_capacity_retries\":"+std::to_string(t.frontRetries)+
            ",\"pole_field_tiles\":"+std::to_string(t.poleTiles);
 }
 void Report::finish(){

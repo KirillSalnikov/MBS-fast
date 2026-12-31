@@ -5,10 +5,12 @@ def overlay(n,data):
     if n=='src/device.hpp':
         # A prospective allocation beyond the solver's own limit is
         # recoverable. A CUDA error or a failed host allocation is not.
+        hints=Path(__file__).with_name('FrontCapacity.h').read_text(encoding='utf-8')
         data=replace(data,'struct Device {','''struct BatchBudget final : std::runtime_error {
     BatchBudget(): std::runtime_error("memory limit reached, reduce --batch or raise --trace-cutoff-jones") {}
-};
+};\n'''+hints+'''
 struct Device {
+    FrontCapacity fronts;
     int reflectionWindow = 1;
     bool parallelPole = false;
     long long poleTiles = 0;
@@ -49,11 +51,22 @@ struct Device {
         return finish(std::move(m),false,true);
     }
     static Mesh load(const std::filesystem::path& path,""")
+    if n=='src/cone.hpp':
+        code=Path(__file__).with_name('PlateCone.h').read_text(encoding='utf-8')
+        data=replace(data,'struct ConeDensity {',code+'\nstruct ConeDensity {\n    PlateCone basal;')
+        data=replace(data,'            x = t / flat;','            x = basal.draw(t / flat);')
+        return replace(data,'double qx = raw + lens * g, qw = cross * (.55 + .45 * g);',
+                       '''double qx = raw + lens * g, qw = cross * (.55 + .45 * g);
+        qx += basal.correction(x, flat);''')
     if n=='src/lattice.hpp':
         code=Path(__file__).with_name('BasalIncidence.h').read_text(encoding='utf-8')
-        data=replace(data,'class Lattice {',code+'\nclass Lattice {\n    BasalIncidence basal;')
+        data=replace(data,'class Lattice {',code+'\nclass Lattice {\n    BasalIncidence basal;\n    bool plateCone = false;')
+        data=replace(data,'        cone.setup(kH, diameter, index, theta);',
+                     '''        cone.setup(kH, diameter, index, theta);
+        if (plateCone && cone.n) cone.basal.enable(cone.kd);''')
         data=replace(data,'    void focusBackscatter(double kH, double diameter) {',
-                     '''    void focusBase(double kd) { basal.enable(kd); }
+                     '''    void focusPlateCone() { plateCone = true; }
+    void focusBase(double kd) { basal.enable(kd); }
     void focusBackscatter(double kH, double diameter) {''')
         data=replace(data,'            double px = x.invert(u, .055, 0., 0.);',
                      '''            const double normal = basal.invert(u);
@@ -121,13 +134,31 @@ struct Mode''')
     if n!='src/prism.cuh':return data
     header=Path(__file__).with_name('ReflectionWindow.h').read_text(encoding='utf-8')
     key='template <bool imported = false>\ninline int prism('
-    data=replace(data,key,header+'\n'+key)
+    start=data.index(key.encode())
+    end=data.index(b') {', start)+3
+    signature=data[start:end].decode()
+    data=replace(data,key,header+'\n'+key.replace('prism(', 'prismPass(FrontSizes& sizes, '))
+    data=replace(data,'Buffer<Mode> left(d, 64 * batch), right(d, 64 * batch);',
+                      'Buffer<Mode> left(d, sizes.left), right(d, sizes.right);')
+    data=replace(data,'} // namespace eik',signature+'''
+    const Transport original = t;
+    return d.fronts.trace(depth, batch, (d.budget - d.reserved) / sizeof(Mode),
+        [&](FrontSizes& sizes) {
+            return prismPass<imported>(sizes, d, s, lights, batch, depth, tau, rows, t,
+                                       minFlux, minAperture, nfaces, guide, cycles);
+        },
+        [&] { t = original; rows.release(); });
+}
+} // namespace eik''')
     key='    for (int level = 0; count; level++) {'
     data=replace(data,key,key+'''
 #ifdef __CUDACC__
-        if (!d.cpu && level == 1 && depth >= 6 && step == 0 && d.reflectionWindow > 1)
-            return interiorWindows<imported>(d, s, threshold.p, depth, tau, minFlux, minAperture,
-                                             guide, front, next, rows, t, count, available);
+        if (!d.cpu && level == 1 && depth >= 6 && step == 0 && d.reflectionWindow > 1) {
+            const int result = interiorWindows<imported>(d, s, threshold.p, depth, tau, minFlux, minAperture,
+                                                        guide, front, next, rows, t, count, available);
+            sizes = {left.size, right.size};
+            return result;
+        }
 #endif''')
     data=replace(data,'namespace eik {','''namespace eik {
 #include "mbs_loss.hpp"
