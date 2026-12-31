@@ -3,6 +3,7 @@ import hashlib
 from overlay import overlay
 from paired import paired
 from compact import compact
+from diffraction import diffraction
 from pathlib import Path
 import sys
 
@@ -20,6 +21,7 @@ def prepare(source,dest):
             if data.count(key)!=1:raise ValueError(n)
             data=data.replace(key,key+b'\n    friend struct MbsAccess;',1)
         data=compact(n,paired(n,overlay(n,data)))
+        data=diffraction(n,data)
         out=dest/n
         out.parent.mkdir(exist_ok=True,parents=True)
         if not out.exists() or out.read_bytes()!=data:out.write_bytes(data)

@@ -161,6 +161,7 @@ class Engine final : public Transport {
         if(!d.cpu && m.gpuBudgetMiB>0)
             d.budget=std::min(d.budget,size_t(m.gpuBudgetMiB)<<20);
         if(!d.cpu && m.extra>m.depth+2) d.reflectionWindow=m.reflectionWindow;
+        d.parallelPole=!d.cpu && m.extra>m.depth+2 && m.parallelPole;
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
         // The lattice applies this only to the 180-degree proposal.
         // Both depth levels, the pilot and every prefix use the same law.
@@ -238,6 +239,7 @@ class Engine final : public Transport {
         d.interiorOrders=state.timing.interiorOrders;
         d.interiorReads=state.timing.interiorReads;
         d.interiorGrows=state.timing.interiorGrows;
+        d.poleTiles=state.timing.poleTiles;
         previousPeak=state.timing.peak;
         widenedAt=state.order;
         recovering=widenedAt>=0;
@@ -328,6 +330,7 @@ class Engine final : public Transport {
         result.interiorOrders=d.interiorOrders;
         result.interiorReads=d.interiorReads;
         result.interiorGrows=d.interiorGrows;
+        result.poleTiles=d.poleTiles;
         return result;
     }
     void save(const std::string& p,double elapsed)override {

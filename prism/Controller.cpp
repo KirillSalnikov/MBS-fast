@@ -9,7 +9,8 @@ static std::string patchInfo(const Timing& t){
            ",\"incident_batches\":"+numbers(t.batches)+",\"batch_reductions\":"+numbers(t.reductions)+
            ",\"interior_orders\":"+std::to_string(t.interiorOrders)+
            ",\"interior_reads\":"+std::to_string(t.interiorReads)+
-           ",\"interior_grows\":"+std::to_string(t.interiorGrows);
+           ",\"interior_grows\":"+std::to_string(t.interiorGrows)+
+           ",\"pole_field_tiles\":"+std::to_string(t.poleTiles);
 }
 void Report::finish(){
     check(int(rows.size())==o.grid&&paired<=o.depthBudget()&&std::max(stat,ratio)+o.reserve()<=o.epsilon,

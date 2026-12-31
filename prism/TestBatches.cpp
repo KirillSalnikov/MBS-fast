@@ -61,6 +61,21 @@ void checkWindow(Model m,int width){
              <<" max replica difference/M11 "<<e<<std::endl;
     require(e<1.e-5,"window changed the estimator");
 }
+void checkPole(Model m,double theta){
+    m.bins=0;
+    auto one=[&](bool wide){
+        m.parallelPole=wide;
+        auto engine=make(m,{theta});
+        engine->fill({Counts{512,256,128,128}});
+        const auto t=engine->timing();
+        require((t.poleTiles>0)==wide && t.joined>0,"incorrect pole dispatch");
+        return engine->read(0);
+    };
+    const auto a=one(false),b=one(true);
+    const double e=std::max(difference(a.final,b.final),difference(a.deeper,b.deeper));
+    std::cout<<"on axis "<<theta<<" kind "<<m.kind<<" max replica difference/M11 "<<e<<std::endl;
+    require(a.counts==b.counts && e<1.e-5,"parallel aperture reduction changed the estimator");
+}
 }
 
 int main(){
@@ -77,6 +92,17 @@ int main(){
     imported.depth=40;
     imported.im=0.;
     checkWindow(imported,7);
+    checkPole(m,180.);
+    checkPole(imported,0.);
+    checkPole(imported,180.);
+    auto column=m;
+    column.H=100.;
+    column.D=69.6;
+    column.depth=64;
+    checkPole(column,180.);
+    column.kind=2;
+    column.D=42.04;
+    checkPole(column,180.);
     auto roomy=run(m);
     m.gpuBudgetMiB=1280;
     auto local=run(m);

@@ -10,6 +10,8 @@ def overlay(n,data):
 };
 struct Device {
     int reflectionWindow = 1;
+    bool parallelPole = false;
+    long long poleTiles = 0;
     long long interiorOrders = 0, interiorReads = 0, interiorGrows = 0;''')
         return replace(data,'throw std::runtime_error("memory limit reached, reduce --batch or raise --trace-cutoff-jones");',
                        'throw BatchBudget();')

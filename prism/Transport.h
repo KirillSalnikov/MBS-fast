@@ -27,6 +27,7 @@ struct Model {
     // Number of consecutive interior orders per host read. Use one
     // for the original per-order traversal in comparison tests.
     int reflectionWindow=16;
+    bool parallelPole=true;
     bool mesh() const { return kind!=1; }
     // The local n:n+2 comparison and the general mesh sampler keep
     // their previous quadratures. Only extended solid prisms use this.
@@ -45,6 +46,7 @@ struct Timing {
     int patchLimit=16, widenedAt=-1;
     Counts batches{}, reductions{};
     long long interiorOrders=0, interiorReads=0, interiorGrows=0;
+    long long poleTiles=0;
 };
 class Transport {
   public:
