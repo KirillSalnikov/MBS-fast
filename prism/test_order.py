@@ -73,6 +73,34 @@ def run(command, path, forward):
     return grid
 
 
+def check_prism_views(exe, root):
+    """Keep the original proposal outside a guided prism interval, even in a mixed tile."""
+    for label, h, d, lo, hi in (("plate", 12.33, 56.23, 6, 174),
+                               ("column", 79.43, 55.6, 44, 124)):
+        angles = [0., lo-.01, lo, 90., hi, hi+.01, 175., 179., 180.]
+        grid = root / (label+".txt")
+        grid.write_text("".join(str(t)+"\n" for t in angles))
+        flags = [str(Path(exe).resolve()), "--prism-fem", "--prism-depth-tail", "--method", "po",
+                 "--backend", "cuda", "--particle", "1", str(h), str(d), "--symmetry", "2", "6",
+                 "--wavelength-um", ".532", "--ri", "1.3116", "1.4898e-9", "--fullauto", ".10",
+                 "--trace-cutoff-jones", "1e-7", "--fullauto-checkpoint-seconds", "0",
+                 "--fullauto-depth-max", "192", "--theta-grid-file", str(grid), "--threads", "3"]
+        for guide in (False, True):
+            folder = root / (label + ("-beams" if guide else "-prism"))
+            args = flags + ([] if guide else ["--prism-classic-azimuth"])
+            cmd = subprocess.run(args + ["--output", str(folder)], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=240)
+            assert cmd.returncode == 0, cmd.stdout[-1024:]
+            state = json.loads((folder/"fullauto_status.json").read_text(), object_pairs_hook=unique)
+            assert state["accuracy_resolved"] and state["direct_theta"] == len(angles)
+            assert state["beam_azimuth"] is guide
+            assert state["beam_azimuth_range"] == ([lo, hi] if guide else None)
+            assert state["basal_pole_focus"] and not state["checkpoint"]
+            assert "prism extended" in state["sampling"]
+            assert ("beam azimuth" in state["sampling"]) == guide
+            print(label, "beam azimuth", guide, "depth", state["target_depth"])
+
+
 def main(exe, backend):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -86,6 +114,8 @@ def main(exe, backend):
         grid.write_text("".join(format(t, ".17g") + "\n" for t in angles))
         assert angles == run(cmd + ["--theta-grid-file", str(grid)], front, True)
         compare(rear, front, backend)
+        if backend == "cuda":
+            check_prism_views(exe, root)
 
 
 if __name__ == "__main__":

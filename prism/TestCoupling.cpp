@@ -21,12 +21,16 @@ double compare(const Samples& x,const Samples& y){
     }
     return high;
 }
-void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1){
+void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solidH=0.){
     Model m{32.,11.25,.532,1.3116,loss,1e-7,.024,6,std::min(12,n),n,n+2,
             phi,16,330472,2048,mixed,cpu,false};
     std::vector<double> angles{0.,.1,42.,92.,169.,175.,179.97,180.};
-    if(habit!=1){
-        m.kind=habit;m.H=44.67;m.D=habit==2?25.3:63.1;m.extra=192;m.guideMeshes=true;
+    if(solidH>0.){
+        m.H=solidH;m.D=56.23;m.extra=192;m.guideAzimuth=true;
+        require(m.beamAzimuth(angles) && m.guides(angles[3]) && !m.guides(angles[1]),
+                "test requires a tile with both azimuth laws");
+    }else if(habit!=1){
+        m.kind=habit;m.H=44.67;m.D=habit==2?25.3:63.1;m.extra=192;m.guideAzimuth=true;
         require(m.beamAzimuth(angles),"test requires beam-guided angles");
     }
     std::vector<Counts> equal(angles.size(),{128,128,128,128}),unequal=equal;
@@ -34,11 +38,13 @@ void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1){
     std::vector<Counts> follow(angles.size(),{512,256,256,256});
     auto independent=make(m,angles);
     independent->fill(equal);
-    if(habit!=1){
+    if(m.beamAzimuth()){
         // A sparse pass can lose every guided angle, or consist only of
         // guided angles. Both must retain the original shifted samples.
         for(int i:{1,3}){
-            auto one=make(m,{angles[i]});
+            auto isolated=m;
+            if(!m.guides(angles[i]))isolated.guideAzimuth=false;
+            auto one=make(isolated,{angles[i]});
             one->fill({equal[i]});
             auto a=independent->read(i),b=one->read(0);
             require(compare(a.final,b.final)<5.e-5 && compare(a.deeper,b.deeper)<5.e-5,
@@ -128,4 +134,6 @@ int main(int argc,char**argv){
     test(28,16,1.4898e-9,false,true);
     test(26,32,1.4898e-9,false,true,4);
     test(40,32,1.4898e-9,false,true,2);
+    test(40,32,1.4898e-9,false,true,1,79.43);
+    test(40,32,1.4898e-9,false,true,1,12.33);
 }

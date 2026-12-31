@@ -1,4 +1,4 @@
-"""Share the early-beam azimuth mixture across paired mesh depths in CUDA."""
+"""Share the early-beam azimuth mixture across paired CUDA transport depths."""
 from overlay import replace
 
 
@@ -12,6 +12,30 @@ def guided(n, data):
                        '''            views.back().guide = c.theta[ids[j]] >= c.beamFirst &&
                                  c.theta[ids[j]] <= c.beamLast;
             views.back().cv = mirror(id, ids[j], active);''')
+        # A mixed prism tile still traces each incident direction only once.
+        # Each detector retains its original index within the full stride nt,
+        # so each warp adds to exactly one physical row in each replica.
+        data = replace(data, '#endif\n        // Replica is the fastest index,',
+                       '''        std::vector<View> guidedViews;
+        if (c.prismFocus && c.beamFocus && !d.cpu) {
+            auto cut = std::stable_partition(views.begin(), views.end(),
+                                             [](const View& v) { return !v.guide; });
+            guidedViews.assign(cut, views.end());
+            views.erase(cut, views.end());
+        }
+#endif
+        // Replica is the fastest index,''')
+        data = replace(data,
+                       '''                avg.integrate(far, sun.p, rot, views, nt, kH, units, c.mixed, earlier?earlier->p:sums.p,
+                              azimuth,c.domain.mirror,c.beamFocus,tail.get(),earlier?sums.p:nullptr);''',
+                       '''                auto observe = [&](const std::vector<View>& rows, AzimuthProposal p, bool guided) {
+                    if (!rows.empty())
+                        avg.integrate(far, sun.p, rot, rows, nt, kH, units, c.mixed,
+                                      earlier ? earlier->p : sums.p, p, c.domain.mirror,
+                                      guided, tail.get(), earlier ? sums.p : nullptr);
+                };
+                observe(views, azimuth, c.beamFocus && !c.prismFocus);
+                observe(guidedViews, AzimuthProposal{}, true);''')
         # The guide is complete at order four. A shallower prefix cannot
         # serve as a proposal for the unscreened reference.
         return replace(data, 'c.mesh.convex && c.projected)) || c.beamFocus ||',

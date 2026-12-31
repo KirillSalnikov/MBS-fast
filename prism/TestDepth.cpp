@@ -47,7 +47,24 @@ static void extendedPilot(){
             o.uniformAzimuth=true;check(!o.model(40).beamAzimuth(),"uniform override ignored");
             o.uniformAzimuth=false;
         }
-        o.kind=1;check(!o.model(40).beamAzimuth(),"prism azimuth changed");
+        o.kind=1;
+        auto solid=o.model(40);
+        check(solid.beamAzimuth({44.,124.}) && solid.guides(44.) && solid.guides(124.) &&
+              !solid.beamAzimuth({0.,43.99,124.01,175.,180.}),"column proposal interval");
+        solid.H=solid.D=139.*solid.lambda;
+        check(!solid.beamAzimuth(),"small column changed");
+        o.H=14.;
+        solid=o.model(40);
+        check(solid.beamAzimuth() && solid.guides(6.) && solid.guides(174.) &&
+              !solid.beamAzimuth({0.,5.99,174.01,179.5,180.}),"plate proposal interval");
+        check(solid.plateCone() && solid.basalPole(),"plate incidence distribution lost");
+        solid.D=99.*solid.lambda;
+        check(!solid.beamAzimuth(),"small plate changed");
+        o.classicAzimuth=true;
+        check(!o.model(40).beamAzimuth() && o.model(40).plateCone(),"solid override ignored");
+        o.classicAzimuth=false;
+        o.H=67.;check(!o.model(40).beamAzimuth(),"unprofiled aspect ratio");
+        o.H=o.D=100.;
         o.kind=2;o.grid=3;o.explicitAngles={0.,16.,180.};
         check(!o.model(40).beamAzimuth(),"empty angular intersection");
         o.explicitAngles[1]=100.;

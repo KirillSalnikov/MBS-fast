@@ -83,6 +83,10 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     std::vector<char*> argv;
     for (auto& f: flags) argv.push_back(f.data());
     eik::Config c(int(flags.size()),argv.data(),m.mesh()?&mesh:nullptr);
+    // Keep the prism distribution for the other angles and for the poles.
+    // Beam-selected azimuths change neither the incidence rule nor the
+    // analytic pair table.
+    if(!m.mesh() && guide)c.beamFocus=true;
     if (c.beamFocus!=guide || c.prismFocus==m.mesh() || c.coneFocus!=(!m.mesh()&&theta.back()>=175.) ||
         c.mesh.present()!=m.mesh() || !c.three || c.wholeCaps==m.mesh() || !c.projected || c.automatic ||
         c.minFlux || c.minAperture || c.domain.mirror!=(m.kind!=0) || c.sizes.size()!=1)
