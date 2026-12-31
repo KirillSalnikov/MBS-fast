@@ -21,15 +21,30 @@ double compare(const Samples& x,const Samples& y){
     }
     return high;
 }
-void test(int n,int phi,double loss,bool cpu,bool mixed){
+void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1){
     Model m{32.,11.25,.532,1.3116,loss,1e-7,.024,6,std::min(12,n),n,n+2,
             phi,16,330472,2048,mixed,cpu,false};
     std::vector<double> angles{0.,.1,42.,92.,169.,175.,179.97,180.};
+    if(habit!=1){
+        m.kind=habit;m.H=44.67;m.D=habit==2?25.3:63.1;m.extra=192;m.guideMeshes=true;
+        require(m.beamAzimuth(angles),"test requires beam-guided angles");
+    }
     std::vector<Counts> equal(angles.size(),{128,128,128,128}),unequal=equal;
     for(size_t j=0;j<angles.size();j++)unequal[j]={512,256,j%2?128:256,128};
     std::vector<Counts> follow(angles.size(),{512,256,256,256});
     auto independent=make(m,angles);
     independent->fill(equal);
+    if(habit!=1){
+        // A sparse pass can lose every guided angle, or consist only of
+        // guided angles. Both must retain the original shifted samples.
+        for(int i:{1,3}){
+            auto one=make(m,{angles[i]});
+            one->fill({equal[i]});
+            auto a=independent->read(i),b=one->read(0);
+            require(compare(a.final,b.final)<5.e-5 && compare(a.deeper,b.deeper)<5.e-5,
+                    "proposal depends on adjacent angles");
+        }
+    }
     m.joint=true;
     double delta=0;
     {
@@ -96,7 +111,7 @@ void test(int n,int phi,double loss,bool cpu,bool mixed){
         }
     }
     auto old=independent->timing(),current=coupled->timing();
-    std::cout<<"n="<<n<<" phi="<<phi<<" im="<<loss<<" mixed="<<mixed<<" baseline="<<old.traced
+    std::cout<<"n="<<n<<" phi="<<phi<<" im="<<loss<<" mixed="<<mixed<<" habit="<<habit<<" baseline="<<old.traced
              <<" paired="<<current.traced<<" shared="<<current.joined<<" max="<<delta<<std::endl;
     if(!cpu && (n<=26 || loss>0))require(current.joined>0&&current.traced<old.traced,"joint trace never ran");
     require(delta<((mixed&&!cpu)?5e-5:5e-10),"paired coherent field changed");
@@ -111,4 +126,6 @@ int main(int argc,char**argv){
     test(26,32,1.4898e-9,false,true);
     test(28,32,0.,false,true);
     test(28,16,1.4898e-9,false,true);
+    test(26,32,1.4898e-9,false,true,4);
+    test(40,32,1.4898e-9,false,true,2);
 }

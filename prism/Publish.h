@@ -223,7 +223,9 @@ struct Report {
          <<",\"estimated_depth95\":"<<std::max(paired,depthError)<<",\"phi\":"<<o.phi<<",\"phi_scope\":\"randomized conditional azimuth\""
          <<",\"selected_cutoff\":\"paired staged, final trace tau "<<o.tau<<"\",\"cutoff_budget\":0"
          <<",\"mirror_gamma\":"<<yes(o.gamma()!=1)<<",\"rotation_beta\":"<<o.beta()<<",\"rotation_gamma\":"<<o.gamma()
-         <<",\"sampling\":"<<quote(o.kind!=1?"convex mesh extended":o.b>=175.?"prism extended + cone 175-180":"prism extended")<<",\"pair_bins\":"<<o.bins
+         <<",\"sampling\":"<<quote(model.beamAzimuth()?"convex mesh extended + beam azimuth":o.kind!=1?"convex mesh extended":o.b>=175.?"prism extended + cone 175-180":"prism extended")<<",\"pair_bins\":"<<o.bins
+         <<",\"beam_azimuth\":"<<yes(model.beamAzimuth())
+         <<",\"beam_azimuth_range\":"<<(model.beamAzimuth()?"["+str(model.beamFirst())+","+str(model.beamLast())+"]":"null")
          <<",\"basal_pole_focus\":"<<yes(model.basalPole()&&o.b==180.)
          <<",\"plate_cone_focus\":"<<yes(model.plateCone()&&o.containsRearAngles())
          <<",\"final_checks\":"<<yes(o.finalChecks)<<",\"independent_final_validation\":false"

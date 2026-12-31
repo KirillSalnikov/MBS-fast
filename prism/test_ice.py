@@ -27,6 +27,30 @@ def commands(exe, backend, root):
     yield 'arb',common+['--particle-file',str(mesh),'--resize-dmax-um','10','--symmetry','1','1','--fullauto-mirror','off']
 
 
+def check_mesh_azimuth(exe, root):
+    grid=root/'detectors.txt'
+    grid.write_text('0\n12\n50\n90\n160\n175\n179\n180\n')
+    common=[str(Path(exe).resolve()), '--prism-fem', '--prism-depth-tail', '--method', 'po',
+            '--backend', 'cuda', '--fullauto', '.05', '--fullauto-depth-max', '192',
+            '--trace-cutoff-jones', '1e-7', '--fullauto-checkpoint-seconds', '0',
+            '--theta-grid-file', str(grid), '--phi-points', '32', '--pair-control', '8',
+            '--particle', '4', '32.35', '71.81', '31.55', '--symmetry', '2', '6',
+            '--wavelength-um', '.532', '--ri', '1.3116', '1.4898e-9', '--threads', '3']
+    for guide in (False,True):
+        destination=root/('guided' if guide else 'uniform')
+        cmd=common+([] if guide else ['--prism-uniform-azimuth'])+['--output',str(destination)]
+        run=sp.run(cmd,capture_output=True,timeout=300)
+        assert run.returncode==0,(run.stdout[-600:],run.stderr[-300:])
+        p=json.loads((destination/'fullauto_status.json').read_text())
+        assert p['accuracy_resolved'] and p['direct_theta']==8 and not p['checkpoint']
+        assert p['beam_azimuth'] is guide and p['beam_azimuth_range']==([65,175] if guide else None)
+        log=[json.loads(line) for line in (destination/'fullauto_history.jsonl').read_text().splitlines()]
+        for event in ('depth_trial','round_decision'):
+            flags=[r['data']['beam_azimuth'] for r in log if r['event']==event]
+            assert flags and all(flag is guide for flag in flags)
+        print('weighted azimuth',guide,'depth',p['target_depth'],'combined',p['combined_error95'],flush=True)
+
+
 def main(exe, backend):
     with tempfile.TemporaryDirectory() as work:
         root=Path(work)
@@ -44,6 +68,7 @@ def main(exe, backend):
             assert p['depth_policy']=='extended_pair' and not p['checkpoint']
             assert p['basal_pole_focus'] == (tag in ('plate','column'))
             assert not p['plate_cone_focus']
+            assert not p['beam_azimuth'] and p['beam_azimuth_range'] is None
             assert p['estimated_depth95']<=p['depth_budget'] and p['combined_error95']<=p['epsilon']
             assert all(a.name=='prism.lock' for a in (destination/'work').iterdir())
             history=[json.loads(line) for line in (destination/'fullauto_history.jsonl').read_text().splitlines()]
@@ -76,6 +101,8 @@ def main(exe, backend):
                 counts=next(csv.DictReader(f))
             assert int(counts['check_depth'])==p['depth_reference'] and int(counts['depth'])==p['target_depth']
             print(tag,p['target_depth'],p['depth_reference'],row[2],flush=True)
+        if backend=='cuda':
+            check_mesh_azimuth(exe,root)
 
 
 if __name__=="__main__":

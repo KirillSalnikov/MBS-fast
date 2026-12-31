@@ -4,6 +4,27 @@
 using namespace eik;
 namespace {
 void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
+void azimuthDensity(){
+    // Test the proposal with overlapping broad and very narrow components.
+    // Weight against the full mixture, including when a uniform point wins.
+    BeamLobes g{};
+    double x=.6,y=.8;
+    require(g.draw(.92,x,y)==1. && x==.6 && y==.8,"uniform detector changed");
+    g.peak[0]={1.f,0.f,.001f,.25f};
+    g.peak[1]={.99995f,.01f,.03f,.20f};
+    g.peak[2]={-.8f,.6f,.25f,.15f};
+    g.peak[3]={0.f,-1.f,.0002f,.10f};
+    g.count=4;
+    constexpr int n=1<<20;
+    double mass=0.,c1=0.,s1=0.,c2=0.,s2=0.;
+    for(int i=0;i<n;++i){
+        const double w=g.draw(.87+(i+.5)/n,x,y);
+        require(w>0. && w<3.334 && std::abs(x*x+y*y-1.)<3.e-15,"bad guide direction or weight");
+        mass+=w;c1+=x*w;s1+=y*w;c2+=(x*x-y*y)*w;s2+=2.*x*y*w;
+    }
+    require(std::max({std::abs(mass-n),std::abs(c1),std::abs(s1),std::abs(c2),std::abs(s2)})/n<1.e-5,
+            "biased azimuthal moments");
+}
 void frontCapacity(){
     FrontCapacity fronts;
     fronts.enabled=true;
@@ -133,6 +154,7 @@ void composite(){
 }
 }
 int main(){
+    azimuthDensity();
     frontCapacity();
     for(double kd:{1.,42.,1200.,18000.,4.e5})normalization(kd);
     plateCone();

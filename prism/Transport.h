@@ -29,7 +29,22 @@ struct Model {
     int reflectionWindow=16;
     bool parallelPole=true;
     bool predictFronts=true;
+    bool guideMeshes=false;
     bool mesh() const { return kind!=1; }
+    double beamFirst() const { return kind==4?65.:kind==2?50.:20.; }
+    double beamLast() const { return kind==0?160.:kind==2?173.:175.; }
+    bool guides(double theta) const { return theta>=beamFirst() && theta<=beamLast(); }
+    // Keep a single proposal across the four levels, the pilot and every
+    // adaptive prefix. Never change it when a tile shrinks or is retried.
+    bool beamAzimuth() const {
+        const double length=kind==2?H:D;
+        return guideMeshes && mesh() && !cpu && mixed && phi==32 && low>=4 &&
+               extra>depth+2 && lambda>0. && length>=80.*lambda;
+    }
+    bool beamAzimuth(const std::vector<double>& angles) const {
+        if(beamAzimuth())for(double theta:angles)if(guides(theta))return true;
+        return false;
+    }
     // The local n:n+2 comparison and the general mesh sampler keep
     // their previous quadratures. Only extended solid prisms use this.
     bool basalPole() const { return !mesh() && extra>depth+2; }

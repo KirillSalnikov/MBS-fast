@@ -128,6 +128,7 @@ int selectExtended(Report& out,int first) {
             }
             extra+="]";
             out.note("depth_trial","{\"depth\":"+std::to_string(n)+",\"reference\":"+std::to_string(m.extra)+
+                     ",\"beam_azimuth\":"+yes(m.beamAzimuth(x))+
                      ",\"samples_per_seed\":"+std::to_string(samples)+",\"total_theta\":"+std::to_string(x.size())+
                      ",\"angle_samples_per_seed\":"+std::to_string(total)+patchInfo(timing)+
                      ",\"paired_angle_orientations\":"+std::to_string(timing.joined)+
@@ -342,6 +343,7 @@ Decision process(Report& out){
           ",\"max_pending_depth_shift\":"+str(maxShift)+",\"shift_angle\":"+str(largeAngle)+
           ",\"shift_upper95\":"+str(largeUpper)+",\"shift_samples_per_seed\":"+std::to_string(largeCount)+
           ",\"target_depth\":"+std::to_string(out.depth)+",\"phi\":"+std::to_string(o.phi)+
+          ",\"beam_azimuth\":"+yes(m.beamAzimuth(x))+
           ",\"estimated95\":"+str(error)+",\"combined_error95\":"+str(std::max(out.stat,std::max(out.ratio,error))+o.reserve()+std::max(0.,depth-o.depthBudget()))+
           ",\"output_statistics_pass\":"+yes(error<=o.statBudget())+",\"depth_pass\":"+yes(depth<=o.depthBudget())+
           ",\"statistics_pass\":"+yes(error<=o.statBudget())+",\"round_pass\":"+yes(remain==0)+

@@ -27,6 +27,32 @@ static void extendedPilot(){
     check(!other.plateCone(),"column treated as a plate");
     other=plate;other.D=24.;other.H=7.;
     check(!other.plateCone(),"small particle treated as a large plate");
+    {
+        auto o=grid;
+        o.a=0.;o.b=180.;o.tail=true;o.maxDepth=192;
+        o.H=o.D=100.;
+        for(int shape:{0,2,4}){
+            o.kind=shape;
+            auto m=o.model(40);
+            check(m.beamAzimuth() && o.model(40,true).beamAzimuth(),"mixed mesh pilot proposal");
+            check(!m.beamAzimuth({0.,15.,175.1,180.}) && m.beamAzimuth({0.,90.,180.}),
+                  "mesh angular eligibility");
+            check(m.guides(m.beamFirst()) && m.guides(m.beamLast()) &&
+                  !m.guides(m.beamFirst()-.01) && !m.guides(m.beamLast()+.01),"guide boundary");
+            auto u=m;u.cpu=true;check(!u.beamAzimuth(),"CPU beam proposal");
+            u=m;u.mixed=false;check(!u.beamAzimuth(),"double beam proposal");
+            u=m;u.phi=16;check(!u.beamAzimuth(),"non-warp detector packet");
+            u=m;u.extra=u.depth+2;check(!u.beamAzimuth(),"local quadrature changed");
+            u=m;u.H=u.D=79.*u.lambda;check(!u.beamAzimuth(),"small particle proposal");
+            o.uniformAzimuth=true;check(!o.model(40).beamAzimuth(),"uniform override ignored");
+            o.uniformAzimuth=false;
+        }
+        o.kind=1;check(!o.model(40).beamAzimuth(),"prism azimuth changed");
+        o.kind=2;o.grid=3;o.explicitAngles={0.,16.,180.};
+        check(!o.model(40).beamAzimuth(),"empty angular intersection");
+        o.explicitAngles[1]=100.;
+        check(o.model(40).beamAzimuth(),"missed isolated angle");
+    }
     grid.explicitAngles={0.,174.9,180.};grid.grid=3;
     check(!grid.containsRearAngles(),"sparse grid has no angle in the open cone");
     grid.explicitAngles[1]=175.;

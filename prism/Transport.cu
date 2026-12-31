@@ -64,9 +64,10 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     if (m.extra<=m.depth || m.extra>512 || m.middle>m.depth || m.low>m.middle || m.low<1 ||
         theta.empty() || theta.size()>2048) throw std::invalid_argument("invalid depth ladder or tile");
     eik::Mesh mesh=icePanels(m);
+    const bool guide=m.beamAzimuth(theta);
     std::vector<std::string> flags{"mbs_prism_fem","--backend",m.cpu?"cpu":"cuda"};
     if(m.mesh())flags.insert(flags.end(),{"--particle-file","in-memory.mesh","--mesh-panels","whole",
-                                          "--sampling","uniform"});
+                                          "--sampling",guide?"beams":"uniform"});
     else flags.insert(flags.end(),{"--caps","whole","--particle","1",number(m.H),number(m.D),
                                    "--sampling",theta.back()>=175.?"cone":"prism"});
     flags.insert(flags.end(),{
@@ -81,7 +82,7 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     std::vector<char*> argv;
     for (auto& f: flags) argv.push_back(f.data());
     eik::Config c(int(flags.size()),argv.data(),m.mesh()?&mesh:nullptr);
-    if (c.prismFocus==m.mesh() || c.coneFocus!=(!m.mesh()&&theta.back()>=175.) ||
+    if (c.beamFocus!=guide || c.prismFocus==m.mesh() || c.coneFocus!=(!m.mesh()&&theta.back()>=175.) ||
         c.mesh.present()!=m.mesh() || !c.three || c.wholeCaps==m.mesh() || !c.projected || c.automatic ||
         c.minFlux || c.minAperture || c.domain.mirror!=(m.kind!=0) || c.sizes.size()!=1)
         throw std::runtime_error("unexpected FEM sampling policy");
@@ -90,6 +91,8 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     // both terms of its control variate.
     if(m.im>0. || m.mesh() || m.extra>m.depth+2)c.tirCycles=0;
     c.theta=theta;
+    c.beamFirst=m.beamFirst();
+    c.beamLast=m.beamLast();
     c.restore=true;
     c.minRestored=128;
     return c;

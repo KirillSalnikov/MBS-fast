@@ -62,6 +62,7 @@ struct Options {
     bool tail=false;
     int batchLimit=0;
     bool joinDepth=false,shortPilot=false,independentDepth=false;
+    bool uniformAzimuth=false;
     bool mixed=true,cpu=false,checkpoint=false,finalChecks=true,explicitStart=false;
     fs::path out,importTiles;
     std::string priorIdentity;
@@ -183,8 +184,19 @@ struct Options {
         // Screened depth captures strong returning paths before the expensive
         // unscreened difference. Equal-prefix subtraction keeps the fine target.
         const int middle=n>=24?24:std::min(n,12);
-        return {H,D,lambda,re,im,tau,statBudget(),std::min(n,6),middle,n,reference(n),
+        Model m{H,D,lambda,re,im,tau,statBudget(),std::min(n,6),middle,n,reference(n),
                 phi,(tail&&pilot?0:bins),seed+(pilot?131071:0),cap,mixed,cpu,joinDepth,kind,file,batchLimit};
+        m.guideMeshes=tail && !uniformAzimuth;
+        if(m.beamAzimuth()){
+            // A sparse file may jump over the entire interval.
+            int first=0,last=grid;
+            while(first<last){
+                const int mid=first+(last-first)/2;
+                if(angle(mid)<m.beamFirst())first=mid+1;else last=mid;
+            }
+            m.guideMeshes=first<grid && m.guides(angle(first));
+        }
+        return m;
     }
     Options(int argc,char**argv){
         bool customTile=false, resized=false;int symBeta=0, symGamma=0;
@@ -263,6 +275,7 @@ struct Options {
             else if(k=="--prism-precision"){auto v=text();check(v=="double"||v=="mixed","precision");mixed=v=="mixed";}
             else if(k=="--prism-tile"){tile=integer(1,2048);customTile=true;}
             else if(k=="--prism-independent-depth")independentDepth=true;
+            else if(k=="--prism-uniform-azimuth")uniformAzimuth=true;
             else if(k=="--prism-join-depth")joinDepth=true;
             else if(k=="--prism-short-pilot")shortPilot=true;
             else if(k=="--prism-import-tiles"){importTiles=text();check(!importTiles.empty(),"empty checkpoint source");}
@@ -280,6 +293,7 @@ struct Options {
         invocation+="]";
         check(enabled&&coherent&&solid&&symmetry&&material&&wave,"expected --prism-fem --method po with a supported shape, --symmetry, --ri and --wavelength-um");
         check(symBeta==beta() && symGamma==gamma() && (kind==0)==resized,"inconsistent shape symmetry or size");
+        check(!uniformAzimuth || (tail && kind!=1),"--prism-uniform-azimuth requires an extended convex mesh run");
         check((kind==0||kind==4||(H>0.&&D/H>=.05&&D/H<=(kind==1?24.:4.)))&&D>0.&&lambda>0.&&re>1.&&re<=4.&&im>=0.&&im<=.0005,"unsupported geometry or material");
         check(start<=maxDepth&&start%2==0&&maxDepth%2==0,"even depth interval required");
         check(tau>=0.&&tau<=1e-7&&epsilon>0.&&epsilon<=.2&&a>=0.&&a<=b&&b<=180.,"invalid cutoff, range or target");
