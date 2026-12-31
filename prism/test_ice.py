@@ -45,6 +45,12 @@ def main(exe, backend):
             assert p['estimated_depth95']<=p['depth_budget'] and p['combined_error95']<=p['epsilon']
             assert all(a.name=='prism.lock' for a in (destination/'work').iterdir())
             history=[json.loads(line) for line in (destination/'fullauto_history.jsonl').read_text().splitlines()]
+            records=[r['data'] for r in history if r['event'] in ('round_decision','depth_trial')]
+            assert records and any(r['event']=='round_decision' for r in history)
+            for record in records:
+                capacity=record['facet_vertex_capacity']
+                assert capacity in (16,48)
+                assert (record['facet_widened_at_order']>=0)==(capacity==48)
             trials=[r['data'] for r in history if r['event']=='depth_trial']
             assert trials and trials[0]['samples_per_seed']==128
             for k,t in enumerate(trials):

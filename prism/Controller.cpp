@@ -3,6 +3,10 @@
 namespace mbsprism {
 volatile sig_atomic_t interrupted=0;
 void stop(int){interrupted=1;}
+static std::string patchInfo(const Timing& t){
+    return ",\"facet_vertex_capacity\":"+std::to_string(t.patchLimit)+
+           ",\"facet_widened_at_order\":"+std::to_string(t.widenedAt);
+}
 void Report::finish(){
     check(int(rows.size())==o.grid&&paired<=o.depthBudget()&&std::max(stat,ratio)+o.reserve()<=o.epsilon,
           "pending matrix cannot be published");
@@ -111,7 +115,7 @@ int selectExtended(Report& out,int first) {
             extra+="]";
             out.note("depth_trial","{\"depth\":"+std::to_string(n)+",\"reference\":"+std::to_string(m.extra)+
                      ",\"samples_per_seed\":"+std::to_string(samples)+",\"total_theta\":"+std::to_string(x.size())+
-                     ",\"angle_samples_per_seed\":"+std::to_string(total)+
+                     ",\"angle_samples_per_seed\":"+std::to_string(total)+patchInfo(transport->timing())+
                      ",\"paired_angle_orientations\":"+std::to_string(transport->timing().joined)+
                      ",\"change\":"+str(shift)+",\"change_theta_deg\":"+str(x[changed])+
                      ",\"paired_depth95\":"+str(upper)+",\"theta_deg\":"+str(x[worst])+
@@ -160,7 +164,7 @@ int select(Report& out,int first){
                 diff=std::max(diff,r.change);
             }
             out.note("depth_trial","{\"depth\":"+std::to_string(n)+",\"reference\":"+std::to_string(n+2)+
-                     ",\"samples_per_seed\":"+std::to_string(count)+",\"total_theta\":"+std::to_string(x.size())+
+                     ",\"samples_per_seed\":"+std::to_string(count)+",\"total_theta\":"+std::to_string(x.size())+patchInfo(transport->timing())+
                      ",\"paired_angle_orientations\":"+std::to_string(transport->timing().joined)+
                      ",\"change\":"+str(diff)+",\"paired_depth95\":"+str(upper)+",\"theta_deg\":"+str(where)+
                      ",\"passed\":"+yes(upper<=o.depthBudget())+"}");
@@ -323,6 +327,7 @@ Decision process(Report& out){
           ",\"output_statistics_pass\":"+yes(error<=o.statBudget())+",\"depth_pass\":"+yes(depth<=o.depthBudget())+
           ",\"statistics_pass\":"+yes(error<=o.statBudget())+",\"round_pass\":"+yes(remain==0)+
           ",\"transport_ms\":"+str(t.transport)+",\"preparation_ms\":"+str(t.preparation)+
+          patchInfo(t)+
           ",\"diffraction_ms\":"+str(t.diffraction)+",\"paired_angle_orientations\":"+std::to_string(t.joined)+",\"traced\":"+std::to_string(t.traced)+"}");
         std::cout<<"round="<<out.rounds<<" theta=["<<j<<","<<end<<") remaining="<<remain
                  <<" max95="<<error<<" depth95="<<depth<<" theta="<<worst<<" depth_theta="<<worstDepth

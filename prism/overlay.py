@@ -2,6 +2,14 @@
 from pathlib import Path
 
 def overlay(n,data):
+    if n=='src/mask.hpp':
+        return replace(data,'    static constexpr int limit = 16;', '''#ifdef MBS_WIDE_PATCH
+    static constexpr int limit = 48;
+#elif defined(MBS_TEST_SMALL_PATCH)
+    static constexpr int limit = 11;
+#else
+    static constexpr int limit = 16;
+#endif''')
     if n=='src/cli.hpp':
         data=replace(data,'explicit Config(int argc, char** argv) {',
             'explicit Config(int argc, char** argv, const Mesh* supplied=nullptr) {')
@@ -47,7 +55,17 @@ def overlay(n,data):
 };
 struct Mode''')
     if n!='src/prism.cuh':return data
-    data=replace(data,'namespace eik {','namespace eik {\n#include "mbs_loss.hpp"')
+    data=replace(data,'namespace eik {','''namespace eik {
+#include "mbs_loss.hpp"
+struct PatchOverflow final : std::runtime_error {
+    int order;
+    explicit PatchOverflow(int at):std::runtime_error(
+        "facet patch exceeds " + std::to_string(Mask::limit) +
+        " vertices at order " + std::to_string(at)),order(at){}
+};''')
+    data=replace(data,'            check_front(r.footprint.regions, r.footprint.overflow);',
+        '''            if (r.footprint.overflow || r.visible.overflow) throw PatchOverflow(level);
+            check_front(r.footprint.regions, r.footprint.overflow);''')
     data=replace(data,'        int n = split(f, w.d, model->n, b, {0}, model->mixedTrace);\n        if (direct)', '''        const bool loss = model->kappa > 0.;
         double eff=1.;
         int n = loss ? lossSplit(f,w.d,model->n,model->kappa,b,eff) : split(f,w.d,model->n,b);

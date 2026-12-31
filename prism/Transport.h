@@ -33,6 +33,7 @@ struct Timing {
     double transport, preparation, diffraction;
     uint64_t peak;
     long long joined=0;
+    int patchLimit=16, widenedAt=-1;
 };
 class Transport {
   public:

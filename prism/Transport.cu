@@ -1,4 +1,10 @@
-#include "Transport.h"
+#include "PatchTransfer.h"
+// Compile this TU twice. Isolate all FEM types (including the CUDA kernels)
+// and the inline mesh factory, whose layout depends on Mask::limit.
+#ifdef MBS_WIDE_PATCH
+#define eik eikWide
+#define icePanels icePanelsWide
+#endif
 #include "multilevel.hpp"
 #include "IceGeometry.h"
 
@@ -74,6 +80,9 @@ class Engine final : public Transport {
     std::unique_ptr<eik::Integrator> integrator;
     bool joint=false;
     long long joined=0;
+    uint64_t previousPeak=0;
+    int widenedAt=-1;
+    bool recovering=false;
     void high(const std::vector<eik::Counts>& t,bool audit) {
         if(joint && audit){
             // Pair only equal prefixes. Differences left over from an earlier
@@ -88,7 +97,15 @@ class Engine final : public Transport {
                 else if(n>first)shared+=8ll*(n-first);
             }
             if(shared>0){
-                eik::MbsAccess::join(*integrator,target);
+                try {
+                    eik::MbsAccess::join(*integrator,target);
+                } catch(const eik::PatchOverflow&) {
+                    // A join may have committed several smaller ranges.
+                    for(size_t i=0;i<rows.size();++i)
+                        shared-=8ll*std::max(0,target[i].restored-rows[i].count(3));
+                    joined+=shared;
+                    throw;
+                }
                 joined+=shared;
             }
         }
@@ -144,6 +161,50 @@ class Engine final : public Transport {
         if (levels[2].flux || levels[3].flux || levels[2].aperture || levels[3].aperture)
             throw std::runtime_error("the fine transports must be unscreened");
     }
+#ifndef MBS_WIDE_PATCH
+    // Integrator::extend appends prefixes only after every incidence batch
+    // has succeeded. Discard its uncommitted sums and resume the same
+    // quadrature from each last complete dyadic boundary.
+    PatchTransfer snapshot(int order)const{
+        PatchTransfer out;
+        out.identity=eik::runIdentity(c);
+        out.order=order;
+        out.timing=timing();
+        out.remaining=stats.remaining;
+        const auto& rows=eik::MbsAccess::rows(*integrator);
+        size_t count=0;
+        for(const auto& row:rows)for(const auto& level:row.prefix)count+=level.size();
+        out.prefixes.reserve(count);
+        for(int i=0;i<int(rows.size());++i)for(int level=0;level<4;++level)
+            for(const auto& item:rows[i].prefix[level]){
+                out.prefixes.push_back({i,level,item.first,{}});
+                auto& dest=out.prefixes.back().sums;
+                for(int k=0;k<8;++k)for(int j=0;j<16;++j)
+                    dest[k][j]=item.second[k].m[j];
+            }
+        return out;
+    }
+#else
+    void resume(const PatchTransfer& state){
+        if(state.order>=0 && state.identity!=eik::runIdentity(c))
+            throw std::runtime_error("geometry or quadrature changed during facet recovery");
+        auto& rows=eik::MbsAccess::rows(*integrator);
+        for(const auto& p:state.prefixes){
+            auto& dest=rows.at(p.angle).prefix[p.level][p.count];
+            for(int k=0;k<8;++k)for(int j=0;j<16;++j)
+                dest[k].m[j]=p.sums[k][j];
+        }
+        integrator->priorTraced=state.timing.traced;
+        times.transport=state.timing.transport;
+        times.prepare=state.timing.preparation;
+        times.diffraction=state.timing.diffraction;
+        joined=state.timing.joined;
+        previousPeak=state.timing.peak;
+        widenedAt=state.order;
+        recovering=widenedAt>=0;
+        stats.remaining=state.remaining;
+    }
+#endif
     void fill(const std::vector<Counts>& goals)override {
         if(goals.size()!=c.theta.size())throw std::invalid_argument("missing row targets");
         std::vector<eik::Counts> t;
@@ -156,6 +217,7 @@ class Engine final : public Transport {
             t.push_back({n[0],n[2],n[1],n[3]});
             ++k;
         }
+        recovering=false;
         for(int i=0;i<2;++i)eik::MbsAccess::fill(*integrator,i,t);
         high(t,true);
     }
@@ -174,13 +236,17 @@ class Engine final : public Transport {
             const int count=counts[i];
             if(!eik::powerOfTwo(count)||count<128||count>c.maxSamples)
                 throw std::invalid_argument("invalid depth pilot length");
-            if(row.count(0)||row.count(1)||row.count(2)>count||
-               row.count(3)!=(audit?row.count(2):0))
+            const bool paired=row.count(3)==(audit?row.count(2):0);
+            // Independent pilots can reach the deeper step after the
+            // primary one has finished. Resume only that missing suffix.
+            const bool interruptedAudit=recovering && audit && !joint && row.count(3)<row.count(2);
+            if(row.count(0)||row.count(1)||row.count(2)>count||(!paired&&!interruptedAudit))
                 throw std::invalid_argument("invalid depth pilot prefix");
             targets.push_back({count,count,count,count});
         }
         // Already resolved rows retain both sums. The integrator traces
         // only the missing suffix for rows whose target has increased.
+        recovering=false;
         high(targets,audit);
     }
     Row readPilot(int i,bool audit)const override{
@@ -217,7 +283,8 @@ class Engine final : public Transport {
     }
     Timing timing()const override {
         return {integrator->priorTraced+integrator->traced,times.transport,
-                times.prepare,times.diffraction,d.peak,joined};
+                times.prepare,times.diffraction,std::max<uint64_t>(previousPeak,d.peak),joined,
+                eik::Mask::limit,widenedAt};
     }
     void save(const std::string& p,double elapsed)override {
         c.state=p;
@@ -232,8 +299,55 @@ class Engine final : public Transport {
                        integrator->priorTraced,integrator->priorLimit,integrator->priorMs);
     }
 };
+#ifndef MBS_WIDE_PATCH
+class Adaptive final : public Transport {
+    Model model;
+    std::vector<double> angles;
+    std::unique_ptr<Engine> compact;
+    std::unique_ptr<Transport> wide;
+    Transport& current()const{
+        if(!compact && !wide)throw std::logic_error("failed facet recovery");
+        return compact?*compact:*wide;
+    }
+    template<class Run> void advance(Run run){
+        if(wide){run();return;}
+        try {
+            run();
+            return;
+        } catch(const eik::PatchOverflow& e) {
+            // Only the compact walk throws this type. All other errors
+            // (including CUDA, memory and pair-table errors) propagate.
+            auto state=compact->snapshot(e.order);
+            compact.reset(); // release the compact device buffers first
+            wide=makeWide(model,angles,state);
+            std::cerr<<"prism-fem: widened facet patches at order "<<e.order
+                     <<" from "<<eik::Mask::limit<<" to "<<wide->timing().patchLimit
+                     <<", retained "<<state.prefixes.size()<<" prefixes\n";
+        }
+        run();
+    }
+  public:
+    Adaptive(const Model& m,const std::vector<double>& x):model(m),angles(x),compact(new Engine(m,x)){}
+    void fill(const std::vector<Counts>& t)override{advance([&]{current().fill(t);});}
+    void fillPilot(int n,bool a)override{advance([&]{current().fillPilot(n,a);});}
+    void fillPilot(const std::vector<int>& n,bool a)override{advance([&]{current().fillPilot(n,a);});}
+    Row read(int i)const override{return current().read(i);}
+    Row readPilot(int i,bool a)const override{return current().readPilot(i,a);}
+    Timing timing()const override{return current().timing();}
+    void save(const std::string& p,double elapsed)override{current().save(p,elapsed);}
+    void load(const std::string& p)override{current().load(p);}
+};
 }
 std::unique_ptr<Transport> make(const Model& m,const std::vector<double>& x) {
-    return std::unique_ptr<Transport>(new Engine(m,x));
+    return std::make_unique<Adaptive>(m,x);
 }
+#else
+}
+std::unique_ptr<Transport> makeWide(const Model& m,const std::vector<double>& x,
+                                    const PatchTransfer& state){
+    auto wide=std::make_unique<Engine>(m,x);
+    wide->resume(state);
+    return wide;
+}
+#endif
 }
