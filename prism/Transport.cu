@@ -17,6 +17,7 @@ struct MbsAccess {
     static const std::vector<Record>& rows(const Integrator& a) { return a.rows; }
     static std::vector<Record>& rows(Integrator& a) { return a.rows; }
     static void enableBatches(Integrator& a) { a.adaptiveBatches=true; }
+    static void enableBases(Integrator& a) { a.lattice.focusBase(a.kH*a.c.diameter); }
     static void fill(Integrator& a, int level, const std::vector<Counts>& target,bool joint=false) {
         for(;;){
             try {
@@ -160,6 +161,9 @@ class Engine final : public Transport {
         if(!d.cpu && m.gpuBudgetMiB>0)
             d.budget=std::min(d.budget,size_t(m.gpuBudgetMiB)<<20);
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
+        // The lattice applies this only to the 180-degree proposal.
+        // Both depth levels, the pilot and every prefix use the same law.
+        if(m.basalPole())eik::MbsAccess::enableBases(*integrator);
         auto& levels=integrator->levels;
         levels[3].depth=m.extra;
         // Beyond order 29, an orbit-reduced walk can visit several orders

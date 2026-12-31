@@ -163,6 +163,12 @@ struct Options {
     // every output row is direct. Keep extra room for independent shifts
     // on a dense rear cone. This is not a familywise confidence guarantee.
     double statBudget()const{return (b>=145.?.40:.53)*epsilon;}
+    Counts firstSample(const Model& m,double theta)const{
+        // Protect the very narrow specular peak without multiplying the
+        // cost of the high-order correction or of any neighbouring angle.
+        const bool pole=m.basalPole() && theta==180. && epsilon<=.01;
+        return {pole ? std::min(cap,8192) : 1024,128,128,128};
+    }
     double angle(int j)const{
         if(!explicitAngles.empty())return explicitAngles[j];
         return j==0?a:j==grid-1?b:a+(b-a)*j/(grid-1);

@@ -56,6 +56,20 @@ static void iceSchedule(){
     o.im=.00042407;check(o.iceStart()==0,"strong absorption");o.im=0.;
     o.b=150.;check(o.firstThetaIndex()==0 && o.iceStart()==0,"no backscatter");
     o.b=180.;o.kind=1;check(o.firstThetaIndex()==0 && o.iceStart()==0,"solid prism");
+    const Counts pole{8192,128,128,128},regular{1024,128,128,128};
+    check(o.model(40,true).basalPole() && o.firstSample(o.model(40),180.)==pole &&
+          o.firstSample(o.model(40),179.99999)==regular,"column pole only");
+    o.D=600.;
+    check(o.model(40).basalPole() && o.firstSample(o.model(40),180.)==pole,"plate pole");
+    o.cap=2048;
+    check(o.firstSample(o.model(40),180.)==Counts{2048,128,128,128},"pole exceeded cap");
+    o.cap=16384;o.epsilon=.02;
+    check(o.firstSample(o.model(40),180.)==regular,"loose pole prefix");
+    o.epsilon=.01;o.tail=false;
+    check(!o.model(40).basalPole() && o.firstSample(o.model(40),180.)==regular,"local pole");
+    o.tail=true;o.kind=4;
+    check(!o.model(40).basalPole() && o.firstSample(o.model(40),180.)==regular,"mesh pole");
+    o.D=100.;
     o.kind=4;o.explicitAngles={0.,180.};
     check(o.firstThetaIndex()==0 && o.iceStart()==0,"explicit angles");
     o.explicitAngles.clear();o.checkpoint=true;

@@ -45,6 +45,18 @@ struct Device {''')
         return finish(std::move(m),false,true);
     }
     static Mesh load(const std::filesystem::path& path,""")
+    if n=='src/lattice.hpp':
+        code=Path(__file__).with_name('BasalIncidence.h').read_text(encoding='utf-8')
+        data=replace(data,'class Lattice {',code+'\nclass Lattice {\n    BasalIncidence basal;')
+        data=replace(data,'    void focusBackscatter(double kH, double diameter) {',
+                     '''    void focusBase(double kd) { basal.enable(kd); }
+    void focusBackscatter(double kH, double diameter) {''')
+        data=replace(data,'            double px = x.invert(u, .055, 0., 0.);',
+                     '''            const double normal = basal.invert(u);
+            double px = x.invert(u, .055, 0., 0.);''')
+        return replace(data,'''            weight = 1. / (px * py);
+        } else if (focused) {''','''            weight = 1. / (px * py * normal);
+        } else if (focused) {''')
     if n=='src/multilevel.hpp':
         # The generic nonconvex host tracer has no affine absorption term.
         # The convex panel transport supports both CPU and CUDA.

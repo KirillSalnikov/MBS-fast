@@ -25,6 +25,9 @@ struct Model {
     // It can never override the free-memory guard or the per-model limit.
     int gpuBudgetMiB=0;
     bool mesh() const { return kind!=1; }
+    // The local n:n+2 comparison and the general mesh sampler keep
+    // their previous quadratures. Only extended solid prisms use this.
+    bool basalPole() const { return !mesh() && extra>depth+2; }
 };
 struct Row {
     Samples final{}, deeper{};

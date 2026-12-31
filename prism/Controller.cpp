@@ -287,7 +287,9 @@ Decision process(Report& out){
     bool loaded=o.checkpoint&&out.resuming&&fs::is_regular_file(cp);
     if(loaded)transport->load(cp);
     const size_t width=x.size();
-    std::vector<Counts> targets(width,{1024,128,128,128});
+    std::vector<Counts> targets;
+    targets.reserve(width);
+    for(double angle:x)targets.push_back(o.firstSample(m,angle));
     std::vector<Record> piece(width);
     for(;;){
         if(!loaded){
