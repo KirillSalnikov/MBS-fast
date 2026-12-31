@@ -17,7 +17,7 @@ verify:
 	python3 prepare.py "$(FEM_DIR)" build/fem
 build/main-$(REV).o: Controller.cpp Publish.h Control.h Diagnostics.h Transport.h | verify
 	$(HOST) $(CFLAGS_HOST) $(TAG) -c $< -o $@
-TRANSPORT_INPUTS = Transport.cu Transport.h PatchTransfer.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py compact.py FacetBin.h Loss.h
+TRANSPORT_INPUTS = Transport.cu Transport.h BatchPlan.h PatchTransfer.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py compact.py FacetBin.h Loss.h
 build/cpu.o build/wide_cpu.o: $(TRANSPORT_INPUTS) | verify
 	$(HOST) $(CFLAGS_HOST) $(if $(findstring wide,$@),-DMBS_WIDE_PATCH) -Ibuild/fem/src -x c++ -c $< -o $@
 build/transport%.o: $(TRANSPORT_INPUTS) | verify
@@ -28,7 +28,7 @@ bin/mbs_prism_fem_cpu: $(OBJS) build/cpu.o build/wide_cpu.o
 	$(HOST) -fopenmp $^ -o $@
 bin/mbs_prism_fem_sm$(ARCH): $(OBJS) build/transport$(ARCH).o build/wide$(ARCH).o
 	$(NVCC) -std=c++17 -ccbin $(HOST) -Xcompiler -fopenmp $^ -o $@ -lcufft -lcublas
-build/test_depth: TestDepth.cpp Control.h Diagnostics.h Transport.h | verify
+build/test_depth: TestDepth.cpp Control.h Diagnostics.h Transport.h BatchPlan.h | verify
 	$(HOST) $(CFLAGS_HOST) $< -o $@
 build/coupling.o: TestCoupling.cpp Transport.h | verify
 	$(HOST) $(CFLAGS_HOST) -c $< -o $@

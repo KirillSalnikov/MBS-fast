@@ -1,4 +1,5 @@
 #include "PatchTransfer.h"
+#include "BatchPlan.h"
 // Compile this TU twice. Isolate all FEM types (including the CUDA kernels)
 // and the inline mesh factory, whose layout depends on Mask::limit.
 #ifdef MBS_WIDE_PATCH
@@ -181,8 +182,11 @@ class Engine final : public Transport {
                 }
                 levels[i].batch=std::min(levels[i].batch,limit);
             }
-            if(m.batchLimit>0)for(int j=0;j<4;j++)
-                levels[j].batch=std::min(levels[j].batch,m.batchLimit);
+            Counts limits{};
+            for(int j=0;j<4;++j)limits[j]=levels[j].batch;
+            limits=incidentPlan(m,int(c.mesh.panels.size()),c.mesh.convex,x.back(),
+                                unsigned(d.budget>>20),limits);
+            for(int j=0;j<4;++j)levels[j].batch=limits[j];
         }
         if (levels[2].flux || levels[3].flux || levels[2].aperture || levels[3].aperture)
             throw std::runtime_error("the fine transports must be unscreened");

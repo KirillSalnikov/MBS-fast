@@ -1,4 +1,5 @@
 #include "Control.h"
+#include "BatchPlan.h"
 #include <iostream>
 using namespace mbsprism;
 static Options fixture(std::string wave, std::string k, int limit=28, int start=0, std::string theta="180", int memory=1024, int tile=0) {
@@ -73,7 +74,33 @@ static void iceSchedule(){
         check(std::count(seen.begin(),seen.end(),1)==n,"incomplete grid");
     }
 }
+static void incidencePackets(){
+    Model m{100.,42.04,.532,1.3116,1.4898e-9,1.e-7,.004,6,24,96,192,
+            32,128,82091,16777216,true,false,true};
+    Counts baseline{512,409,64,64},large{4096,2048,512,512},regular{4096,1024,256,256};
+    auto plan=[&](int panels,bool convex=true,double last=160.,unsigned budget=2800){
+        return incidentPlan(m,panels,convex,last,budget,baseline);
+    };
+    check(plan(0)==large && plan(0,true,180.,1500)==baseline,"column headroom");
+    m.D=700.;
+    check(plan(0)==large && plan(0,true,175.)==baseline,"grazing plate");
+    m.D=950.;
+    check(plan(0)==baseline,"very thin plate");
+    m.kind=2;m.D=42.04;
+    check(plan(13)==large && plan(13,true,180.,2400)==regular,"bullet packets");
+    m.kind=4;
+    check(plan(20)==regular && plan(20,false)==baseline,"droxtal packets");
+    m.kind=0;
+    check(plan(24)==regular && plan(25)==baseline,"unfamiliar mesh");
+    m.batchLimit=32;
+    check(plan(24)==Counts{32,32,32,32},"explicit packet ceiling");
+    m.batchLimit=0;m.cpu=true;
+    check(plan(24)==baseline,"CPU reference");
+    m.cpu=false;m.extra=m.depth+2;
+    check(plan(24)==baseline,"standard depth packets");
+}
 int main(){
+    incidencePackets();
     extendedPilot();
     iceSchedule();
     auto weak=fixture(".532","1.4898e-9"), real=fixture(".4","0"), high=fixture("1.55",".00042407");
