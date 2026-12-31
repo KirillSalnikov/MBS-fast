@@ -160,6 +160,7 @@ class Engine final : public Transport {
         if (!d.cpu) d.budget=std::min(d.budget,size_t(plateTail?10240:2800)<<20);
         if(!d.cpu && m.gpuBudgetMiB>0)
             d.budget=std::min(d.budget,size_t(m.gpuBudgetMiB)<<20);
+        if(!d.cpu && m.extra>m.depth+2) d.reflectionWindow=m.reflectionWindow;
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
         // The lattice applies this only to the 180-degree proposal.
         // Both depth levels, the pilot and every prefix use the same law.
@@ -234,6 +235,9 @@ class Engine final : public Transport {
         times.prepare=state.timing.preparation;
         times.diffraction=state.timing.diffraction;
         joined=state.timing.joined;
+        d.interiorOrders=state.timing.interiorOrders;
+        d.interiorReads=state.timing.interiorReads;
+        d.interiorGrows=state.timing.interiorGrows;
         previousPeak=state.timing.peak;
         widenedAt=state.order;
         recovering=widenedAt>=0;
@@ -321,6 +325,9 @@ class Engine final : public Transport {
                 times.prepare,times.diffraction,std::max<uint64_t>(previousPeak,d.peak),joined,
                 eik::Mask::limit,widenedAt};
         eik::MbsAccess::batches(*integrator,result);
+        result.interiorOrders=d.interiorOrders;
+        result.interiorReads=d.interiorReads;
+        result.interiorGrows=d.interiorGrows;
         return result;
     }
     void save(const std::string& p,double elapsed)override {

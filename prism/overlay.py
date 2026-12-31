@@ -8,7 +8,9 @@ def overlay(n,data):
         data=replace(data,'struct Device {','''struct BatchBudget final : std::runtime_error {
     BatchBudget(): std::runtime_error("memory limit reached, reduce --batch or raise --trace-cutoff-jones") {}
 };
-struct Device {''')
+struct Device {
+    int reflectionWindow = 1;
+    long long interiorOrders = 0, interiorReads = 0, interiorGrows = 0;''')
         return replace(data,'throw std::runtime_error("memory limit reached, reduce --batch or raise --trace-cutoff-jones");',
                        'throw BatchBudget();')
     if n=='src/mask.hpp':
@@ -115,6 +117,16 @@ struct Device {''')
 };
 struct Mode''')
     if n!='src/prism.cuh':return data
+    header=Path(__file__).with_name('ReflectionWindow.h').read_text(encoding='utf-8')
+    key='template <bool imported = false>\ninline int prism('
+    data=replace(data,key,header+'\n'+key)
+    key='    for (int level = 0; count; level++) {'
+    data=replace(data,key,key+'''
+#ifdef __CUDACC__
+        if (!d.cpu && level == 1 && depth >= 6 && step == 0 && d.reflectionWindow > 1)
+            return interiorWindows<imported>(d, s, threshold.p, depth, tau, minFlux, minAperture,
+                                             guide, front, next, rows, t, count, available);
+#endif''')
     data=replace(data,'namespace eik {','''namespace eik {
 #include "mbs_loss.hpp"
 struct PatchOverflow final : std::runtime_error {

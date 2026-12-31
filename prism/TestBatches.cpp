@@ -37,6 +37,30 @@ Trial run(Model m){
     }
     return result;
 }
+void checkWindow(Model m,int width){
+    m.reflectionWindow=1;
+    auto single=run(m);
+    m.reflectionWindow=width;
+    auto group=run(m);
+    const auto& t=group.t;
+    require(!single.t.interiorReads && !single.t.interiorOrders,"serial traversal was not selected");
+    require(t.interiorReads>0 && t.interiorOrders>t.interiorReads,"no grouped orders");
+    require(t.interiorGrows>0,"did not exercise a partially completed window");
+    require(t.joined>0 && t.joined==single.t.joined && t.traced==single.t.traced,
+            "different ordered sample count");
+    require(t.peak<=uint64_t(m.gpuBudgetMiB)*1048576,"window exceeded budget");
+    double e=0.;
+    for(size_t j=0;j<single.rows.size();++j){
+        const auto& a=single.rows[j];
+        const auto& b=group.rows[j];
+        require(a.counts==b.counts,"changed sample range");
+        e=std::max({e,difference(a.final,b.final),difference(a.deeper,b.deeper)});
+    }
+    std::cout<<"group "<<width<<" kind "<<m.kind<<" orders "<<t.interiorOrders
+             <<" reads "<<t.interiorReads<<" grows "<<t.interiorGrows
+             <<" max replica difference/M11 "<<e<<std::endl;
+    require(e<1.e-5,"window changed the estimator");
+}
 }
 
 int main(){
@@ -45,10 +69,19 @@ int main(){
     Model m{18.655556017032392,141.3,.85,1.304,1.83e-7,1.e-7,.004,6,24,96,192,
             32,128,82091,16777216,true,false,true};
     m.gpuBudgetMiB=2800;
+    checkWindow(m,16);
+    auto imported=m;
+    imported.kind=4;
+    imported.D=112.2;
+    imported.H=0.;
+    imported.depth=40;
+    imported.im=0.;
+    checkWindow(imported,7);
     auto roomy=run(m);
     m.gpuBudgetMiB=1280;
     auto local=run(m);
     require(local.t.batches[0]==4096 && local.t.reductions[0]==0,"shallow batch was capped");
+    require(local.t.interiorGrows>0 && local.t.interiorReads>0,"window retry was not exercised");
     require(local.t.reductions[3]>0 && local.t.batches[3]<roomy.t.batches[3],"deep pressure not exercised");
     require(local.t.peak<=uint64_t(m.gpuBudgetMiB)*1048576,"exceeded GPU budget");
     require(local.t.joined>0 && local.t.joined==roomy.t.joined,"different paired sample count");

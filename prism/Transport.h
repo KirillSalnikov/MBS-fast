@@ -24,6 +24,9 @@ struct Model {
     // Optional additional ceiling for embedding and reproducing a small GPU.
     // It can never override the free-memory guard or the per-model limit.
     int gpuBudgetMiB=0;
+    // Number of consecutive interior orders per host read. Use one
+    // for the original per-order traversal in comparison tests.
+    int reflectionWindow=16;
     bool mesh() const { return kind!=1; }
     // The local n:n+2 comparison and the general mesh sampler keep
     // their previous quadratures. Only extended solid prisms use this.
@@ -41,6 +44,7 @@ struct Timing {
     long long joined=0;
     int patchLimit=16, widenedAt=-1;
     Counts batches{}, reductions{};
+    long long interiorOrders=0, interiorReads=0, interiorGrows=0;
 };
 class Transport {
   public:
