@@ -5,11 +5,14 @@ volatile sig_atomic_t interrupted=0;
 void stop(int){interrupted=1;}
 static std::string patchInfo(const Timing& t){
     return ",\"facet_vertex_capacity\":"+std::to_string(t.patchLimit)+
-           ",\"facet_widened_at_order\":"+std::to_string(t.widenedAt);
+           ",\"facet_widened_at_order\":"+std::to_string(t.widenedAt)+
+           ",\"incident_batches\":"+numbers(t.batches)+",\"batch_reductions\":"+numbers(t.reductions);
 }
 void Report::finish(){
     check(int(rows.size())==o.grid&&paired<=o.depthBudget()&&std::max(stat,ratio)+o.reserve()<=o.epsilon,
           "pending matrix cannot be published");
+    const int pivot=o.firstThetaIndex();
+    if(pivot)std::rotate(rows.begin(),rows.end()-pivot,rows.end());
     std::ostringstream data,stats,ratios,theta,plan,physicalReport;
     data<<std::setprecision(17)<<"ScAngle 2pi*dcos";
     stats<<std::setprecision(17)<<"theta_deg";
@@ -25,6 +28,7 @@ void Report::finish(){
     double power=0,cosMoment=0,minEigen=1.,maxOff=0.,area=0.;
     for(int i=0;i<o.grid;++i){
         const auto& r=rows[i];const auto& m=r.s.mean;
+        check(r.theta==o.angle(i) && r.depth==depth,"misordered or stale angular row");
         const double lower=(i? .5*(rows[i-1].theta+r.theta):r.theta)*pi/180.;
         const double upper=(i+1<o.grid?.5*(r.theta+rows[i+1].theta):r.theta)*pi/180.;
         double w=4*pi*std::sin((upper+lower)*.5)*std::sin((upper-lower)*.5);
@@ -81,6 +85,8 @@ int selectExtended(Report& out,int first) {
     const int initial=o.depthFloor();
     for(int n=std::max(first,initial);;n=o.nextDepth(n)) {
         out.depth=n;
+        out.batches={};out.reductions={};
+        out.tileStart=out.tileEnd=0;
         out.publish("depth_selection");
         auto m=o.model(n,true);
         auto transport=make(m,x);
@@ -103,6 +109,8 @@ int selectExtended(Report& out,int first) {
             }
             auto targets=counts;
             const auto action=depthPilotStep(rows,o.depthBudget(),o.cap,targets);
+            const auto timing=transport->timing();
+            out.batches=timing.batches;out.reductions=timing.reductions;
             const bool passed=action==PilotAction::accept;
             const char* decision=passed?"accept":action==PilotAction::deepen?"shift_exceeds_budget":
                 action==PilotAction::refine?"extend_uncertain_angles":"sample_limit";
@@ -115,8 +123,8 @@ int selectExtended(Report& out,int first) {
             extra+="]";
             out.note("depth_trial","{\"depth\":"+std::to_string(n)+",\"reference\":"+std::to_string(m.extra)+
                      ",\"samples_per_seed\":"+std::to_string(samples)+",\"total_theta\":"+std::to_string(x.size())+
-                     ",\"angle_samples_per_seed\":"+std::to_string(total)+patchInfo(transport->timing())+
-                     ",\"paired_angle_orientations\":"+std::to_string(transport->timing().joined)+
+                     ",\"angle_samples_per_seed\":"+std::to_string(total)+patchInfo(timing)+
+                     ",\"paired_angle_orientations\":"+std::to_string(timing.joined)+
                      ",\"change\":"+str(shift)+",\"change_theta_deg\":"+str(x[changed])+
                      ",\"paired_depth95\":"+str(upper)+",\"theta_deg\":"+str(x[worst])+
                      ",\"depth_budget\":"+str(o.depthBudget())+",\"decision\":"+quote(decision)+
@@ -242,7 +250,8 @@ Decision decide(const Options& o,const Row& row,const Statistics& s,Counts& coun
 }
 Decision process(Report& out){
     const auto& o=out.o;
-    const int j=int(out.rows.size());
+    const int done=int(out.rows.size());
+    const int j=o.thetaIndex(done);
     const auto m=o.model(out.depth);
     int end=0;
     std::vector<double> x;
@@ -251,11 +260,12 @@ Decision process(Report& out){
     // sample is traced. Preserve the angle, seed and pilot resolution of
     // every row, and keep the remaining angles on the same global grid.
     for(;;){
-        end=std::min(j+out.tileLimit,o.grid);
+        end=o.blockEnd(j,out.tileLimit);
         out.tileStart=j;out.tileEnd=end;
+        out.batches={};out.reductions={};
         x.clear();
         for(int k=j;k<end;k++)x.push_back(o.angle(k));
-        out.publish("evaluating",-1.,j);
+        out.publish("evaluating",-1.,done);
         try{
             transport=make(m,x);
             break;
@@ -314,6 +324,7 @@ Decision process(Report& out){
             remain+=decision!=Decision::done;
         }
         auto t=transport->timing();
+        out.batches=t.batches;out.reductions=t.reductions;
         out.peak=std::max(out.peak,t.peak/1048576.);
         out.note(loaded?"restored_round":"round_decision","{\"round\":"+std::to_string(out.rounds)+
           ",\"theta_index_range\":"+counted(j,end-1)+",\"theta_range\":["+str(x.front())+","+str(x.back())+
@@ -333,7 +344,7 @@ Decision process(Report& out){
                  <<" max95="<<error<<" depth95="<<depth<<" theta="<<worst<<" depth_theta="<<worstDepth
                  <<" samples="<<numbers(maxima)<<" elapsed="<<out.seconds()<<std::endl;
         loaded=false;
-        out.publish("evaluating",error,end,maxima,depth);
+        out.publish("evaluating",error,done+int(width),maxima,depth);
         if(remain==0){out.complete(piece,t);return interrupted?Decision::stopped:Decision::done;}
         if(o.checkpoint&&(interrupted||stuck||out.seconds()-out.lastWrite>=o.checkpointSeconds)){
             transport->save(cp,out.seconds());out.saveIndex();out.lastWrite=out.seconds();
@@ -343,21 +354,6 @@ Decision process(Report& out){
         if(stuck||!more)return Decision::unresolved;
     }
 }
-// Only restart a not-yet-published tile on a pre-allocation budget
-// failure. No partial sums are reused. The incidence set, material,
-// depth and estimator remain identical. Driver errors still propagate.
-template<class Work> auto bounded(Report& out,Work work) {
-    const auto& o=out.o;
-    for(;;){
-        try{return work();}
-        catch(const std::runtime_error& e){
-            if(!o.tail || o.cpu || interrupted || o.batchLimit==1 ||
-               std::string(e.what()).find("memory limit reached, reduce --batch")!=0)throw;
-            o.batchLimit=o.batchLimit?o.batchLimit/2:32;
-            out.note("reduce_batch","{\"max_incident_batch\":"+std::to_string(o.batchLimit)+"}");
-        }
-    }
-}
 int run(Report& out){
     const auto& o=out.o;
     if(!out.resuming||!out.depth){
@@ -365,20 +361,24 @@ int run(Report& out){
         // ever promoting a partially checked candidate into an output depth.
         out.depth=0;
         out.saveIndex();
-        out.depth=bounded(out,[&](){return select(out,o.start);});
+        out.depth=select(out,o.start);
         if(!out.depth){out.depth=o.start;out.publish("stopped");return 130;}
         out.saveIndex();
     }
     while(int(out.rows.size())<o.grid){
-        auto d=bounded(out,[&](){return process(out);});
+        auto d=process(out);
         if(d==Decision::stopped){out.publish("stopped",-1.,int(out.rows.size()));return 130;}
         if(d==Decision::unresolved){out.publish("unresolved");return 3;}
         if(d==Decision::deeper){
             if(out.depth==o.maxDepth){out.publish("depth_unresolved");return 3;}
             const int first=o.nextDepth(out.depth);
-            int next=bounded(out,[&](){return select(out,first);});
+            out.note("depth_restart","{\"from_depth\":"+std::to_string(out.depth)+
+                     ",\"next_trial_depth\":"+std::to_string(first)+
+                     ",\"discarded_rows\":"+std::to_string(out.rows.size())+"}");
+            out.rows.clear();out.maxima={};out.stat=out.ratio=out.paired=0.;
+            int next=select(out,first);
             if(!next){out.publish("stopped");return 130;}
-            out.rows.clear();out.maxima={};out.stat=out.ratio=out.paired=0.;out.depth=next;
+            out.depth=next;
             out.saveIndex();
         }
     }

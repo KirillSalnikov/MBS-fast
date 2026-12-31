@@ -2,6 +2,15 @@
 from pathlib import Path
 
 def overlay(n,data):
+    if n=='src/device.hpp':
+        # A prospective allocation beyond the solver's own limit is
+        # recoverable. A CUDA error or a failed host allocation is not.
+        data=replace(data,'struct Device {','''struct BatchBudget final : std::runtime_error {
+    BatchBudget(): std::runtime_error("memory limit reached, reduce --batch or raise --trace-cutoff-jones") {}
+};
+struct Device {''')
+        return replace(data,'throw std::runtime_error("memory limit reached, reduce --batch or raise --trace-cutoff-jones");',
+                       'throw BatchBudget();')
     if n=='src/mask.hpp':
         return replace(data,'    static constexpr int limit = 16;', '''#ifdef MBS_WIDE_PATCH
     static constexpr int limit = 48;
@@ -39,8 +48,47 @@ def overlay(n,data):
     if n=='src/multilevel.hpp':
         # The generic nonconvex host tracer has no affine absorption term.
         # The convex panel transport supports both CPU and CUDA.
-        return replace(data,'if (c.mesh.convex && c.projected && !d.cpu)',
-                       'if (c.mesh.convex && c.projected)')
+        data=replace(data,'if (c.mesh.convex && c.projected && !d.cpu)',
+                     'if (c.mesh.convex && c.projected)')
+        # No accumulator is touched during transport or preparation. A
+        # smaller chunk must start at the very same absolute incidence.
+        data=replace(data,'    void integrateBatches(const Lattice& rule,', '''    bool adaptiveBatches = false;
+    int reductions[4] = {};
+    bool shrinkBatch(int id, int count) {
+        if (!adaptiveBatches || d.cpu || count <= 1) return false;
+        // Retaining a large output buffer from the preceding level can
+        // prevent the next wavefront from fitting even at a smaller size.
+        data.release();
+        levels[id].batch = count / 2;
+        ++reductions[id];
+        return true;
+    }
+    void integrateBatches(const Lattice& rule,''')
+        data=replace(data,'''        for (int begin = first * shifts; begin < end * shifts; begin += level.batch) {
+            auto start = Clock::now();
+            const int count = std::min(level.batch, end * shifts - begin);''',
+            '''        for (int begin = first * shifts; begin < end * shifts;) {
+            const int count = std::min(level.batch, end * shifts - begin);
+            bool reducing = false;
+            auto start = Clock::now();
+            try {''')
+        data=replace(data,'            accumulate(stats, block, fine);','')
+        data=replace(data,'                avg.integrate(far, sun.p, rot, views,',
+                     '''                reducing = true;
+                avg.integrate(far, sun.p, rot, views,''')
+        return replace(data,'''            times.diffraction += ms(start);
+        }
+    }
+    void extend(''', '''            times.diffraction += ms(start);
+            accumulate(stats, block, fine);
+            } catch (const BatchBudget&) {
+                if (reducing || !shrinkBatch(id, count)) throw;
+                continue;
+            }
+            begin += count;
+        }
+    }
+    void extend(''')
     if n=='src/model.hpp':
         data=replace(data,'diameter <= 4. && mu >= 0.', 'diameter <= (mu == 0. ? 24. : 4.) && mu >= 0.')
         data=replace(data,'0.05 <= D/H <= 4,', '0.05 <= D/H <= 24 (solid) or 4 (hollow),')

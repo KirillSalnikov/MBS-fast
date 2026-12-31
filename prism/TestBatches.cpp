@@ -1,0 +1,65 @@
+#include "Transport.h"
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+using namespace mbsprism;
+namespace {
+void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
+double difference(const Samples& ref,const Samples& test){
+    double e=0.;
+    for(int k=0;k<8;++k){
+        require(ref[k][0]>0 && std::isfinite(ref[k][0]),"invalid reference");
+        for(int j=0;j<16;++j){
+            double v=std::abs(ref[k][j]-test[k][j])/ref[k][0];
+            require(std::isfinite(v),"nonfinite difference");
+            e=std::max(e,v);
+        }
+    }
+    return e;
+}
+struct Trial { Timing t;std::vector<Row> rows; };
+Trial run(Model m){
+    const std::vector<double> x{0.,87.3,178.5,180.};
+    auto engine=make(m,x);
+    std::vector<Counts> targets(x.size(),{1024,128,128,128});
+    engine->fill(targets);
+    targets.back()={2048,256,256,128};
+    engine->fill(targets);
+    Trial result{engine->timing(),{}};
+    engine->fill(targets);
+    require(result.t.traced==engine->timing().traced,"committed interval repeated");
+    for(int j=0;j<int(x.size());++j){
+        auto r=engine->read(j);
+        require(r.counts==targets[j],"incorrect count after allocation retry");
+        result.rows.push_back(r);
+    }
+    return result;
+}
+}
+
+int main(){
+    // At 192 orders, a grazing ray through this thin plate produces a
+    // broad fan. The shallow trace of the same illumination is inexpensive.
+    Model m{18.655556017032392,141.3,.85,1.304,1.83e-7,1.e-7,.004,6,24,96,192,
+            32,128,82091,16777216,true,false,true};
+    m.gpuBudgetMiB=2800;
+    auto roomy=run(m);
+    m.gpuBudgetMiB=1280;
+    auto local=run(m);
+    require(local.t.batches[0]==4096 && local.t.reductions[0]==0,"shallow batch was capped");
+    require(local.t.reductions[3]>0 && local.t.batches[3]<roomy.t.batches[3],"deep pressure not exercised");
+    require(local.t.peak<=uint64_t(m.gpuBudgetMiB)*1048576,"exceeded GPU budget");
+    require(local.t.joined>0 && local.t.joined==roomy.t.joined,"different paired sample count");
+    double e=0.;
+    for(size_t j=0;j<roomy.rows.size();++j)
+        e=std::max({e,difference(roomy.rows[j].final,local.rows[j].final),
+                       difference(roomy.rows[j].deeper,local.rows[j].deeper)});
+    std::cout<<"batches";
+    for(int n:local.t.batches)std::cout<<" "<<n;
+    std::cout<<" retries";
+    for(int n:local.t.reductions)std::cout<<" "<<n;
+    std::cout<<" max replica difference/M11 "<<e<<std::endl;
+    require(e<1.e-5,"batch retry changed the estimator");
+}

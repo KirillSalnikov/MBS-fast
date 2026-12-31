@@ -42,8 +42,40 @@ static void extendedPilot(){
     check(step()==PilotAction::accept && counts==std::vector<int>({128,2048,256}),
           "resolved pilot was not accepted");
 }
+static void iceSchedule(){
+    auto o=fixture(".532","0");
+    o.tail=true;o.maxDepth=192;o.epsilon=.01;o.a=0.;o.b=180.;
+    o.tile=2048;o.grid=10603;o.kind=4;o.D=112.2;
+    check(o.depthFloor()==40 && o.reference(40)==192 && o.nextDepth(40)==64,"droxtal start");
+    check(o.firstThetaIndex()==10240 && o.thetaIndex(362)==10602 && o.thetaIndex(363)==0,
+          "backward block index");
+    o.D=100.;check(o.depthFloor()==26,"smaller droxtal");
+    o.kind=2;o.H=100.;check(o.depthFloor()==64,"bullet start");
+    o.epsilon=.02;check(o.depthFloor()==26,"looser request");o.epsilon=.01;
+    o.im=.00042407;check(o.iceStart()==0,"strong absorption");o.im=0.;
+    o.b=150.;check(o.firstThetaIndex()==0 && o.iceStart()==0,"no backscatter");
+    o.b=180.;o.kind=1;check(o.firstThetaIndex()==0 && o.iceStart()==0,"solid prism");
+    o.kind=4;o.explicitAngles={0.,180.};
+    check(o.firstThetaIndex()==0 && o.iceStart()==0,"explicit angles");
+    o.explicitAngles.clear();o.checkpoint=true;
+    check(o.firstThetaIndex()==0,"checkpoint order");o.checkpoint=false;
+    // Split a block at runtime, including a last block shorter than the
+    // critical band and a grid with no partial block at all.
+    for(int n:{1,8,33,2048,2049,4096,4097,4128,4129,10603,13352}){
+        o.grid=n;
+        std::vector<int> seen(n);
+        for(int ordinal=0;ordinal<n;){
+            int j=o.thetaIndex(ordinal),end=o.blockEnd(j,ordinal==0?1024:701);
+            check(j<end && end<=n,"empty interval");
+            for(;j<end;j++,ordinal++)
+                check(o.thetaIndex(ordinal)==j && ++seen[j]==1,"skipped or repeated row");
+        }
+        check(std::count(seen.begin(),seen.end(),1)==n,"incomplete grid");
+    }
+}
 int main(){
     extendedPilot();
+    iceSchedule();
     auto weak=fixture(".532","1.4898e-9"), real=fixture(".4","0"), high=fixture("1.55",".00042407");
     check(weak.depthFloor()==26&&weak.useCeiling()&&weak.model(26).extra==28&&weak.tile==2048,"thin rear");
     check(weak.model(26).middle==24 && weak.model(26).extra==28 && high.model(18).middle==12,"paired correction");

@@ -36,8 +36,13 @@ build/coupling_cpu: build/coupling.o build/cpu.o build/wide_cpu.o
 	$(HOST) -fopenmp $^ -o $@
 build/coupling_gpu$(ARCH): build/coupling.o build/transport$(ARCH).o build/wide$(ARCH).o
 	$(NVCC) -std=c++17 -ccbin $(HOST) -Xcompiler -fopenmp $^ -o $@ -lcufft -lcublas
-test-gpu: cuda build/coupling_gpu$(ARCH)
+build/batches.o: TestBatches.cpp Transport.h | verify
+	$(HOST) $(CFLAGS_HOST) -c $< -o $@
+build/batches_gpu$(ARCH): build/batches.o build/transport$(ARCH).o build/wide$(ARCH).o
+	$(NVCC) -std=c++17 -ccbin $(HOST) -Xcompiler -fopenmp $^ -o $@ -lcufft -lcublas
+test-gpu: cuda build/coupling_gpu$(ARCH) build/batches_gpu$(ARCH)
 	./build/coupling_gpu$(ARCH)
+	./build/batches_gpu$(ARCH)
 	python3 test_prism.py bin/mbs_prism_fem_sm$(ARCH) cuda
 build/test_facet_bin: TestFacetBin.cpp fem-source.sha256 prepare.py overlay.py paired.py compact.py FacetBin.h | verify
 	$(HOST) $(CFLAGS_HOST) -Ibuild/fem/src $< -o $@
@@ -68,6 +73,10 @@ test-far: cpu far-cpu
 test-far-gpu: cuda far-cuda
 	OMP_NUM_THREADS=3 python3 test_check_return.py bin/mbs_prism_fem_sm$(ARCH) bin/mbs_prism_depth_sm$(ARCH) cuda
 
-.PHONY: test-ice
+.PHONY: test-ice test-order test-order-gpu
 test-ice: cpu
 	OMP_NUM_THREADS=3 python3 test_ice.py bin/mbs_prism_fem_cpu cpu
+test-order: cpu
+	OMP_NUM_THREADS=3 python3 test_order.py bin/mbs_prism_fem_cpu cpu
+test-order-gpu: cuda
+	OMP_NUM_THREADS=3 python3 test_order.py bin/mbs_prism_fem_sm$(ARCH) cuda

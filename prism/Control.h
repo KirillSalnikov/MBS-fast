@@ -60,7 +60,7 @@ struct Options {
     int start=6,maxDepth=28,phi=32,seed=82091,cap=4194304,bins=128,rounds=512,threads=0;
     int tile=1024,checkpointSeconds=0,memory=1024,grid=0;
     bool tail=false;
-    mutable int batchLimit=0;
+    int batchLimit=0;
     bool joinDepth=false,shortPilot=false,independentDepth=false;
     bool mixed=true,cpu=false,checkpoint=false,finalChecks=true,explicitStart=false;
     fs::path out,importTiles;
@@ -116,11 +116,36 @@ struct Options {
     bool useCeiling()const{
         return !explicitStart && b>=175. && maxDepth>20 && transverseOpticalDepth()<.1;
     }
+    // A starting hint for the optically thin ice series. These are ratios
+    // to the wavelength in the ambient medium, not equivalent radii. Do not
+    // change the requested depth, budgets or acceptance test for other jobs.
+    int iceStart() const {
+        if(!tail || explicitStart || !explicitAngles.empty() || b!=180. ||
+           epsilon>.01 || transverseOpticalDepth()>=.1 || re<1.30 || re>1.33)return 0;
+        if(kind==4 && D/lambda>=200.)return 40;
+        if(kind==2 && H/lambda>=170.)return 64;
+        return 0;
+    }
     int depthFloor()const{
         const int base=std::min(maxDepth,b>=145.?18:6);
         if(tail && kind==1 && D>8.*H && b>=175.)return 96;
+        if(const int hint=iceStart())return std::min(maxDepth,hint);
         if(tail)return transverseOpticalDepth()<.1?26:18;
         return useCeiling()?std::max(base,maxDepth-2):base;
+    }
+    // Evaluate the last block of direct angles first on the two mesh
+    // families with late depth increases near the backward pole. Keep the
+    // original tile boundaries. Include the preceding tile if fewer than
+    // 33 rows remain, so the narrow rear cone is checked early too.
+    int firstThetaIndex() const {
+        if(!tail || checkpoint || (kind!=2 && kind!=4) || b!=180. ||
+           !explicitAngles.empty() || grid<=tile)return 0;
+        return std::max(0,grid-33)/tile*tile;
+    }
+    int thetaIndex(int ordinal)const{return (firstThetaIndex()+ordinal)%grid;}
+    int blockEnd(int first,int limit)const{
+        const int pivot=firstThetaIndex();
+        return std::min(first+limit,first<pivot?pivot:grid);
     }
     int reference(int n)const{
         if(!tail)return n+2;

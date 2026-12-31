@@ -1,0 +1,92 @@
+"""Replay a rear-first run with the identical grid in ascending order."""
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from test_ice import commands
+
+
+def unique(pairs):
+    values = dict(pairs)
+    assert len(values) == len(pairs), "duplicate field"
+    return values
+
+
+def compare(rear, front, backend):
+    # CUDA combines partial amplitudes and Mueller elements with atomic
+    # additions. Their order can differ even for repeated identical runs.
+    # Always require identical angles, weights, depths and sample counts.
+    for name, fixed in (("mueller_fullauto.dat", 2), ("theta_evaluated.csv", 1),
+                        ("prism_counts.csv", 9), ("all_mueller_confidence.csv", 1),
+                        ("normalized_mueller_confidence.csv", 1), ("angular_integrals.tsv", 3)):
+        a = (rear / name).read_bytes()
+        b = (front / name).read_bytes()
+        if backend == "cpu" or name == "theta_evaluated.csv":
+            assert a == b, name
+            continue
+        x, y = a.splitlines(), b.splitlines()
+        assert x[0] == y[0] and len(x) == len(y) > 1, name
+        peak = 0.
+        for u, v in zip(x[1:], y[1:]):
+            r = list(map(float, u.replace(b",", b" ").split()))
+            s = list(map(float, v.replace(b",", b" ").split()))
+            assert r[:fixed] == s[:fixed] and len(r) == len(s) > fixed, name
+            assert all(map(math.isfinite, r+s)), name
+            if name == "mueller_fullauto.dat":
+                assert r[2] > 0 and s[2] > 0 and len(r) == 18
+                for p, q in zip(r[2:], s[2:]):
+                    peak = max(peak, abs(p-q)/r[2], abs(p/r[2]-q/s[2]))
+            else:
+                for p, q in zip(r[fixed:], s[fixed:]):
+                    peak = max(peak, abs(p-q)/max(1., abs(p)))
+        print(name, "max scaled difference", peak, flush=True)
+        assert peak < 1.e-6, (name, peak)
+
+
+def run(command, path, forward):
+    result = subprocess.run(command + ["--output", str(path)], capture_output=True, timeout=900)
+    assert result.returncode == 0, (result.stderr[-300:], result.stdout[-300:])
+    for name in ("execution_progress.json", "fullauto_status.json"):
+        state = json.loads((path / name).read_text(), object_pairs_hook=unique)
+        assert state["status"] == "converged" and not state["checkpoint"]
+        n = state["requested_theta"]
+        assert n == state["evaluated_theta"] == state["accepted_theta"] == state["direct_theta"]
+        assert n > 64 and not state["interpolated_theta"]
+        pivot = state["theta_start_offset"]
+        assert (pivot == 0) == forward
+    log = (path / "fullauto_history.jsonl").read_text().splitlines()
+    rounds = [json.loads(line, object_pairs_hook=unique) for line in log]
+    blocks = [r["data"]["theta_index_range"] for r in rounds
+              if r["event"] == "round_decision" and r["data"]["round_pass"]]
+    indexes = [i for start, end in blocks for i in range(start, end + 1)]
+    assert indexes == list(range(pivot, n)) + list(range(pivot)), blocks
+    lines = (path / "mueller_fullauto.dat").read_text().splitlines()[1:]
+    grid = [float(line.split()[0]) for line in lines]
+    assert len(grid) == n and grid[0] == 160 and grid[-1] == 180
+    assert all(x < y for x, y in zip(grid, grid[1:]))
+    area = sum(float(line.split()[1]) for line in lines)
+    assert abs(area - 2*math.pi*(1 + math.cos(math.radians(160)))) < 1.e-12
+    print(path.name, n, blocks, flush=True)
+    return grid
+
+
+def main(exe, backend):
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        cmd = dict(commands(exe, backend, root))["bullet"]
+        cmd[cmd.index("--fullauto-theta-range")+1] = "160"
+        cmd[cmd.index("--fullauto")+1] = ".16"
+        cmd += ["--prism-tile", "32"]
+        rear, front = root / "rear", root / "front"
+        angles = run(cmd, rear, False)
+        grid = root / "angles.txt"
+        grid.write_text("".join(format(t, ".17g") + "\n" for t in angles))
+        assert angles == run(cmd + ["--theta-grid-file", str(grid)], front, True)
+        compare(rear, front, backend)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

@@ -48,6 +48,8 @@ def main(exe, backend):
             records=[r['data'] for r in history if r['event'] in ('round_decision','depth_trial')]
             assert records and any(r['event']=='round_decision' for r in history)
             for record in records:
+                assert len(record['incident_batches'])==len(record['batch_reductions'])==4
+                assert min(record['incident_batches'])>0 and min(record['batch_reductions'])>=0
                 capacity=record['facet_vertex_capacity']
                 assert capacity in (16,48)
                 assert (record['facet_widened_at_order']>=0)==(capacity==48)

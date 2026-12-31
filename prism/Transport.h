@@ -21,6 +21,9 @@ struct Model {
     int kind=1;
     std::string file={};
     int batchLimit=0;
+    // Optional additional ceiling for embedding and reproducing a small GPU.
+    // It can never override the free-memory guard or the per-model limit.
+    int gpuBudgetMiB=0;
     bool mesh() const { return kind!=1; }
 };
 struct Row {
@@ -34,6 +37,7 @@ struct Timing {
     uint64_t peak;
     long long joined=0;
     int patchLimit=16, widenedAt=-1;
+    Counts batches{}, reductions{};
 };
 class Transport {
   public:

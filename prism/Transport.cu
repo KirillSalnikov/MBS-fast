@@ -15,11 +15,34 @@ namespace eik {
 struct MbsAccess {
     static const std::vector<Record>& rows(const Integrator& a) { return a.rows; }
     static std::vector<Record>& rows(Integrator& a) { return a.rows; }
-    static void fill(Integrator& a, int level, const std::vector<Counts>& target) {
-        a.fill(level,target);
+    static void enableBatches(Integrator& a) { a.adaptiveBatches=true; }
+    static void fill(Integrator& a, int level, const std::vector<Counts>& target,bool joint=false) {
+        for(;;){
+            try {
+                a.fill(level,target,joint);
+                return;
+            } catch(const BatchBudget&) {
+                // A detector may have reduced part of the uncommitted interval.
+                // Its local sums have unwound. Restart at the last committed
+                // prefix of this level, never at the start of the entire tile.
+                if(!a.shrinkBatch(level,a.levels[level].batch))throw;
+            }
+        }
     }
     static void join(Integrator& a,const std::vector<Counts>& target){
-        a.fill(3,target,true);
+        fill(a,3,target,true);
+    }
+    static void batches(const Integrator& a,mbsprism::Timing& info){
+        for(int k=0;k<4;k++){
+            info.batches[k]=a.levels[k].batch;
+            info.reductions[k]=a.reductions[k];
+        }
+    }
+    static void restoreBatches(Integrator& a,const mbsprism::Timing& info){
+        for(int k=0;k<4;k++)if(info.reductions[k]>0){
+            a.levels[k].batch=std::min(a.levels[k].batch,info.batches[k]);
+            a.reductions[k]=info.reductions[k];
+        }
     }
     static double variation(const Integrator& a, int i, int level, const Precision& e) {
         return a.variation(a.rows.at(i),level,e);
@@ -133,6 +156,8 @@ class Engine final : public Transport {
         // ordinary 2.73 GiB ceiling for non-plate runs and short ladders.
         const bool plateTail=!m.mesh() && m.extra>m.depth+2 && m.D>2.*m.H;
         if (!d.cpu) d.budget=std::min(d.budget,size_t(plateTail?10240:2800)<<20);
+        if(!d.cpu && m.gpuBudgetMiB>0)
+            d.budget=std::min(d.budget,size_t(m.gpuBudgetMiB)<<20);
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
         auto& levels=integrator->levels;
         levels[3].depth=m.extra;
@@ -142,6 +167,7 @@ class Engine final : public Transport {
         // Very deep unscreened trajectories have a much wider live front.
         // Reduce the incidence batch, never the number of trajectories.
         if (!c.cpu) {
+            if(m.extra>m.depth+2)eik::MbsAccess::enableBatches(*integrator);
             for (int i=2;i<4;i++) {
                 int n=levels[i].depth;
                 int limit=n>=28?16:n>=24?32:n>=20?64:n>=16?128:256;
@@ -195,6 +221,7 @@ class Engine final : public Transport {
                 dest[k].m[j]=p.sums[k][j];
         }
         integrator->priorTraced=state.timing.traced;
+        eik::MbsAccess::restoreBatches(*integrator,state.timing);
         times.transport=state.timing.transport;
         times.prepare=state.timing.preparation;
         times.diffraction=state.timing.diffraction;
@@ -282,9 +309,11 @@ class Engine final : public Transport {
         return out;
     }
     Timing timing()const override {
-        return {integrator->priorTraced+integrator->traced,times.transport,
+        Timing result{integrator->priorTraced+integrator->traced,times.transport,
                 times.prepare,times.diffraction,std::max<uint64_t>(previousPeak,d.peak),joined,
                 eik::Mask::limit,widenedAt};
+        eik::MbsAccess::batches(*integrator,result);
+        return result;
     }
     void save(const std::string& p,double elapsed)override {
         c.state=p;

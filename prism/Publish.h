@@ -35,6 +35,7 @@ struct Report {
     double start=monotonic(),prior=0.,lastWrite=0.;
     std::string id;
     Counts maxima{};
+    Counts batches{}, reductions{};
     double stat=0.,ratio=0.,paired=0.,peak=0.;
     long long traced=0;
     bool resuming=false;
@@ -95,7 +96,8 @@ struct Report {
     fs::path tile(int j)const{return work/("tile-"+std::to_string(depth)+"-"+std::to_string(j)+".bin");}
     fs::path prefix(int j)const{return work/("prefix-"+std::to_string(depth)+"-"+std::to_string(j)+".fem");}
     void tally(const Record& row){
-        check(row.depth==depth && row.phi==o.phi && row.theta==o.angle(static_cast<int>(rows.size())),"tile index mismatch");
+        check(rows.size()<size_t(o.grid) && row.depth==depth && row.phi==o.phi &&
+              row.theta==o.angle(o.thetaIndex(int(rows.size()))),"tile index mismatch");
         check(row.s.worst()<=o.statBudget() && row.s.paired<=o.depthBudget() && physical(row.s.mean),"unverified tile row");
         rows.push_back(row);stat=std::max(stat,row.s.scaled);ratio=std::max(ratio,row.s.ratio);paired=std::max(paired,row.s.paired);
         for(int i=0;i<4;i++)maxima[i]=std::max(maxima[i],row.counts[i]);
@@ -195,6 +197,7 @@ struct Report {
          <<",\"evaluated_theta\":"<<evaluated<<",\"accepted_theta\":"<<rows.size()
          <<",\"direct_theta\":"<<rows.size()<<",\"interpolated_theta\":0,\"theta_policy\":\"all_requested_direct\""
          <<",\"theta_grid_source\":"<<quote(o.explicitAngles.empty()?"size":"file")
+         <<",\"theta_start_offset\":"<<o.firstThetaIndex()<<",\"ice_depth_hint\":"<<o.iceStart()
          <<",\"habit\":"<<quote(o.habit())<<",\"dmax_um\":"<<o.span()
          <<",\"theta_range\":["<<o.a<<","<<o.b<<"],\"H_um\":"<<o.H<<",\"D_um\":"<<o.D
          <<",\"wavelength_um\":"<<o.lambda<<",\"ri\":["<<o.re<<","<<o.im<<"],\"seeds\":"<<seeds
@@ -216,6 +219,7 @@ struct Report {
          <<",\"pole_six_step_upper95\":"<<(contrastCount?str(contrastUpper):"null")
          <<",\"depth_accuracy_scope\":"<<quote(o.tail?"paired n to extended order at every direct angle":"paired n to n+2 at every direct angle")
          <<",\"batch_limit\":"<<o.batchLimit<<",\"depth_budget\":"<<o.depthBudget()
+         <<",\"incident_batches\":"<<numbers(batches)<<",\"batch_reductions\":"<<numbers(reductions)
          <<",\"estimated_depth95\":"<<std::max(paired,depthError)<<",\"phi\":"<<o.phi<<",\"phi_scope\":\"randomized conditional azimuth\""
          <<",\"selected_cutoff\":\"paired staged, final trace tau "<<o.tau<<"\",\"cutoff_budget\":0"
          <<",\"mirror_gamma\":"<<yes(o.gamma()!=1)<<",\"rotation_beta\":"<<o.beta()<<",\"rotation_gamma\":"<<o.gamma()
