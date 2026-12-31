@@ -33,6 +33,15 @@ struct Report {
     int lock=-1,depth=0,rounds=0,tileStart=0,tileEnd=0;
     int tileLimit=o.tile;
     double start=monotonic(),prior=0.,lastWrite=0.;
+    // Keep the most recent *measured* values separate from work in progress.
+    // A partial incidence prefix is neither an estimate nor a restart point.
+    struct Measurement {
+        std::string phase;
+        double error,depthError;
+        int evaluated;
+        Counts counts;
+    } measured{};
+    double lastProgress=0.;
     std::string id;
     Counts maxima{};
     Counts batches{}, reductions{};
@@ -238,12 +247,29 @@ struct Report {
          <<",\"resumed\":"<<yes(resuming)<<"}";
         return x.str();
     }
-    void publish(const std::string& phase,double error=-1.,int evaluated=0,Counts counts={},double depthError=0.){
-        const auto data=status(phase,error,evaluated,counts,depthError);
+    void writeProgress(const std::string& extra={}){
+        const auto& phase=measured.phase;
+        auto data=status(phase,measured.error,measured.evaluated,measured.counts,measured.depthError);
+        if(!extra.empty()){
+            data.pop_back();
+            data+=",\"in_flight\":"+extra+"}";
+        }
         atomicFile(o.out/"execution_progress.json","{\"schema\":1,\"phase\":"+quote(phase)+",\"native_blocks_completed\":"+
                    std::to_string(rows.size())+",\"theta_first_index\":"+std::to_string(tileStart)+",\"theta_end_index\":"+
                    std::to_string(tileEnd)+","+data.substr(1)+"\n");
         atomicFile(o.out/"fullauto_status.json",data+"\n");
+        lastProgress=monotonic();
+    }
+    void publish(const std::string& phase,double error=-1.,int evaluated=0,Counts counts={},double depthError=0.){
+        measured={phase,error,depthError,evaluated,counts};
+        writeProgress();
+    }
+    void progress(int level,int angles,int first,int next,int end,bool joint){
+        if(monotonic()-lastProgress<60. || measured.phase.empty())return;
+        writeProgress("{\"level\":"+std::to_string(level)+",\"joint\":"+yes(joint)+
+            ",\"active_theta\":"+std::to_string(angles)+",\"replicas\":8"+
+            ",\"first_incidence\":"+std::to_string(first)+",\"next_incidence\":"+std::to_string(next)+
+            ",\"end_incidence\":"+std::to_string(end)+"}");
     }
     void finish();
 };

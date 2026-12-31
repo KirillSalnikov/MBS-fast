@@ -77,6 +77,36 @@ void checkPole(Model m,double theta){
     std::cout<<"on axis "<<theta<<" kind "<<m.kind<<" max replica difference/M11 "<<e<<std::endl;
     require(a.counts==b.counts && e<1.e-5,"parallel aperture reduction changed the estimator");
 }
+void checkCancellation(Model m){
+    struct Cancel {};
+    m.batchLimit=64;
+    const std::vector<Counts> targets{Counts{128,128,128,128}};
+    const std::vector<double> angles{87.3};
+    auto reference=make(m,angles);
+    reference->fill(targets);
+    auto ref=reference->read(0);
+    reference.reset();
+    bool cancel=true,paired=false;
+    m.onIncidences=[&](int level,int active,int first,int next,int end,bool joint){
+        require(level>=0 && level<4 && active==1 && first<next && next<=end,"bad incidence cursor");
+        if(joint){
+            require(level==3,"unexpected joint level");
+            paired=true;
+        }
+        if(cancel){
+            require(level==0 && first==0 && next==64 && next<end,"did not see the first batch");
+            throw Cancel{};
+        }
+    };
+    auto resumed=make(m,angles);
+    try { resumed->fill(targets);require(false,"did not stop between batches"); }
+    catch(const Cancel&) { cancel=false; }
+    resumed->fill(targets);
+    auto row=resumed->read(0);
+    require(paired && row.counts==ref.counts && difference(ref.final,row.final)<1.e-5 &&
+            difference(ref.deeper,row.deeper)<1.e-5,"interrupted batch contributed twice");
+    std::cout<<"cancelled at 64 incidences, paired replay passed"<<std::endl;
+}
 }
 
 int main(){
@@ -113,6 +143,7 @@ int main(){
     column.H=100.;
     column.D=69.6;
     column.depth=64;
+    checkCancellation(column);
     checkPole(column,180.);
     column.kind=2;
     column.D=42.04;

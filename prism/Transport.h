@@ -1,6 +1,6 @@
 #pragma once
 #include <array>
-#include <string>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -30,6 +30,9 @@ struct Model {
     bool parallelPole=true;
     bool predictFronts=true;
     bool guideMeshes=false;
+    // Host-only notification. Indices count incidences across all replicas
+    // within this extension. They never enter the estimator or a checkpoint.
+    std::function<void(int,int,int,int,int,bool)> onIncidences{};
     bool mesh() const { return kind!=1; }
     double beamFirst() const { return kind==4?65.:kind==2?50.:20.; }
     double beamLast() const { return kind==0?160.:kind==2?173.:175.; }

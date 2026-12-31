@@ -17,6 +17,7 @@ struct MbsAccess {
     static const std::vector<Record>& rows(const Integrator& a) { return a.rows; }
     static std::vector<Record>& rows(Integrator& a) { return a.rows; }
     static void enableBatches(Integrator& a) { a.adaptiveBatches=true; }
+    static void monitor(Integrator& a,const mbsprism::Model& m) { a.onIncidences=m.onIncidences; }
     static void enableBases(Integrator& a) { a.lattice.focusBase(a.kH*a.c.diameter); }
     static void enablePlate(Integrator& a) { a.lattice.focusPlateCone(); }
     static void fill(Integrator& a, int level, const std::vector<Counts>& target,bool joint=false) {
@@ -168,6 +169,7 @@ class Engine final : public Transport {
         d.fronts.enabled=!d.cpu && d.reflectionWindow>1 && m.predictFronts;
         d.parallelPole=!d.cpu && m.extra>m.depth+2 && m.parallelPole;
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
+        eik::MbsAccess::monitor(*integrator,m);
         // The lattice applies this only to the 180-degree proposal.
         // Both depth levels, the pilot and every prefix use the same law.
         if(m.basalPole())eik::MbsAccess::enableBases(*integrator);

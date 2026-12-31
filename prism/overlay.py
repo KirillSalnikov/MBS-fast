@@ -75,13 +75,15 @@ struct Device {
         } else if (focused) {''','''            weight = 1. / (px * py * normal);
         } else if (focused) {''')
     if n=='src/multilevel.hpp':
+        data=replace(data,'#include <chrono>','#include <chrono>\n#include <functional>')
         # The generic nonconvex host tracer has no affine absorption term.
         # The convex panel transport supports both CPU and CUDA.
         data=replace(data,'if (c.mesh.convex && c.projected && !d.cpu)',
                      'if (c.mesh.convex && c.projected)')
         # No accumulator is touched during transport or preparation. A
         # smaller chunk must start at the very same absolute incidence.
-        data=replace(data,'    void integrateBatches(const Lattice& rule,', '''    bool adaptiveBatches = false;
+        data=replace(data,'    void integrateBatches(const Lattice& rule,', '''    std::function<void(int,int,int,int,int,bool)> onIncidences;
+    bool adaptiveBatches = false;
     int reductions[4] = {};
     bool shrinkBatch(int id, int count) {
         if (!adaptiveBatches || d.cpu || count <= 1) return false;
@@ -115,6 +117,10 @@ struct Device {
                 continue;
             }
             begin += count;
+            // Only completed batches advance the cursor. A cancelled
+            // extension unwinds before extend() appends any replica sums.
+            if (onIncidences)
+                onIncidences(id, int(ids.size()), first*shifts, begin, end*shifts, earlier!=nullptr);
         }
     }
     void extend(''')

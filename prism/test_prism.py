@@ -6,8 +6,46 @@ from pathlib import Path
 import subprocess as sp
 import sys
 import tempfile
+import time
 
-def run_tests(exe, backend):
+
+def stop_during_cuda_round(exe, root):
+    dest=root/'cancel'
+    cmd=[exe,'--prism-fem','--prism-depth-tail','--method','po','--backend','cuda',
+         '--particle','2','100','42.04','--symmetry','1','6','--wavelength-um','.4',
+         '--ri','1.3194','0','--fullauto','.01','--fullauto-depth-max','192',
+         '--fullauto-theta-range','0','180','--phi-points','32','--trace-cutoff-jones','1e-7',
+         '--fullauto-checkpoint-seconds','0','--output',str(dest)]
+    status=dest/'fullauto_status.json'
+    with sp.Popen(cmd,stdout=sp.PIPE,stderr=sp.STDOUT) as p:
+        try:
+            limit=time.monotonic()+120
+            while p.poll() is None and time.monotonic()<limit:
+                if status.exists():
+                    state=json.loads(status.read_text())
+                    if state['status']=='evaluating' and state['round']>=1:
+                        break
+                time.sleep(.02)
+            else:
+                raise AssertionError('no active production round')
+            start=time.monotonic()
+            p.terminate()
+            log,_=p.communicate(timeout=60)
+            assert p.returncode==130,(p.returncode,log[-600:])
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+    final=json.loads(status.read_text())
+    assert final['status']=='stopped' and not final['checkpoint'] and not final['accuracy_resolved']
+    assert final['round']<=state['round']+1 and 'in_flight' not in final
+    assert not (dest/'mueller_fullauto.dat').exists()
+    assert {f.name for f in (dest/'work').iterdir()}=={'prism.lock'}
+    print('CUDA stop after %.3f s, rounds %d -> %d' %
+          (time.monotonic()-start,state['round'],final['round']))
+
+
+def run_tests(exe, backend, progress=None):
     exe=str(Path(exe).resolve())
     args=[exe,'--prism-fem','--method','po','--backend',backend,
           '--particle','1','8.6','6.11','--ri','1.3194','0','--symmetry','2','6',
@@ -39,6 +77,19 @@ def run_tests(exe, backend):
         return x
     with tempfile.TemporaryDirectory() as folder:
         root=Path(folder)
+        if progress:
+            path=root/'cursor'
+            raw=cmd(path,base=[progress]+[a for a in args[1:] if a!='--checkpoint'])
+            m,early,busy,stopped=map(json.loads,raw.splitlines())
+            assert m==early and 'in_flight' not in early
+            assert busy.pop('in_flight')==dict(level=3,active_theta=1,joint=True,replicas=8,
+                                             first_incidence=1024,next_incidence=1200,end_incidence=2048)
+            for k in ('elapsed_seconds','unix_seconds'):
+                assert busy.pop(k)>=m.pop(k)
+            assert m==busy and busy['accepted_theta']==0 and not busy['accuracy_resolved']
+            assert 'in_flight' not in stopped and stopped['status']=='stopped'
+            assert not (path/'mueller_fullauto.dat').exists()
+            assert not (path/'work'/'prism_fem_checkpoint').exists()
         for k,arg in [('--particle','10'),('--ri','bad'),('--method','go'),('--symmetry','1')]:
             invalid=args.copy()
             invalid[invalid.index(k)+(2 if k=='--ri' else 1)]='0.02' if k=='--ri' else arg
@@ -149,5 +200,6 @@ def run_tests(exe, backend):
             cone=args.copy();cone[cone.index('--fullauto-theta-range')+2]='.4'
             cmd(root/'small',['--prism-tile','11'],base=cone)
             read(root/'small')
+            stop_during_cuda_round(exe,root)
     print('prism fullauto checks passed on',backend)
-if __name__=='__main__':run_tests(sys.argv[1],sys.argv[2])
+if __name__=='__main__':run_tests(*sys.argv[1:])

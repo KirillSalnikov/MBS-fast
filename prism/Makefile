@@ -52,13 +52,15 @@ build/test_patch: TestPatch.cpp build/patch_cpu.o build/wide_cpu.o
 	$(HOST) $(CFLAGS_HOST) $^ -o $@
 build/test_basal: TestBasal.cpp $(TRANSPORT_INPUTS) | verify
 	$(HOST) $(CFLAGS_HOST) -Ibuild/fem/src $< -o $@
-test: cpu build/test_depth build/coupling_cpu build/test_facet_bin build/test_patch build/test_basal
+build/test_progress: TestProgress.cpp Publish.h Control.h Diagnostics.h Transport.h | verify
+	$(HOST) $(CFLAGS_HOST) $< -o $@
+test: cpu build/test_depth build/coupling_cpu build/test_facet_bin build/test_patch build/test_basal build/test_progress
 	./build/test_basal
 	./build/test_facet_bin
 	OMP_NUM_THREADS=3 ./build/test_patch
 	OMP_NUM_THREADS=3 ./build/coupling_cpu cpu
 	./build/test_depth
-	python3 test_prism.py bin/mbs_prism_fem_cpu cpu
+	python3 test_prism.py bin/mbs_prism_fem_cpu cpu build/test_progress
 
 .PHONY: far-cpu far-cuda
 far-cpu: bin/mbs_prism_depth_cpu

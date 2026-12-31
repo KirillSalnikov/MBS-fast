@@ -3,6 +3,21 @@
 namespace mbsprism {
 volatile sig_atomic_t interrupted=0;
 void stop(int){interrupted=1;}
+namespace {
+struct BatchStop {};
+Model observed(Report& out,int n,bool pilot=false){
+    auto model=out.o.model(n,pilot);
+    if(!model.cpu){
+        model.onIncidences=[&out](int level,int active,int first,int next,int end,bool joint){
+            // With checkpoints the existing round boundary is required to
+            // persist a mutually consistent set of low and high prefixes.
+            if(interrupted&&!out.o.checkpoint)throw BatchStop{};
+            out.progress(level,active,first,next,end,joint);
+        };
+    }
+    return model;
+}
+}
 static std::string patchInfo(const Timing& t){
     return ",\"facet_vertex_capacity\":"+std::to_string(t.patchLimit)+
            ",\"facet_widened_at_order\":"+std::to_string(t.widenedAt)+
@@ -94,7 +109,7 @@ int selectExtended(Report& out,int first) {
         out.batches={};out.reductions={};
         out.tileStart=out.tileEnd=0;
         out.publish("depth_selection");
-        auto m=o.model(n,true);
+        auto m=observed(out,n,true);
         auto transport=make(m,x);
         std::vector<int> counts(x.size(),pilotStart);
         std::vector<Statistics> rows(x.size());
@@ -163,7 +178,7 @@ int select(Report& out,int first){
         out.depth=n;
         out.contrastCount=0;out.contrast=out.contrastUpper=0.;
         out.publish("depth_selection");
-        auto m=o.model(n,true);
+        auto m=observed(out,n,true);
         auto transport=make(m,x);
         // Grow a small pilot only if its uncertainty changes the decision.
         // Every output angle still has to pass the full paired test.
@@ -209,7 +224,7 @@ int select(Report& out,int first){
             if(o.b==180. && n>=18 && o.transverseOpticalDepth()<.1){
                 const auto ref=(o.shortPilot?transport->readPilot(int(x.size()-1),true):transport->read(int(x.size()-1))).final;
                 transport.reset();
-                auto probe=make(o.model(n-6,true),std::vector<double>{180.});
+                auto probe=make(observed(out,n-6,true),std::vector<double>{180.});
                 if(o.shortPilot)probe->fillPilot(count,false);
                 else probe->fill(std::vector<Counts>(1,{count,count,count,count}));
                 auto diff=measure((o.shortPilot?probe->readPilot(0,false):probe->read(0)).final,ref);
@@ -259,7 +274,7 @@ Decision process(Report& out){
     const auto& o=out.o;
     const int done=int(out.rows.size());
     const int j=o.thetaIndex(done);
-    const auto m=o.model(out.depth);
+    const auto m=observed(out,out.depth);
     int end=0;
     std::vector<double> x;
     std::unique_ptr<Transport> transport;
@@ -407,6 +422,7 @@ int main(int argc,char**argv){
         Options options(argc,argv);
         Report report(options);
         try{return run(report);}
+        catch(const BatchStop&){report.publish("stopped",-1.,int(report.rows.size()));return 130;}
         catch(const std::exception& e){report.publish("failed");throw;}
     }catch(const std::exception& e){std::cerr<<"prism-fem: "<<e.what()<<'\n';return 2;}
 }
