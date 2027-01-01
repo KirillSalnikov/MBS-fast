@@ -181,8 +181,13 @@ def projected(n, data):
                 complete = prismExit(f, g, next.d, m, target);''',
                        '''            const double dn = dot(g.n, next.d);
             const auto links = model->convexCharts;
-            Projection h = links && dn > 1.e-7 ? Projection(links[from * count + face], g, next.d, dn)
-                                                : Projection(f, g, next.d, dn);
+            // A rounded projection can perturb the central moments of a
+            // thin patch and hence the selected azimuth. Apply the same
+            // reference projection to every ancestor of a guide patch.
+            const bool momentPath = imported && guided && model->apertureGuide;
+            Projection h = links && !momentPath && dn > 1.e-7
+                ? Projection(links[from * count + face], g, next.d, dn)
+                : Projection(f, g, next.d, dn);
             if constexpr (imported) {
                 target.copy_active(m);
                 projectMask(h, g, target, model->rims);

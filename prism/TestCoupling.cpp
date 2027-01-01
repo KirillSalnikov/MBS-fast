@@ -64,11 +64,16 @@ void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solid
         reference.cacheFaces=false;
         auto old=make(reference,angles);
         old->fill(equal);
+        double packDelta=0.;
         for(int i=0;i<int(angles.size());++i){
             auto a=old->read(i),b=independent->read(i);
             require(a.counts==b.counts,"direct pack changed the prefix");
-            delta=std::max({delta,compare(a.final,b.final),compare(a.deeper,b.deeper)});
+            packDelta=std::max({packDelta,compare(a.final,b.final),compare(a.deeper,b.deeper)});
         }
+        std::cout<<"reference projection n="<<n<<" habit="<<habit
+                 <<" moments="<<m.apertureGuide(angles)<<" delta/M11 "<<packDelta<<std::endl;
+        require(packDelta<1.e-5,"projection or direct packing changed the sampled field");
+        delta=std::max(delta,packDelta);
     }
     if(m.beamAzimuth()){
         // A sparse pass can lose every guided angle, or consist only of
