@@ -92,6 +92,7 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     // Beam-selected azimuths change neither the incidence rule nor the
     // analytic pair table.
     if(!m.mesh() && guide)c.beamFocus=true;
+    c.apertureLast=m.apertureGuide()?m.apertureLast:-1.;
     if (c.beamFocus!=guide || c.prismFocus==m.mesh() || c.coneFocus!=(!m.mesh()&&theta.back()>=175.) ||
         c.mesh.present()!=m.mesh() || !c.three || c.wholeCaps==m.mesh() || !c.projected || c.automatic ||
         c.minFlux || c.minAperture || c.domain.mirror!=(m.kind!=0) || c.sizes.size()!=1)
@@ -204,6 +205,7 @@ class Engine final : public Transport {
         // Only the transported modes use the physical, absorbing material.
         eik::Shape sample=shape;
         sample.kappa=m.im;
+        sample.apertureGuide=m.apertureGuide(x);
         sample.extinction=m.im*c.sizes.at(0)/sample.req;
         // One grazing incidence through a wide plate can produce millions
         // of exits. Even a batch of one requires more than the normal cap.

@@ -38,6 +38,7 @@ struct Model {
     // projected-source builder and the face-to-face projection.
     bool directExits=true;
     bool cacheFaces=true;
+    double apertureLast=172.;
     // Part of the sampling law. Set once for the physical job, even when a
     // later tile contains only directions outside the guided interval.
     bool resolvedControl=false;
@@ -77,6 +78,16 @@ struct Model {
         return 175.;
     }
     bool guides(double theta) const { return theta>=beamFirst() && theta<=beamLast(); }
+    // The azimuth law must not depend on the pilot outcome or on other
+    // angles remaining in the current block.
+    bool apertureGuide() const {
+        return kind==2 && resolvedControl && largeClearIce() && tau==1.e-7 && beamAzimuth()
+                && apertureLast>=beamFirst();
+    }
+    bool apertureGuide(const std::vector<double>& angles) const {
+        return apertureGuide() && std::any_of(angles.begin(),angles.end(),
+            [&](double t){return t>=beamFirst() && t<=apertureLast;});
+    }
     // Keep a single proposal across the four levels, the pilot and every
     // adaptive prefix. Never change it when a tile shrinks or is retried.
     bool beamAzimuth() const {

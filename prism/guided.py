@@ -7,7 +7,7 @@ def guided(n, data):
     if n == 'src/cli.hpp':
         return replace(data, '    bool three = false, mbsLattice',
                        '    double beamFirst = 0., beamLast = 180.;\n'
-                       '    double sideStart = 181.;\n'
+                       '    double sideStart = 181., apertureLast = -1.;\n'
                        '    double beamScreen = 8.e-4;\n'
                        '    int beamDepth = 4;\n'
                        '    bool three = false, mbsLattice')
@@ -20,6 +20,7 @@ def guided(n, data):
         data = replace(data, '            views.back().cv = mirror(id, ids[j], active);',
                        '''            views.back().guide = c.theta[ids[j]] >= c.beamFirst &&
                                  c.theta[ids[j]] <= c.beamLast;
+            views.back().moments = c.theta[ids[j]] <= c.apertureLast;
             views.back().cv = mirror(id, ids[j], active);''')
         # A mixed prism tile still traces each incident direction only once.
         # Each detector retains its original index within the full stride nt,
@@ -87,7 +88,7 @@ def guided(n, data):
         for (int k = offsets[u]; k < end; ++k) {
             const auto& b = p[indices ? indices[k] : k];
             if (!indices && !inBeamGuide(b)) continue;''')
-    data = replace(data, '    MirrorControl cv{};', '    bool guide = false;\n    MirrorControl cv{};')
+    data = replace(data, '    MirrorControl cv{};', '    bool guide = false, moments = false;\n    MirrorControl cv{};')
     data = replace(data, '        dst.count = 0;', '''        dst.count = 0;
         dst.offset = 0.;
         if (!v.guide) return;''')

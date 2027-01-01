@@ -235,6 +235,8 @@ struct Report {
          <<",\"sampling\":"<<quote(std::string(o.kind!=1?"convex mesh extended":o.b>=175.?"prism extended + cone 175-180":"prism extended")+
                                      (model.beamAzimuth()?" + beam azimuth":""))<<",\"pair_bins\":"<<o.bins
          <<",\"beam_azimuth\":"<<yes(model.beamAzimuth())
+         <<",\"beam_aperture_moments\":"<<yes(model.apertureGuide())
+         <<",\"beam_aperture_max_deg\":"<<(model.apertureGuide()?str(model.apertureLast):"null")
          <<",\"pair_depth\":"<<(model.bins?std::to_string(model.pairDepth()):"null")
          <<",\"beam_azimuth_depth\":"<<(model.beamAzimuth()?std::to_string(model.guideDepth()):"null")
          <<",\"beam_azimuth_screen\":"<<(model.beamAzimuth()?str(model.guideScreen()):"null")

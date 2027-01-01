@@ -45,6 +45,7 @@ void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solid
             m.H=125.9;m.D=habit==2?48.6:125.9;
             m.low=10;m.middle=24;m.resolvedControl=true;
             require(m.guides(angles[2]) && m.guideDepth()==6,"missing six-order guide");
+            require(m.apertureGuide(angles)==(habit==2),"unexpected aperture law");
         }
         require(m.beamAzimuth(angles),"test requires beam-guided angles");
     }

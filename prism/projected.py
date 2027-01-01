@@ -30,6 +30,13 @@ template <bool projected> struct Pack {''')
                 float py = l.axes.s.x * v.x + l.axes.s.y * v.y + l.axes.s.z * v.z;
                 float ct = l.d.x * v.x + l.d.y * v.y + l.d.z * v.z;
                 p.k[2] = make_float4(px, py, ct, sqrtf(px * px + py * py));
+                if (model->apertureGuide) {
+                    // j[0].w and j[2].yz are unused by the projected field.
+                    const auto g = ApertureGuide::make(m, f.u, f.v, d, l.d, kH);
+                    p.j[2].y = g.azimuth;
+                    p.j[2].z = g.polar;
+                    p.j[0].w = g.slope;
+                }
             }''')
     return replace(data, '''m.v[t].y - m.v[0].y);
 #else''', '''m.v[t].y - m.v[0].y);
@@ -100,7 +107,7 @@ struct FarField {''')
                              projectedPrefix ? shadowCount : 0, physical, screenCount};
 #ifdef __CUDACC__
         if (!d.cpu && apertures && projectedPrefix && packedWave > 0.) {
-            // Fixed wavelength. Bypass the six complex current vectors,
+            // Fixed wavelength. Bypass the four complex current vectors,
             // a global store and a global load per outgoing patch.
             pack.resize(begin.back());
             packedK = packedWave;
@@ -123,9 +130,14 @@ struct FarField {''')
 
 def projected(n, data):
     if n == 'src/model.hpp':
+        data = replace(data, '    bool mixedTrace = false;',
+                       '    bool mixedTrace = false;\n    bool apertureGuide = false;')
         data = replace(data, '    const BulletLink* bullet = nullptr;',
                        '    const BulletLink* bullet = nullptr;\n    const BulletLink* convexCharts = nullptr;')
         return replace(data, '        bullet = nullptr;', '        bullet = nullptr;\n        convexCharts = nullptr;')
+    if n == 'src/mask.hpp':
+        moments = Path(__file__).with_name('ApertureGuide.h').read_text(encoding='utf-8')
+        return replace(data, '} // namespace eik', moments + '} // namespace eik')
     if n == 'src/prism.cuh':
         # A table of the constant affine terms replaces the same face-pair
         # dot products at each bounce. Near grazing keep the direct formula.
@@ -186,6 +198,25 @@ def projected(n, data):
             float ct = l.d.x * d.x + l.d.y * d.y + l.d.z * d.z;
             float st = sqrtf(x * x + y * y);''', '''            const auto q = b.k[2];
             const float x = q.x, y = q.y, ct = q.z, st = q.w;''')
+    data = replace(data, '''            float R = 0.18f * b.j[2].x;
+            float t = 1.f + R * (h * h + z * z);
+            float a = sqrtf(t / (t + 4.f * R * st * float(v.st)));''',
+                   '''            float rt = 0.18f * b.j[2].x, rp = rt, delta = 0.f;
+            const float chord2 = h * h + z * z;
+            if (v.moments && b.j[2].y > 0.f) {
+                const ApertureGuide g{b.j[2].y, b.j[2].z, b.j[0].w};
+                delta = g.adjust(chord2, st * z - ct * h, float(v.st), rt, rp);
+            }
+            float t = 1.f + rp * chord2;
+            float a = sqrtf(t / (t + 4.f * rt * st * float(v.st)));''')
+    data = replace(data, '            BeamLobes::Lobe lobe{x / st, y / st, a, val};',
+                   '''            BeamLobes::Lobe lobe{x / st, y / st, a, val};
+            if (delta != 0.f) {
+                float sn, cs;
+                __sincosf(delta, &sn, &cs);
+                lobe.x = (cs * x - sn * y) / st;
+                lobe.y = (sn * x + cs * y) / st;
+            }''')
     data = replace(data, '            if (a.w >= .003f) dst.peak[dst.count++] = a;',
                    '            if (a.w >= .003f) dst.push(a);')
     data = replace(data, '        const int bulk = (1 << 24) / count / nphi;', '''        if (beamMode && !far.lights) throw std::logic_error("missing incident lights");

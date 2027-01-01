@@ -222,6 +222,7 @@ struct Options {
                 if(angle(mid)<m.beamFirst())first=mid+1;else last=mid;
             }
             m.guideAzimuth=first<grid && m.guides(angle(first));
+            if(m.guideAzimuth && angle(first)>m.apertureLast)m.apertureLast=-1.;
         }
         return m;
     }

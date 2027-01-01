@@ -4,6 +4,36 @@
 using namespace eik;
 namespace {
 void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
+void apertureMoments(){
+    Mask m{};
+    m.full(0);
+    auto near=[](float x,double y){return std::abs(x-y)<2.e-5;};
+    auto verify=[&](){
+        // Uniform (U,V) on the unit square. X=2U, Y=U+3V.
+        // Var(X)=1/3, Cov(X,Y)=1/6, Var(Y-X/2)=3/4.
+        auto g=ApertureGuide::make(m,{2,-1,0},{0,-3,0},{0,0,1},{0,1,0},1.);
+        require(near(g.azimuth,1./3.) && near(g.polar,.75) && near(g.slope,.5),
+                "incorrect projected second moments");
+        float u=1.f,v=1.f;
+        auto shift=g.adjust(.001f,.03f,.5f,u,v);
+        require(near(u,2.2/3.) && near(v,1.65) && near(shift,.03),"wrong conditional peak");
+        require(std::abs(g.adjust(1.f,.9f,.00001f,u,v))<=.12001f && u>0.f && v>0.f,
+                "unbounded center in the far tail");
+    };
+    verify();
+    for(int i=0;i<4;i++){m.v[i].x+=16.;m.v[i].y-=24.;}
+    std::reverse(m.v,m.v+4);
+    verify();
+    m.full(1);
+    auto triangle=ApertureGuide::moments(m,1,0,0,1);
+    require(near(triangle.azimuth,1./18.) && near(triangle.polar,1./24.) &&
+            near(triangle.slope,-.5),"wrong triangle covariance");
+    require(!ApertureGuide::moments(m,1,2,2,4).azimuth &&
+            !ApertureGuide::make(m,{1,0,0},{0,1,0},{0,0,1},{0,0,1},2.).azimuth,
+            "degenerate projections should use the area law");
+    m.n=0;
+    require(!ApertureGuide::moments(m,1,0,0,1).azimuth,"empty footprint");
+}
 void azimuthDensity(){
     // Test the proposal with overlapping broad and very narrow components.
     // Weight against the full mixture, including when a uniform point wins.
@@ -180,6 +210,7 @@ void composite(){
 }
 }
 int main(){
+    apertureMoments();
     azimuthDensity();
     frontCapacity();
     for(double kd:{1.,42.,1200.,18000.,4.e5})normalization(kd);

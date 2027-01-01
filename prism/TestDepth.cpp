@@ -73,6 +73,10 @@ static void extendedPilot(){
             o.H=o.D=200.*o.lambda;
             auto m=o.model(40),p=o.model(40,true);
             const double first=shape==2?21.:20.;
+            check(m.apertureGuide()==(shape==2) && p.apertureGuide()==m.apertureGuide(),
+                  "different aperture laws in pilot and production");
+            check(!m.apertureGuide({0.,20.,172.01,180.}) &&
+                  m.apertureGuide({21.,172.})==(shape==2),"angular support of aperture proposal");
             check(m.beamAzimuth() && m.guides(first) && !m.guides(first-.001) &&
                   m.guides(m.beamLast()) && !m.guides(m.beamLast()+.001),"extended guide interval");
             check(m.low==10 && m.guideDepth()==6 && m.controlScreen()==2.e-4 &&
@@ -97,8 +101,13 @@ static void extendedPilot(){
             check(m.beamLast()==(shape==4?175.:179.) && m.guides(m.sideStart()) &&
                   !m.guides(179.001),"changed azimuth interval around the side proposal");
             if(shape==2){
+                auto sparseTail=o;
+                sparseTail.grid=3;sparseTail.explicitAngles={0.,175.,180.};
+                check(sparseTail.model(40).beamAzimuth() && !sparseTail.model(40).apertureGuide(),
+                      "no aperture moments on a disconnected grid outside their support");
                 auto otherCutoff=o;
                 otherCutoff.tau=1.e-6;
+                check(!otherCutoff.model(40).apertureGuide(),"changed custom cutoff proposal");
                 check(otherCutoff.model(40).sideStart()>180. &&
                       otherCutoff.model(40).beamLast()==173.,"custom cutoff changed the cone");
             }
