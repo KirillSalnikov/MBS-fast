@@ -142,6 +142,9 @@ endif
 NATIVE_PREFIX_OUTPUT ?= 1
 CXXFLAGS += -DMBS_NATIVE_ORIENTATION_PREFIX_OUTPUT=$(NATIVE_PREFIX_OUTPUT)
 LDFLAGS ?= -lm -lgomp -L$(CUDA_LIB_PATH) -lcufft -lcudart
+# FullAuto loads SQLite and zstd at runtime. Older glibc sysroots keep
+# dlopen, dlsym and dlclose in a separate library.
+LDFLAGS += -ldl
 GPU_LTO_FLAGS ?= -flto=auto
 ifeq ($(GPU_LTO),1)
 override CXXFLAGS += $(GPU_LTO_FLAGS)
