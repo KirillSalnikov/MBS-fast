@@ -1,10 +1,6 @@
 // Included in the private average.cuh, inside namespace eik and __CUDACC__.
 // Only the azimuth proposal sees this index. All illuminated patches, including
 // the ones absent from the guide, stay in the coherent field at both depths.
-__device__ __forceinline__ bool inBeamGuide(const Packed& p) {
-    return !(p.j[2].w < 3.e-6f);
-}
-
 // Each warp owns one disjoint FarField tile. The original incidence offsets
 // reserve enough space even if every patch qualifies. BuildBeams ranks by
 // (weight, x, y, width), so the order of the warp reservations is immaterial.

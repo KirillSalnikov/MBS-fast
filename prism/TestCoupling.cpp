@@ -53,6 +53,22 @@ void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solid
     std::vector<Counts> follow(angles.size(),{512,256,256,256});
     auto independent=make(m,angles);
     independent->fill(equal);
+    double delta=0;
+    if(!cpu && mixed && m.extra>m.depth+2){
+        // Compare both depths for every shift. A missing shadow sign,
+        // a stale incidence index or a change of chart is visible here
+        // even if averaging over all eight shifts hides it.
+        auto reference=m;
+        reference.directExits=false;
+        reference.cacheFaces=false;
+        auto old=make(reference,angles);
+        old->fill(equal);
+        for(int i=0;i<int(angles.size());++i){
+            auto a=old->read(i),b=independent->read(i);
+            require(a.counts==b.counts,"direct pack changed the prefix");
+            delta=std::max({delta,compare(a.final,b.final),compare(a.deeper,b.deeper)});
+        }
+    }
     if(m.beamAzimuth()){
         // A sparse pass can lose every guided angle, or consist only of
         // guided angles. Both must retain the original shifted samples.
@@ -82,7 +98,6 @@ void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solid
         }
     }
     m.joint=true;
-    double delta=0;
     {
         auto check=make(m,angles);
         check->fillPilot(128,true);

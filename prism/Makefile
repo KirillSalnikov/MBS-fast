@@ -17,7 +17,8 @@ verify:
 	python3 prepare.py "$(FEM_DIR)" build/fem
 build/main-$(REV).o: Controller.cpp Publish.h Control.h Diagnostics.h Transport.h | verify
 	$(HOST) $(CFLAGS_HOST) $(TAG) -c $< -o $@
-TRANSPORT_INPUTS = Transport.cu Transport.h BatchPlan.h PatchTransfer.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py compact.py diffraction.py guided.py GuideIndex.cuh FacetBin.h Loss.h BasalIncidence.h PlateCone.h ReflectionWindow.h FrontCapacity.h
+TRANSPORT_INPUTS = Transport.cu Transport.h BatchPlan.h PatchTransfer.h IceGeometry.h fem-source.sha256 prepare.py overlay.py paired.py compact.py diffraction.py guided.py GuideIndex.cuh FacetBin.h Loss.h BasalIncidence.h PlateCone.h ReflectionWindow.h FrontCapacity.h \
+                   projected.py ProjectedWarp.cuh
 build/cpu.o build/wide_cpu.o: $(TRANSPORT_INPUTS) | verify
 	$(HOST) $(CFLAGS_HOST) $(if $(findstring wide,$@),-DMBS_WIDE_PATCH) -Ibuild/fem/src -x c++ -c $< -o $@
 build/transport%.o: $(TRANSPORT_INPUTS) | verify

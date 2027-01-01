@@ -10,11 +10,11 @@ void azimuthDensity(){
     BeamLobes g{};
     double x=.6,y=.8;
     require(g.draw(.92,x,y)==1. && x==.6 && y==.8,"uniform detector changed");
-    g.peak[0]={1.f,0.f,.001f,.25f};
-    g.peak[1]={.99995f,.01f,.03f,.20f};
-    g.peak[2]={-.8f,.6f,.25f,.15f};
-    g.peak[3]={0.f,-1.f,.0002f,.10f};
-    g.count=4;
+    g.push({1.f,0.f,.001f,.25f});
+    g.push({.99995f,.01f,.03f,.20f});
+    g.push({-.8f,.6f,.25f,.15f});
+    g.push({0.f,-1.f,.0002f,.10f});
+    require(g.count==BeamLobes::limit,"missing azimuth component");
     constexpr int n=1<<20;
     double mass=0.,c1=0.,s1=0.,c2=0.,s2=0.;
     for(int i=0;i<n;++i){

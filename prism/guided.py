@@ -114,7 +114,7 @@ def guided(n, data):
                            maxPatches <= 256 && count >= 512 && views.size() >= 8 &&
                            far.begin.back() >= 32 * count &&
                            d.budget - d.reserved >= (size_t(512) << 20) +
-                               size_t(far.src.size - far.pack.size) * sizeof(Packed);
+                               size_t(far.begin.back() - far.pack.size) * sizeof(Packed);
         if (tiled) ++d.splitFields;
         if (!tiled && !deeper && mixed && far.apertures''')
     data = replace(data, '(maxPatches <= 256 || beamMode)', 'maxPatches <= 256')
@@ -134,7 +134,7 @@ def guided(n, data):
     data = replace(data, '        const double scale = kH * kH / (4. * pi) * units;\n        for (int offset',
                    '''        Buffer<int> lengths(d), indices(d);
         if (guided && d.batchGuides && maxPatches > 256 && far.tiles.size <= INT_MAX / 32) {
-            const size_t tail = suffix ? size_t(suffix->src.size - suffix->pack.size) * sizeof(Packed) : 0;
+            const size_t tail = suffix ? size_t(suffix->begin.back() - suffix->pack.size) * sizeof(Packed) : 0;
             const size_t scratch = (size_t(count) + far.pack.size) * sizeof(int);
             if (d.budget - d.reserved >= scratch + tail) {
                 lengths.resize(count);

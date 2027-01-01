@@ -122,6 +122,7 @@ class Engine final : public Transport {
     eik::Buffer<eik::Shape> body;
     eik::Buffer<eik::Rim> rims;
     eik::Buffer<eik::Face> panels;
+    eik::Buffer<eik::BulletLink> charts{d};
     eik::Transport stats{};
     eik::Times times{};
     std::unique_ptr<eik::Integrator> integrator;
@@ -130,6 +131,37 @@ class Engine final : public Transport {
     uint64_t previousPeak=0;
     int widenedAt=-1;
     bool recovering=false;
+    // On devices with low FP64 throughput, factor the fixed part of
+    // face-to-face projections once. Both formulas use double, including
+    // the geometry tests on which the topology of the path depends.
+    void cacheFaces(const Model& m,eik::Shape& sample) {
+#ifdef __CUDACC__
+        const int n=shape.count;
+        if(d.cpu || !m.cacheFaces || !m.mixed || m.extra<=m.depth+2 ||
+           (m.mesh() && !c.mesh.convex) || n<=0 || n>256) return;
+        const size_t bytes=size_t(n)*n*sizeof(eik::BulletLink);
+        if(d.reserved>=d.budget || bytes>(d.budget-d.reserved)/64) return;
+        int id=0,ratio=0;
+        CUDA_OK(cudaGetDevice(&id));
+        CUDA_OK(cudaDeviceGetAttribute(&ratio,cudaDevAttrSingleToDoublePrecisionPerfRatio,id));
+        if(ratio<16) return;
+        auto face=[&](int i)->const eik::Face& {return m.mesh()?c.mesh.panels[i]:shape.f[i];};
+        for(int i=0;i<n;++i) {
+            const auto& g=face(i);
+            if(eik::norm2(g.dualU)>1.e8 || eik::norm2(g.dualV)>1.e8) return;
+        }
+        std::vector<eik::BulletLink> table(n*n);
+        for(int i=0;i<n;++i)
+            for(int j=0;j<n;++j)
+                table[i*n+j]=eik::BulletLink::make(face(i),face(j));
+        charts.resize(table.size());
+        charts.set(table.data());
+        sample.convexCharts=charts.p;
+#else
+        (void)m;
+        (void)sample;
+#endif
+    }
     void high(const std::vector<eik::Counts>& t,bool audit) {
         if(joint && audit){
             // Pair only equal prefixes. Differences left over from an earlier
@@ -173,7 +205,6 @@ class Engine final : public Transport {
         eik::Shape sample=shape;
         sample.kappa=m.im;
         sample.extinction=m.im*c.sizes.at(0)/sample.req;
-        body.set(&sample);
         // One grazing incidence through a wide plate can produce millions
         // of exits. Even a batch of one requires more than the normal cap.
         // Device already limits us to 80 percent of free VRAM. Keep the
@@ -182,6 +213,9 @@ class Engine final : public Transport {
         if (!d.cpu) d.budget=std::min(d.budget,size_t(plateTail?10240:2800)<<20);
         if(!d.cpu && m.gpuBudgetMiB>0)
             d.budget=std::min(d.budget,size_t(m.gpuBudgetMiB)<<20);
+        cacheFaces(m,sample);
+        body.set(&sample);
+        d.directExits=!d.cpu && m.mixed && m.extra>m.depth+2 && m.directExits;
         if(!d.cpu && m.extra>m.depth+2) d.reflectionWindow=m.reflectionWindow;
         d.fronts.enabled=!d.cpu && d.reflectionWindow>1 && m.predictFronts;
         d.parallelPole=!d.cpu && m.extra>m.depth+2 && m.parallelPole;

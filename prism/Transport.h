@@ -34,6 +34,10 @@ struct Model {
     bool predictFronts=true;
     bool guideAzimuth=false;
     bool batchGuides=true;
+    // Independent toggles for regression tests against the reference
+    // projected-source builder and the face-to-face projection.
+    bool directExits=true;
+    bool cacheFaces=true;
     // Part of the sampling law. Set once for the physical job, even when a
     // later tile contains only directions outside the guided interval.
     bool resolvedControl=false;
