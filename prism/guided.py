@@ -8,12 +8,15 @@ def guided(n, data):
         return replace(data, '    bool three = false, mbsLattice',
                        '    double beamFirst = 0., beamLast = 180.;\n'
                        '    double sideStart = 181.;\n'
+                       '    double beamScreen = 8.e-4;\n'
                        '    int beamDepth = 4;\n'
                        '    bool three = false, mbsLattice')
     if n == 'src/multilevel.hpp':
-        # The guide is a subset of the coarse trace at every level. Keep
-        # its 8e-4 floor when more weak paths enter the coarse field.
+        # The same guide must be present in every coupled level. Its
+        # thresholds must be at least as strict as each screening level.
         data = replace(data, 'std::min(c.lowDepth, 4)', 'std::min(c.lowDepth, c.beamDepth)')
+        for field in ('minFlux', 'minAperture'):
+            data = replace(data, 'std::max({8.e-4, c.' + field, 'std::max({c.beamScreen, c.' + field)
         data = replace(data, '            views.back().cv = mirror(id, ids[j], active);',
                        '''            views.back().guide = c.theta[ids[j]] >= c.beamFirst &&
                                  c.theta[ids[j]] <= c.beamLast;

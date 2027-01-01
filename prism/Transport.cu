@@ -82,6 +82,7 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
         "--rtol",number(m.target),"--max-orientations",number(m.cap),"--fast",
         "--low-depth",number(m.low),"--mid-depth",number(m.middle),
         "--coarse-flux",number(m.controlScreen()),"--coarse-aperture",number(m.controlScreen()),
+        "--mid-flux",number(m.middleFlux()),"--mid-aperture",number(m.middleArea()),
         "--min-flux","0","--min-aperture","0"});
     if (m.bins) flags.insert(flags.end(), {"--pair-control",number(m.bins),"--pair-depth",number(m.pairDepth())});
     std::vector<char*> argv;
@@ -107,6 +108,7 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
         c.sideStart=m.sideStart();
     }
     c.beamDepth=m.guideDepth();
+    c.beamScreen=m.guideScreen();
     c.beamFirst=m.beamFirst();
     c.beamLast=m.beamLast();
     c.restore=true;

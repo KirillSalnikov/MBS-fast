@@ -121,8 +121,12 @@ struct Options {
     // to the wavelength in the ambient medium, not equivalent radii. Do not
     // change the requested depth, budgets or acceptance test for other jobs.
     int iceStart() const {
-        if(!tail || explicitStart || !explicitAngles.empty() || b!=180. ||
+        if(!tail || explicitStart || (kind!=2 && kind!=4) ||
            epsilon>.01 || transverseOpticalDepth()>=.1 || re<1.30 || re>1.33)return 0;
+        // A sparse file may contain the same demanding directions as a
+        // full grid, but stop just short of the pole. Inspect the actual
+        // penultimate angle if the last one is exactly 180 degrees.
+        if(!(explicitAngles.empty() && b==180.) && !containsRearAngles())return 0;
         if(kind==4 && D/lambda>=200.)return 40;
         if(kind==2 && H/lambda>=170.)return 64;
         return 0;
@@ -185,7 +189,8 @@ struct Options {
     bool containsRearAngles()const{
         if(b<175. || a==180.)return false;
         // A sparse explicit grid can jump straight from the side to the pole.
-        const int last=grid-1-int(b==180.);
+        const int n=explicitAngles.empty()?grid:int(explicitAngles.size());
+        const int last=n-1-int(b==180.);
         return last>=0 && angle(last)>=175.;
     }
     Model model(int n,bool pilot=false)const{
@@ -201,6 +206,14 @@ struct Options {
             if(m.largeFacetedIce() && middle>=10){
                 m.low=10;
                 m.resolvedControl=true;
+                // Long, weakly absorbing columns have important paths beyond
+                // order ten. Capture them before taking paired differences.
+                // Do this once per depth, independently of the active angles.
+                if(kind==1 && H>=1.5*D && n>=64 && epsilon<=.01 && tau==1.e-7){
+                    m.columnControl=true;
+                    m.low=18;
+                    m.middle=36;
+                }
             }
             // A sparse file may jump over the entire interval.
             int first=0,last=grid;

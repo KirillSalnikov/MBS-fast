@@ -21,7 +21,8 @@ double compare(const Samples& x,const Samples& y){
     }
     return high;
 }
-void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solidH=0.,bool large=false){
+void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solidH=0.,bool large=false,
+          bool column=false){
     Model m{32.,11.25,.532,1.3116,loss,1e-7,.024,6,std::min(12,n),n,n+2,
             phi,16,330472,2048,mixed,cpu,false};
     std::vector<double> angles{0.,.1,42.,92.,169.,175.,179.97,180.};
@@ -30,6 +31,10 @@ void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solid
         if(large){
             m.D=solidH>=125.9?56.23:125.9;
             m.low=10;m.middle=24;m.resolvedControl=true;
+            if(column){
+                m.low=18;m.middle=36;m.columnControl=true;
+                require(m.guideDepth()==14 && m.pairDepth()==6 && m.middle<=n,"column controls");
+            }
             require(m.largeFacetedIce() && m.pairDepth()==6,"unexpected prism pair depth");
         }
         require(m.beamAzimuth(angles) && m.guides(angles[3]) && !m.guides(angles[1]),
@@ -62,10 +67,11 @@ void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solid
                     "proposal depends on adjacent angles");
         }
         if(large){
-            // Same guide, shorter coarse level. All contributions of
-            // order 7..10 must telescope at equal prefix lengths.
+            // Same guide, shorter coarse level. All additional paths
+            // must telescope at equal prefix lengths.
             auto shortControl=m;
-            shortControl.low=6;
+            shortControl.low=m.guideDepth();
+            if(column)shortControl.middle=24;
             auto simple=make(shortControl,angles);
             simple->fill(equal);
             for(int i=0;i<int(angles.size());++i){
@@ -163,5 +169,6 @@ int main(int argc,char**argv){
     test(40,32,1.4898e-9,false,true,4,0.,true);
     test(64,32,1.4898e-9,false,true,2,0.,true);
     test(64,32,1.4898e-9,false,true,1,125.9,true);
+    test(96,32,1.4898e-9,false,true,1,158.5,true,true);
     test(96,32,1.4898e-9,false,true,1,17.71356272746,true);
 }

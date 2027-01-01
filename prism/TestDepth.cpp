@@ -118,8 +118,32 @@ static void extendedPilot(){
             prism.H=(thin?20.:220.)*o.lambda;
             prism.D=(thin?220.:80.)*o.lambda;
             const auto guided=prism.model(64);
-            check(guided.guideDepth()==6 && guided.low==10 && guided.middle==24 &&
-                  guided.controlScreen()==8.e-4 && guided.pairDepth()==6,"prism control levels");
+            check(guided.pairDepth()==6 && guided.depth==64 && guided.extra==192,
+                  "prism pair or final depth changed");
+            if(thin){
+                check(!guided.columnControl && guided.guideDepth()==6 && guided.low==10 &&
+                      guided.middle==24 && guided.controlScreen()==8.e-4 &&
+                      guided.guideScreen()==8.e-4 && guided.middleFlux()==1.e-5 &&
+                      guided.middleArea()==2.e-5,"plate control levels");
+            }else{
+                for(auto m:{guided,prism.model(64,true),prism.model(96),prism.model(192)})
+                    check(m.columnControl && m.guideDepth()==14 && m.low==18 &&
+                          m.middle==36 && m.guideDepth()<=m.low && m.pairDepth()==6 &&
+                          m.controlScreen()==1.e-4 && m.guideScreen()==m.controlScreen() &&
+                          m.middleFlux()==4.e-6 && m.middleArea()==8.e-6 &&
+                          m.depth>=64 && m.extra==prism.reference(m.depth),"column control ladder");
+                check(prism.model(40).low==10 && !prism.model(40).columnControl &&
+                      prism.model(40).middle==24,"column short ladder");
+                auto sparse=prism;sparse.explicitAngles={5.,160.,180.};sparse.grid=3;
+                check(!sparse.model(96).beamAzimuth() && sparse.model(96).columnControl &&
+                      sparse.model(96).middle==36,"control depends on detector selection");
+                auto other=prism;other.H=other.D=220.*o.lambda;
+                check(!other.model(64).columnControl,"equiaxed column changed");
+                other=prism;other.epsilon=.02;
+                check(!other.model(64).columnControl,"coarse tolerance changed");
+                other=prism;other.tau=1.e-6;
+                check(!other.model(64).columnControl,"custom threshold changed");
+            }
             auto dense=prism;
             dense.im=.00042407;
             check(dense.model(64).low==6 && dense.model(64).guideDepth()==4,"absorbing prism levels");
@@ -222,6 +246,23 @@ static void iceSchedule(){
     o.D=100.;
     o.kind=4;o.explicitAngles={0.,180.};
     check(o.firstThetaIndex()==0 && o.iceStart()==0,"explicit angles");
+    {
+        auto subset=o;
+        subset.grid=3;subset.H=subset.D=220.*o.lambda;
+        subset.explicitAngles={0.,174.9,180.};
+        check(subset.iceStart()==0,"file skipped the back cone");
+        subset.explicitAngles[1]=175.;
+        check(subset.iceStart()==40 && subset.firstThetaIndex()==0,"rear file start");
+        subset.explicitAngles={175.5,179.,179.2};
+        subset.a=175.5;subset.b=179.2;subset.epsilon=.005;
+        check(subset.depthFloor()==40,"droxtal partial back cone");
+        subset.kind=2;
+        check(subset.depthFloor()==64,"bullet partial back cone");
+        subset.explicitStart=true;
+        check(subset.iceStart()==0,"explicit depth overridden");
+        subset.explicitStart=false;subset.explicitAngles.clear();
+        check(subset.depthFloor()==64,"matching angular range");
+    }
     o.explicitAngles.clear();o.checkpoint=true;
     check(o.firstThetaIndex()==0,"checkpoint order");o.checkpoint=false;
     // Split a block at runtime, including a last block shorter than the

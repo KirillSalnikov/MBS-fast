@@ -85,6 +85,7 @@ struct Device {
     if n=='src/checkpoint.hpp':
         data=replace(data,'    if (c.beamFocus) s << "-b1";',
                      '''    if (c.beamFocus) s << "-b1-" << c.beamDepth << '-' << c.beamFirst << '-' << c.beamLast;
+    if (c.beamFocus && c.beamScreen != 8.e-4) s << "-guide-" << c.beamScreen;
     if (c.sideStart<=180.) s << "-side1-" << c.sideStart;''')
     if n=='src/multilevel.hpp':
         # A given theta must see the same shifted samples on every level

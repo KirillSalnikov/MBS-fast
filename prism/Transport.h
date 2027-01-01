@@ -37,6 +37,7 @@ struct Model {
     // Part of the sampling law. Set once for the physical job, even when a
     // later tile contains only directions outside the guided interval.
     bool resolvedControl=false;
+    bool columnControl=false;
     // Host-only notification. Indices count incidences across all replicas
     // within this extension. They never enter the estimator or a checkpoint.
     std::function<void(int,int,int,int,int,bool)> onIncidences{};
@@ -50,10 +51,15 @@ struct Model {
     // only on the built-in habits. A convex file may change the detector
     // proposal, but retains its geometry, pair order and screening.
     bool largeFacetedIce() const { return kind!=0 && largeClearIce(); }
-    int guideDepth() const { return resolvedControl ? 6 : 4; }
+    int guideDepth() const { return columnControl ? 14 : resolvedControl ? 6 : 4; }
     // Keep the analytic pairs independent of the screened depth ladder.
     int pairDepth() const { return std::min(low,mesh()?2:6); }
-    double controlScreen() const { return resolvedControl && mesh() ? 2.e-4 : 8.e-4; }
+    double controlScreen() const {
+        return columnControl ? 1.e-4 : resolvedControl && mesh() ? 2.e-4 : 8.e-4;
+    }
+    double guideScreen() const { return columnControl ? 1.e-4 : 8.e-4; }
+    double middleFlux() const { return columnControl ? 4.e-6 : 1.e-5; }
+    double middleArea() const { return columnControl ? 8.e-6 : 2.e-5; }
     double beamFirst() const {
         if(!mesh())return D>=3.*H?6.:44.;
         if(kind==0)return largeClearIce()?6.:20.;
