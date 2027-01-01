@@ -110,6 +110,7 @@ struct Device {
         # smaller chunk must start at the very same absolute incidence.
         data=replace(data,'    void integrateBatches(const Lattice& rule,', '''    std::function<void(int,int,int,int,int,bool)> onIncidences;
     bool adaptiveBatches = false;
+    int (*deepPacketLimit)(int,double) = nullptr;
     int plateLimits[4][3] = {};
     int plateSector[4] = {-1,-1,-1,-1};
     bool selectPlateSector(int id, int sector) {
@@ -136,8 +137,10 @@ struct Device {
         data=replace(data,'''        for (int begin = first * shifts; begin < end * shifts; begin += level.batch) {
             auto start = Clock::now();
             const int count = std::min(level.batch, end * shifts - begin);''',
-            '''        for (int begin = first * shifts; begin < end * shifts;) {
-            const int count = std::min(level.batch, end * shifts - begin);
+            '''        const int cap = id >= 2 && deepPacketLimit
+            ? deepPacketLimit(int(ids.size()), c.theta[ids.front()]) : level.batch;
+        for (int begin = first * shifts; begin < end * shifts;) {
+            const int count = std::min(std::min(level.batch, cap), end * shifts - begin);
             bool reducing = false;
             auto start = Clock::now();
             try {''')

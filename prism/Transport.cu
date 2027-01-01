@@ -17,6 +17,7 @@ struct MbsAccess {
     static const std::vector<Record>& rows(const Integrator& a) { return a.rows; }
     static std::vector<Record>& rows(Integrator& a) { return a.rows; }
     static void enableBatches(Integrator& a) { a.adaptiveBatches=true; }
+    static void enableColumnPackets(Integrator& a) { a.deepPacketLimit=mbsprism::columnPacketLimit; }
     static void setPlateLimits(Integrator& a,int id,const mbsprism::PlateLimits& counts){
         std::copy(counts.begin(),counts.end(),a.plateLimits[id]);
     }
@@ -255,6 +256,8 @@ class Engine final : public Transport {
             limits=incidentPlan(m,int(c.mesh.panels.size()),c.mesh.convex,x.back(),
                                 unsigned(d.budget>>20),limits);
             for(int j=0;j<4;++j)levels[j].batch=limits[j];
+            if(!m.mesh() && m.H>=m.D && limits[2]>512)
+                eik::MbsAccess::enableColumnPackets(*integrator);
             for(int j=2;j<4;++j)
                 eik::MbsAccess::setPlateLimits(*integrator,j,
                     plateLimits(m,unsigned(d.budget>>20),levels[j].depth,limits[j]));

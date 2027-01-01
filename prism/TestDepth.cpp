@@ -296,6 +296,10 @@ static void incidencePackets(){
         return incidentPlan(m,panels,convex,last,budget,baseline);
     };
     const Counts column{4096,2048,1024,1024};
+    check(columnPacketLimit(256,174.99)==1024 && columnPacketLimit(257,90.)==512,
+          "column active group width");
+    check(columnPacketLimit(1,175.)==512 && columnPacketLimit(1,179.99)==512 &&
+          columnPacketLimit(1,180.)==1024,"rear cone includes exact pole");
     check(plan(0)==column && plan(0,true,180.)==column,"column incidence packets");
     check(plan(0,true,180.,2799)==large && plan(0,true,180.,2699)==regular &&
           plan(0,true,180.,1500)==baseline,"column headroom");

@@ -46,6 +46,22 @@ void checkColumnPackets(){
     }
     std::cout<<"column packets 512 vs 1024, max replica difference/M11 "<<e<<std::endl;
     require(e<1.e-5,"column batches changed the estimator");
+    // Both proposals share a tile. Only the exact pole may use the wide packet.
+    int rear=0,pole=0;
+    m.onIncidences=[&](int level,int active,int first,int next,int end,bool joint){
+        require(level==3 && joint && first==0 && end==1024,"unexpected column pilot range");
+        if(active==1){
+            require(next==1024,"pole packet was split");
+            ++pole;
+        }else{
+            require(active==2 && next==512*(rear+1),"incorrect rear packet");
+            ++rear;
+        }
+    };
+    auto engine=make(m,{179.,179.97,180.});
+    engine->fillPilot(128,true);
+    require(pole==1 && rear==2 && engine->timing().reductions[3]==0,
+            "mixed rear tile required an allocation retry");
 }
 void checkPlatePackets(Model m){
     m.D=223.9;m.H=22.938692246464168;m.lambda=.355;m.re=1.3243;m.im=0.;

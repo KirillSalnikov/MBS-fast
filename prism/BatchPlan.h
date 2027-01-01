@@ -18,6 +18,14 @@ inline PlateLimits plateLimits(const Model& m,unsigned budget,int depth,int fall
     return plan;
 }
 
+// The integrator separates the rear proposal from the exact pole before
+// forming an active set. Its longer ray fans can exhaust the packet budget.
+// Large detector sets spend almost all their time in diffraction. Avoid
+// doubling their working set, then widen again as individual angles converge.
+inline int columnPacketLimit(int active,double firstAngle){
+    return active>256 || (firstAngle>=175. && firstAngle<180.) ? 512 : 1024;
+}
+
 // Initial incidence counts, not sample counts. Device enforces its byte
 // budget on every allocation. A short packet is expensive even when very
 // few rays survive, because every live reflection order reads a counter.
