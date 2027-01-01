@@ -4,6 +4,32 @@
 using namespace eik;
 namespace {
 void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
+void panelOrder(){
+    Face panels[256]{};
+    Bounds bound{{.5,.5,0.},.25,{.25,0.,0.},{0.,.25,0.}};
+    const Vec d{0.,0.,1.};
+    for(int count:{1,13,20,31,32,33,63,64,65,191,255,256}){
+        for(int mode=0;mode<5;mode++){
+            for(int i=0;i<count;++i){
+                auto& f=panels[i];
+                const bool valid=mode==1 || (mode==2 && (i==31 || i==96 || i==count-1)) ||
+                    (mode==3 && (i%32==31 || i%32==0)) || (mode==4 && (i%3)==1);
+                f.a={0.,0.,1.};f.n={0.,0.,valid?1.:-1.};
+                f.dualU={1.,0.,0.};f.dualV={0.,1.,0.};
+            }
+            for(int from:{0,count/2,count-1}) {
+                PanelCursor serial,ranked;
+                for(int face=0;face<count;++face){
+                    if(face==from || panels[face].n.z<0.)continue;
+                    require(serial.next(panels,count,from,d,bound,false)==face,"serial panel order");
+                    require(ranked.next(panels,count,from,d,bound,true)==face,"ranked panel order");
+                }
+                require(serial.next(panels,count,from,d,bound,false)==-1 &&
+                        ranked.next(panels,count,from,d,bound,true)==-1,"extra target panel");
+            }
+        }
+    }
+}
 void apertureMoments(){
     Mask m{};
     m.full(0);
@@ -210,6 +236,7 @@ void composite(){
 }
 }
 int main(){
+    panelOrder();
     apertureMoments();
     azimuthDensity();
     frontCapacity();

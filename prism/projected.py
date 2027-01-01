@@ -139,6 +139,31 @@ def projected(n, data):
         moments = Path(__file__).with_name('ApertureGuide.h').read_text(encoding='utf-8')
         return replace(data, '} // namespace eik', moments + '} // namespace eik')
     if n == 'src/prism.cuh':
+        cursor = Path(__file__).with_name('PanelCursor.h').read_text(encoding='utf-8')
+        walk = 'template <bool imported> struct WalkPrism {'
+        data = replace(data, walk, cursor + '\n' + walk)
+        data = replace(data, '''        for (int k = 0; k < (imported ? count : 4); ++k) {
+            int face = k;
+            if constexpr (!imported) face = prismTarget(model, from, next.d, k);
+            if (face == from) continue;
+            const auto& g = imported ? model->panels[face] : model->f[face];
+            if constexpr (imported) {
+                if (!intersects(g, next.d, true, bound)) continue;
+            } else if (dot(g.n, next.d) <= 1.e-12)
+                continue;''',
+                       '''        PanelCursor cursor;
+        for (int k = 0; ; ++k) {
+            int face;
+            if constexpr (imported) {
+                // Only the consumer mixed path enables the chart table.
+                face = cursor.next(model->panels, count, from, next.d, bound, model->convexCharts != nullptr);
+                if (face < 0) break;
+            } else {
+                if (k == 4) break;
+                face = prismTarget(model, from, next.d, k);
+                if (face == from || dot(model->f[face].n, next.d) <= 1.e-12) continue;
+            }
+            const auto& g = imported ? model->panels[face] : model->f[face];''')
         # A table of the constant affine terms replaces the same face-pair
         # dot products at each bounce. Near grazing keep the direct formula.
         data = replace(data, '''EHD bool prismExit(const Face& f, const Face& g, Vec d, const Mask& input, Mask& m) {
