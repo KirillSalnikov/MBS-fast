@@ -301,6 +301,7 @@ struct Options {
             else if(k=="--max-orientations")cap=integer(1024,16777216);
             else if(k=="--trace-cutoff-jones")tau=real();
             else if(k=="--prism-precision"){auto v=text();check(v=="double"||v=="mixed","precision");mixed=v=="mixed";}
+            else if(k=="--batch")batchLimit=integer(1,4096);
             else if(k=="--prism-tile"){tile=integer(1,2048);customTile=true;}
             else if(k=="--prism-independent-depth")independentDepth=true;
             else if(k=="--prism-uniform-azimuth")uniformAzimuth=true;

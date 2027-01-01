@@ -34,6 +34,14 @@ inline Counts incidentPlan(const Model& m, int panels, bool convex, double lastA
         const bool large=!dense && freeBudgetMiB>=2700;
         const int full=large?512:256;
         limits={4096,large?2048:1024,full,full};
+        // A 1024-incidence packet reaches ~2750 MiB near backscatter.
+        // Keep the ordinary byte cap, including when several jobs share a GPU.
+        // The extra order can reach 256 even for a depth-192 estimate.
+        // Its wider live front needs a separate, smaller launch ceiling.
+        if(!m.mesh() && m.H>=m.D && m.H<=5.*m.D && m.phi==32 && freeBudgetMiB>=2800){
+            if(m.depth<=192)limits[2]=1024;
+            if(m.extra<=192)limits[3]=1024;
+        }
     }
     if(m.batchLimit>0)for(int& n:limits)n=std::min(n,m.batchLimit);
     return limits;

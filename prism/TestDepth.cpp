@@ -295,7 +295,28 @@ static void incidencePackets(){
     auto plan=[&](int panels,bool convex=true,double last=160.,unsigned budget=2800){
         return incidentPlan(m,panels,convex,last,budget,baseline);
     };
-    check(plan(0)==large && plan(0,true,180.,1500)==baseline,"column headroom");
+    const Counts column{4096,2048,1024,1024};
+    check(plan(0)==column && plan(0,true,180.)==column,"column incidence packets");
+    check(plan(0,true,180.,2799)==large && plan(0,true,180.,2699)==regular &&
+          plan(0,true,180.,1500)==baseline,"column headroom");
+    m.batchLimit=128;
+    check(plan(0)==Counts{128,128,128,128},"explicit column ceiling");
+    m.batchLimit=2048;
+    check(plan(0)==Counts{2048,2048,1024,1024},"ceiling enlarged a packet");
+    m.batchLimit=0;
+    m.depth=192;m.extra=256;
+    check(plan(0)==Counts{4096,2048,1024,512},"separate deep reference packet");
+    m.depth=224;m.extra=288;
+    check(plan(0)==large,"unmeasured depth");
+    m.depth=96;m.extra=192;
+    m.mixed=false;
+    check(plan(0)==baseline,"double reference");
+    m.mixed=true;m.phi=64;
+    check(plan(0)==large,"nonstandard azimuth count");
+    m.phi=32;m.D=19.;
+    check(plan(0)==large,"untested column aspect ratio");
+    m.D=120.;
+    check(plan(0)==large,"plate near unit aspect ratio");
     m.D=700.;
     check(plan(0)==large && plan(0,true,175.)==baseline,"grazing plate");
     m.D=950.;

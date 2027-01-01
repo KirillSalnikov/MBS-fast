@@ -95,6 +95,8 @@ def run_tests(exe, backend, progress=None):
             invalid[invalid.index(k)+(2 if k=='--ri' else 1)]='0.02' if k=='--ri' else arg
             cmd(root/'input',rc=2,base=invalid)
         cmd(root/'input',['--incoherent'],2)
+        for value in ('0','-1','1.5','4097'):
+            cmd(root/'input',['--batch',value],2)
         cmd(root/'input',['--prism-independent-depth','--prism-join-depth'],2)
         cmd(root/'input',['--prism-independent-depth','--prism-short-pilot'],2)
         assert not (root/'input').exists()
@@ -103,6 +105,13 @@ def run_tests(exe, backend, progress=None):
         original=read(out)
         cmd(out,rc=2)
         assert original==read(out)
+        limited=root/'limited'
+        cmd(limited,['--batch','128'])
+        read(limited)
+        status=json.loads((limited/'fullauto_status.json').read_text())
+        assert status['batch_limit']==128
+        if backend=='cuda':
+            assert 0<max(status['incident_batches'])<=128
         # Identical samples for screened and unscreened pilot levels cancel.
         # The two switches are independent and are part of the checkpoint.
         for mode,extra in [('join',['--prism-join-depth']),('short',['--prism-short-pilot']),

@@ -20,6 +20,33 @@ double difference(const Samples& ref,const Samples& test){
     return e;
 }
 struct Trial { Timing t;std::vector<Row> rows; };
+void checkColumnPackets(){
+    Model m{1000.,220.1,.532,1.3116,1.4898e-9,1.e-7,.01,6,24,128,192,
+            32,0,82091,16777216,true,false,true};
+    m.gpuBudgetMiB=2800;
+    m.guideAzimuth=true;
+    auto calculate=[&](int limit,bool paired){
+        m.batchLimit=limit;
+        auto engine=make(m,{180.});
+        engine->fillPilot(128,paired);
+        return Trial{engine->timing(),{engine->readPilot(0,paired)}};
+    };
+    double e=0.;
+    for(bool paired:{false,true}){
+        const auto old=calculate(512,paired),now=calculate(0,paired);
+        const int level=paired?3:2;
+        require(now.t.traced==old.t.traced && now.t.joined==old.t.joined &&
+                (now.t.joined>0)==paired,"column packet changed the traced prefix");
+        require(now.t.peak<=uint64_t(m.gpuBudgetMiB)*1048576,"column memory limit");
+        require(old.t.batches[level]==512 && now.t.batches[level]==1024 &&
+                now.t.reductions[level]==0,"column incidence plan not exercised");
+        const auto& a=old.rows[0]; const auto& b=now.rows[0];
+        require(a.counts==b.counts,"column sample count");
+        e=std::max({e,difference(a.final,b.final),difference(a.deeper,b.deeper)});
+    }
+    std::cout<<"column packets 512 vs 1024, max replica difference/M11 "<<e<<std::endl;
+    require(e<1.e-5,"column batches changed the estimator");
+}
 void checkPlatePackets(Model m){
     m.D=223.9;m.H=22.938692246464168;m.lambda=.355;m.re=1.3243;m.im=0.;
     m.depth=160;m.extra=224;m.gpuBudgetMiB=4608;
@@ -171,6 +198,7 @@ void checkCancellation(Model m){
 }
 
 int main(){
+    checkColumnPackets();
     // At 192 orders, a grazing ray through this thin plate produces a
     // broad fan. The shallow trace of the same illumination is inexpensive.
     Model m{18.655556017032392,141.3,.85,1.304,1.83e-7,1.e-7,.004,6,24,96,192,
