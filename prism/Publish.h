@@ -235,6 +235,9 @@ struct Report {
          <<",\"sampling\":"<<quote(std::string(o.kind!=1?"convex mesh extended":o.b>=175.?"prism extended + cone 175-180":"prism extended")+
                                      (model.beamAzimuth()?" + beam azimuth":""))<<",\"pair_bins\":"<<o.bins
          <<",\"beam_azimuth\":"<<yes(model.beamAzimuth())
+         <<",\"pair_depth\":"<<(model.bins?std::to_string(model.pairDepth()):"null")
+         <<",\"beam_azimuth_depth\":"<<(model.beamAzimuth()?std::to_string(model.guideDepth()):"null")
+         <<",\"coarse_flux\":"<<model.controlScreen()<<",\"coarse_aperture\":"<<model.controlScreen()
          <<",\"beam_azimuth_start_per_seed\":"<<(model.beamAzimuth()?std::to_string(o.guidedStart(model)):"null")
          <<",\"beam_azimuth_range\":"<<(model.beamAzimuth()?"["+str(model.beamFirst())+","+str(model.beamLast())+"]":"null")
          <<",\"basal_pole_focus\":"<<yes(model.basalPole()&&o.b==180.)

@@ -27,6 +27,8 @@ static std::string patchInfo(const Timing& t){
            ",\"interior_grows\":"+std::to_string(t.interiorGrows)+
            ",\"front_capacity_reuse\":"+std::to_string(t.frontReuse)+
            ",\"front_capacity_retries\":"+std::to_string(t.frontRetries)+
+           ",\"indexed_guide_batches\":"+std::to_string(t.indexedGuides)+
+           ",\"split_field_batches\":"+std::to_string(t.splitFields)+
            ",\"pole_field_tiles\":"+std::to_string(t.poleTiles);
 }
 void Report::finish(){

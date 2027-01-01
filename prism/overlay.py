@@ -14,6 +14,8 @@ struct Device {
     int reflectionWindow = 1;
     bool parallelPole = false;
     long long poleTiles = 0;
+    bool batchGuides = false;
+    long long indexedGuides = 0, splitFields = 0;
     long long interiorOrders = 0, interiorReads = 0, interiorGrows = 0;''')
         return replace(data,'throw std::runtime_error("memory limit reached, reduce --batch or raise --trace-cutoff-jones");',
                        'throw BatchBudget();')
@@ -84,6 +86,18 @@ struct Device {
         # smaller chunk must start at the very same absolute incidence.
         data=replace(data,'    void integrateBatches(const Lattice& rule,', '''    std::function<void(int,int,int,int,int,bool)> onIncidences;
     bool adaptiveBatches = false;
+    int plateLimits[4][3] = {};
+    int plateSector[4] = {-1,-1,-1,-1};
+    bool selectPlateSector(int id, int sector) {
+        int& active = plateSector[id];
+        if (!plateLimits[id][sector]) return false;
+        if (active != sector) {
+            if (active >= 0) plateLimits[id][active] = levels[id].batch;
+            levels[id].batch = plateLimits[id][sector];
+            active = sector;
+        }
+        return true;
+    }
     int reductions[4] = {};
     bool shrinkBatch(int id, int count) {
         if (!adaptiveBatches || d.cpu || count <= 1) return false;

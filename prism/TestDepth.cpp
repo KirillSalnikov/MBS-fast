@@ -50,7 +50,55 @@ static void extendedPilot(){
             o.uniformAzimuth=true;check(!o.model(40).beamAzimuth(),"uniform override ignored");
             o.uniformAzimuth=false;
         }
+        for(int shape:{2,4}){
+            o.kind=shape;
+            o.H=o.D=200.*o.lambda;
+            auto m=o.model(40),p=o.model(40,true);
+            const double first=shape==2?21.:20.;
+            check(m.beamAzimuth() && m.guides(first) && !m.guides(first-.001) &&
+                  m.guides(m.beamLast()) && !m.guides(m.beamLast()+.001),"extended guide interval");
+            check(m.low==10 && m.guideDepth()==6 && m.controlScreen()==2.e-4 &&
+                  p.low==m.low && p.guideDepth()==m.guideDepth() && m.middle==24 &&
+                  m.depth==40 && m.extra==192,"mismatched control levels");
+            auto smallCap=o;
+            smallCap.cap=2048;
+            check(o.firstSample(m,first)==Counts{4096,128,128,128} &&
+                  o.firstSample(m,first-.001)==shortPrefix &&
+                  smallCap.firstSample(smallCap.model(40),first)==Counts{2048,128,128,128},
+                  "resolved mesh prefix or orientation limit");
+            auto loose=o;
+            loose.epsilon=.02;
+            check(loose.firstSample(loose.model(40),first)==shortPrefix,"loose mesh prefix");
+            auto sparse=o;
+            sparse.grid=2;sparse.explicitAngles={0.,180.};
+            auto onlyPoles=sparse.model(40);
+            check(!onlyPoles.beamAzimuth() && onlyPoles.low==m.low &&
+                  onlyPoles.controlScreen()==m.controlScreen(),"tile-dependent control");
+            o.uniformAzimuth=true;
+            auto uniform=o.model(40);
+            check(!uniform.beamAzimuth() && uniform.low==6 &&
+                  uniform.controlScreen()==8.e-4,"uniform sampler override");
+            o.uniformAzimuth=false;
+            o.H=o.D=199.*o.lambda;
+            m=o.model(40);
+            check(!m.guides(first) && m.low==6 && m.guideDepth()==4 &&
+                  m.controlScreen()==8.e-4,"small mesh control changed");
+        }
         o.kind=1;
+        for(bool thin:{false,true}){
+            auto prism=o;
+            prism.H=(thin?20.:220.)*o.lambda;
+            prism.D=(thin?220.:80.)*o.lambda;
+            const auto guided=prism.model(64);
+            check(guided.guideDepth()==6 && guided.low==10 && guided.middle==24 &&
+                  guided.controlScreen()==8.e-4 && guided.pairDepth()==6,"prism control levels");
+            auto dense=prism;
+            dense.im=.00042407;
+            check(dense.model(64).low==6 && dense.model(64).guideDepth()==4,"absorbing prism levels");
+            prism.classicAzimuth=true;
+            check(prism.model(64).low==6 && prism.model(64).guideDepth()==4,"classic control levels");
+        }
+        o.H=o.D=100.;
         auto solid=o.model(40);
         check(o.firstSample(solid,44.)==protectedPrefix && o.firstSample(solid,124.)==protectedPrefix &&
               o.firstSample(solid,43.99)==shortPrefix && o.firstSample(solid,124.01)==shortPrefix,
@@ -174,7 +222,14 @@ static void incidencePackets(){
     check(plan(0)==large && plan(0,true,175.)==baseline,"grazing plate");
     m.D=950.;
     check(plan(0)==baseline,"very thin plate");
+    check(plateLimits(m,2800,192,32)==PlateLimits{},"low memory guard");
+    check(plateLimits(m,5600,192,32)==PlateLimits{512,128,16},"plate sector limits");
+    check(plateLimits(m,8192,128,60)==PlateLimits{512,256,64},"plate batch ceilings");
+    m.batchLimit=30;
+    check(plateLimits(m,8192,160,50)==PlateLimits{30,30,30},"plate override ignored");
+    m.batchLimit=0;
     m.kind=2;m.D=42.04;
+    check(plateLimits(m,8192,160,60)==PlateLimits{},"plate tuning on a bullet");
     check(plan(13)==large && plan(13,true,180.,2400)==regular,"bullet packets");
     m.kind=4;
     check(plan(20)==regular && plan(20,false)==baseline,"droxtal packets");

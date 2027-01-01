@@ -20,6 +20,67 @@ double difference(const Samples& ref,const Samples& test){
     return e;
 }
 struct Trial { Timing t;std::vector<Row> rows; };
+void checkPlatePackets(Model m){
+    m.D=223.9;m.H=22.938692246464168;m.lambda=.355;m.re=1.3243;m.im=0.;
+    m.depth=160;m.extra=224;m.gpuBudgetMiB=4608;
+    m.guideAzimuth=true;m.bins=0;
+    const std::vector<double> angles{100.,172.68,178.2,180.};
+    auto calculate=[&](int limit){
+        m.batchLimit=limit;
+        auto engine=make(m,angles);
+        engine->fillPilot(128,true);
+        auto timing=engine->timing();
+        require(timing.peak<=uint64_t(m.gpuBudgetMiB)*1048576,"plate memory limit");
+        require(!limit || timing.batches[3]<=limit,"explicit plate batch limit");
+        Trial result{timing,{}};
+        for(int i=0;i<int(angles.size());++i)
+            result.rows.push_back(engine->readPilot(i,true));
+        return result;
+    };
+    auto small=calculate(16),dynamic=calculate(0);
+    double e=0.;
+    for(size_t j=0;j<angles.size();++j){
+        require(small.rows[j].counts==dynamic.rows[j].counts,"plate sample count");
+        e=std::max({e,difference(small.rows[j].final,dynamic.rows[j].final),
+                       difference(small.rows[j].deeper,dynamic.rows[j].deeper)});
+    }
+    std::cout<<"plate sectors, last batch "<<dynamic.t.batches[3]<<" retries "
+             <<dynamic.t.reductions[3]<<" max replica difference/M11 "<<e<<std::endl;
+    require(e<1.e-5,"plate batch replay changed an accumulated field");
+}
+void checkGuideIndex(Model m){
+    m.guideAzimuth=true;
+    const std::vector<double> angles{1.,6.,20.,40.,55.,60.,90.,111.,142.,164.,174.,174.9};
+    require(m.beamAzimuth(angles),"expected mixed azimuth tile");
+    auto sample=[&](bool batch){
+        m.batchGuides=batch;
+        auto engine=make(m,angles);
+        std::vector<Counts> targets(angles.size(),{1024,256,128,128});
+        engine->fill(targets);
+        // A later order revisits only two guided rows. It must see the
+        // same beams as a dense tile and keep the original detector index.
+        targets[3]=targets[8]={2048,512,256,256};
+        engine->fill(targets);
+        Trial result{engine->timing(),{}};
+        for(int i=0;i<int(angles.size());++i){
+            result.rows.push_back(engine->read(i));
+            require(result.rows.back().counts==targets[i],"guide changed prefix lengths");
+        }
+        return result;
+    };
+    auto before=sample(false),after=sample(true);
+    require(!before.t.indexedGuides && !before.t.splitFields && after.t.indexedGuides>0 &&
+            after.t.splitFields>0,"did not exercise both guide paths");
+    require(before.t.traced==after.t.traced && before.t.joined==after.t.joined &&
+            after.t.peak<=uint64_t(m.gpuBudgetMiB)*1048576,"guide changed trace or budget");
+    double e=0.;
+    for(size_t j=0;j<angles.size();++j)
+        e=std::max({e,difference(before.rows[j].final,after.rows[j].final),
+                       difference(before.rows[j].deeper,after.rows[j].deeper)});
+    std::cout<<"indexed guides "<<after.t.indexedGuides<<" split fields "<<after.t.splitFields
+             <<" max replica difference/M11 "<<e<<std::endl;
+    require(e<1.e-5,"guide changed a paired estimate");
+}
 Trial run(Model m){
     const std::vector<double> x{0.,87.3,178.5,180.};
     auto engine=make(m,x);
@@ -115,6 +176,8 @@ int main(){
     Model m{18.655556017032392,141.3,.85,1.304,1.83e-7,1.e-7,.004,6,24,96,192,
             32,128,82091,16777216,true,false,true};
     m.gpuBudgetMiB=2800;
+    checkGuideIndex(m);
+    checkPlatePackets(m);
     checkWindow(m,16);
     m.predictFronts=false;
     auto cold=run(m);

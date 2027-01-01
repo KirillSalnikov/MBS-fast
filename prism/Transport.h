@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <cstdint>
@@ -12,6 +13,8 @@ namespace mbsprism {
 using Cell = std::array<double,16>;
 using Samples = std::array<Cell,8>;
 using Counts = std::array<int,4>; // low, middle, high, paired depth test
+constexpr double pi=3.1415926535897932384626433832795;
+inline double opticalDepth(double im,double D,double lambda){return (4.*pi)*im*D/lambda;}
 struct Model {
     double H, D, lambda, re, im, tau, target;
     int low, middle, depth, extra, phi, bins, seed, cap;
@@ -30,12 +33,26 @@ struct Model {
     bool parallelPole=true;
     bool predictFronts=true;
     bool guideAzimuth=false;
+    bool batchGuides=true;
+    // Part of the sampling law. Set once for the physical job, even when a
+    // later tile contains only directions outside the guided interval.
+    bool resolvedControl=false;
     // Host-only notification. Indices count incidences across all replicas
     // within this extension. They never enter the estimator or a checkpoint.
     std::function<void(int,int,int,int,int,bool)> onIncidences{};
     bool mesh() const { return kind!=1; }
+    double azimuthScale() const { return kind==2 ? H : mesh() ? D : std::max(H,D); }
+    bool largeFacetedIce() const {
+        return kind!=0 && lambda>0. && azimuthScale()>=200.*lambda &&
+               re>=1.30 && re<=1.33 && opticalDepth(im,D,lambda)<.1;
+    }
+    int guideDepth() const { return resolvedControl ? 6 : 4; }
+    // Keep the analytic pairs independent of the screened depth ladder.
+    int pairDepth() const { return std::min(low,mesh()?2:6); }
+    double controlScreen() const { return resolvedControl && mesh() ? 2.e-4 : 8.e-4; }
     double beamFirst() const {
         if(!mesh())return D>=3.*H?6.:44.;
+        if(largeFacetedIce())return kind==2?21.:20.;
         return kind==4?65.:kind==2?50.:20.;
     }
     double beamLast() const {
@@ -48,7 +65,7 @@ struct Model {
     bool beamAzimuth() const {
         if(!guideAzimuth || cpu || !mixed || phi!=32 || low<4 || extra<=depth+2 || lambda<=0.)
             return false;
-        if(mesh())return (kind==2?H:D)>=80.*lambda;
+        if(mesh())return azimuthScale()>=80.*lambda;
         if(D>=3.*H)return D>=100.*lambda;
         return H>=D && H>=140.*lambda;
     }
@@ -78,6 +95,7 @@ struct Timing {
     long long interiorOrders=0, interiorReads=0, interiorGrows=0;
     long long poleTiles=0;
     long long frontReuse=0,frontRetries=0;
+    long long indexedGuides=0,splitFields=0;
 };
 class Transport {
   public:

@@ -2,6 +2,22 @@
 #include "Transport.h"
 #include <algorithm>
 namespace mbsprism {
+// A near-grazing plate ray can split far more often than an incidence in
+// the body of the angular grid. Remember three separate launch ceilings
+// so that a retry at 180 degrees does not throttle neighbouring angles.
+// The byte budget enforced by Device remains the hard limit in all cases.
+using PlateLimits = std::array<int,3>; // ordinary, 175 <= theta < 180, pole
+inline PlateLimits plateLimits(const Model& m,unsigned budget,int depth,int fallback){
+    if(m.cpu || !m.mixed || m.mesh() || m.D<=2.*m.H || m.extra<=m.depth+2 ||
+       m.tau!=1.e-7 || m.phi!=32 || budget<3584)return {};
+    const bool roomy=budget>=5120;
+    PlateLimits plan{std::max(fallback,roomy?512:256),
+                     depth<=160 && roomy?256:128,
+                     depth<=128?64:budget>=8192?32:16};
+    if(m.batchLimit>0)for(int& n:plan)n=std::min(n,m.batchLimit);
+    return plan;
+}
+
 // Initial incidence counts, not sample counts. Device enforces its byte
 // budget on every allocation. A short packet is expensive even when very
 // few rays survive, because every live reflection order reads a counter.

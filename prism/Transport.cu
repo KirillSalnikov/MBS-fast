@@ -17,6 +17,9 @@ struct MbsAccess {
     static const std::vector<Record>& rows(const Integrator& a) { return a.rows; }
     static std::vector<Record>& rows(Integrator& a) { return a.rows; }
     static void enableBatches(Integrator& a) { a.adaptiveBatches=true; }
+    static void setPlateLimits(Integrator& a,int id,const mbsprism::PlateLimits& counts){
+        std::copy(counts.begin(),counts.end(),a.plateLimits[id]);
+    }
     static void monitor(Integrator& a,const mbsprism::Model& m) { a.onIncidences=m.onIncidences; }
     static void enableBases(Integrator& a) { a.lattice.focusBase(a.kH*a.c.diameter); }
     static void enablePlate(Integrator& a) { a.lattice.focusPlateCone(); }
@@ -78,8 +81,9 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
         "--fullauto","--allocation","individual","--lattice","extended",
         "--rtol",number(m.target),"--max-orientations",number(m.cap),"--fast",
         "--low-depth",number(m.low),"--mid-depth",number(m.middle),
+        "--coarse-flux",number(m.controlScreen()),"--coarse-aperture",number(m.controlScreen()),
         "--min-flux","0","--min-aperture","0"});
-    if (m.bins) flags.insert(flags.end(), {"--pair-control",number(m.bins),"--pair-depth",number(m.mesh()?std::min(2,m.low):m.low)});
+    if (m.bins) flags.insert(flags.end(), {"--pair-control",number(m.bins),"--pair-depth",number(m.pairDepth())});
     std::vector<char*> argv;
     for (auto& f: flags) argv.push_back(f.data());
     eik::Config c(int(flags.size()),argv.data(),m.mesh()?&mesh:nullptr);
@@ -96,6 +100,7 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     // both terms of its control variate.
     if(m.im>0. || m.mesh() || m.extra>m.depth+2)c.tirCycles=0;
     c.theta=theta;
+    c.beamDepth=m.guideDepth();
     c.beamFirst=m.beamFirst();
     c.beamLast=m.beamLast();
     c.restore=true;
@@ -172,6 +177,7 @@ class Engine final : public Transport {
         if(!d.cpu && m.extra>m.depth+2) d.reflectionWindow=m.reflectionWindow;
         d.fronts.enabled=!d.cpu && d.reflectionWindow>1 && m.predictFronts;
         d.parallelPole=!d.cpu && m.extra>m.depth+2 && m.parallelPole;
+        d.batchGuides=!d.cpu && m.mixed && m.extra>m.depth+2 && m.batchGuides;
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
         eik::MbsAccess::monitor(*integrator,m);
         // The lattice applies this only to the 180-degree proposal.
@@ -205,6 +211,9 @@ class Engine final : public Transport {
             limits=incidentPlan(m,int(c.mesh.panels.size()),c.mesh.convex,x.back(),
                                 unsigned(d.budget>>20),limits);
             for(int j=0;j<4;++j)levels[j].batch=limits[j];
+            for(int j=2;j<4;++j)
+                eik::MbsAccess::setPlateLimits(*integrator,j,
+                    plateLimits(m,unsigned(d.budget>>20),levels[j].depth,limits[j]));
         }
         if (levels[2].flux || levels[3].flux || levels[2].aperture || levels[3].aperture)
             throw std::runtime_error("the fine transports must be unscreened");
@@ -254,6 +263,8 @@ class Engine final : public Transport {
         d.poleTiles=state.timing.poleTiles;
         d.fronts.reused=state.timing.frontReuse;
         d.fronts.retries=state.timing.frontRetries;
+        d.indexedGuides=state.timing.indexedGuides;
+        d.splitFields=state.timing.splitFields;
         previousPeak=state.timing.peak;
         widenedAt=state.order;
         recovering=widenedAt>=0;
@@ -347,6 +358,8 @@ class Engine final : public Transport {
         result.poleTiles=d.poleTiles;
         result.frontReuse=d.fronts.reused;
         result.frontRetries=d.fronts.retries;
+        result.indexedGuides=d.indexedGuides;
+        result.splitFields=d.splitFields;
         return result;
     }
     void save(const std::string& p,double elapsed)override {

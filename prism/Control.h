@@ -24,7 +24,6 @@ constexpr char femRevision[]="d4270f59fe30cb431b6985104ebce8766d28e39a";
 constexpr char tileRelease[]="26c844a49777df5b6f0e0dcb50fa2043a9cc1a7a";
 constexpr char solver[]="MBS-fast / FEM projected pairs";
 constexpr char scheme[]="fem-ice-direct-4";
-constexpr double pi=3.1415926535897932384626433832795;
 inline void check(bool valid,const std::string& msg){if(!valid)throw std::runtime_error(msg);}
 inline std::string str(double value){
     check(std::isfinite(value),"nonfinite input or output");
@@ -114,7 +113,7 @@ struct Options {
             default:return H<D?"plate":"column";
         }
     }
-    double transverseOpticalDepth()const{return (4.*pi)*im*D/lambda;}
+    double transverseOpticalDepth()const{return opticalDepth(im,D,lambda);}
     bool useCeiling()const{
         return !explicitStart && b>=175. && maxDepth>20 && transverseOpticalDepth()<.1;
     }
@@ -168,7 +167,9 @@ struct Options {
     int guidedStart(const Model& m)const{
         // On dense grids eight short shifts occasionally agree before
         // the first level resolves the broad side-scattering lobes.
-        return epsilon<=.01 && !m.mesh() && m.beamAzimuth() ? std::min(cap,8192) : 1024;
+        if(epsilon>.01 || !m.beamAzimuth())return 1024;
+        if(!m.mesh())return std::min(cap,8192);
+        return m.resolvedControl ? std::min(cap,4096) : 1024;
     }
     Counts firstSample(const Model& m,double theta)const{
         // Extend just the cheap prefix. The three corrections and the
@@ -195,6 +196,12 @@ struct Options {
                 phi,(tail&&pilot?0:bins),seed+(pilot?131071:0),cap,mixed,cpu,joinDepth,kind,file,batchLimit};
         m.guideAzimuth=tail && !uniformAzimuth && !classicAzimuth;
         if(m.beamAzimuth()){
+            // Move the resolved paths out of the expensive middle correction.
+            // Choose the ladder before any pilot samples or tile selection.
+            if(m.largeFacetedIce() && middle>=10){
+                m.low=10;
+                m.resolvedControl=true;
+            }
             // A sparse file may jump over the entire interval.
             int first=0,last=grid;
             while(first<last){
