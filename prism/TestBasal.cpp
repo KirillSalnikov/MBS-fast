@@ -122,6 +122,32 @@ void plateCone(){
     require(std::abs(mass-1.)<5.e-4 && std::abs(moment-1./3.)<5.e-4 &&
             std::abs(azimuth)<5.e-4 && std::abs(near-1.e-4)<2.e-6,"incorrect plate cone Jacobian");
 }
+void sideIncidence(){
+    constexpr int n=1<<16;
+    for(bool bullet:{false,true})for(double k:{1200.,18000.}){
+        const Domain domain{bullet ? 2. : 1.,pi/6.,true};
+        Lattice focused(82091,.01,32,false,false,true,domain);
+        focused.focusSides(k);
+        double mass=0.,mu=0.,mu2=0.,az=0.,cross=0.;
+        int side=0;
+        for(int i=0;i<shifts;i++)for(int j=0;j<n;j++){
+            Light l(0.,0.);
+            Rotation rot{};
+            focused.sample(l,rot,j,i);
+            require(rot.replica==i && rot.weight>0 && rot.weight<2.4,"side weight or shift");
+            const double w=rot.weight/(shifts*n),z=-l.d.z;
+            const double gamma=std::atan2(-l.d.y,l.d.x);
+            const double a=std::cos(6.*gamma);
+            mass+=w;mu+=w*z;mu2+=w*z*z;az+=w*a;cross+=w*a*z;
+            side+=gamma>.99*domain.gammaRange;
+        }
+        std::cout<<"side moments "<<bullet<<" kL="<<k<<' '<<mass<<' '<<mu<<' '<<mu2<<' '<<az<<' '<<cross<<std::endl;
+        require(side>shifts*n/8,"missed the narrow side lobe");
+        require(std::abs(mass-1.)<2.e-4 && std::abs(mu-(bullet?0.:.5))<2.e-4 &&
+                std::abs(mu2-1./3.)<2.e-4 && std::abs(az)<2.e-4 &&
+                std::abs(cross)<2.e-4,"incorrect side Jacobian or folded symmetry");
+    }
+}
 void composite(){
     constexpr double kd=1200.,kh=180.;
     Lattice previous(82091,.01,32,false,false,true),focus=previous;
@@ -158,5 +184,6 @@ int main(){
     frontCapacity();
     for(double kd:{1.,42.,1200.,18000.,4.e5})normalization(kd);
     plateCone();
+    sideIncidence();
     composite();
 }

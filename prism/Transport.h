@@ -42,22 +42,29 @@ struct Model {
     std::function<void(int,int,int,int,int,bool)> onIncidences{};
     bool mesh() const { return kind!=1; }
     double azimuthScale() const { return kind==2 ? H : mesh() ? D : std::max(H,D); }
-    bool largeFacetedIce() const {
-        return kind!=0 && lambda>0. && azimuthScale()>=200.*lambda &&
+    bool largeClearIce() const {
+        return lambda>0. && azimuthScale()>=200.*lambda &&
                re>=1.30 && re<=1.33 && opticalDepth(im,D,lambda)<.1;
     }
+    // The control-depth ladder and side-incidence law are calibrated
+    // only on the built-in habits. A convex file may change the detector
+    // proposal, but retains its geometry, pair order and screening.
+    bool largeFacetedIce() const { return kind!=0 && largeClearIce(); }
     int guideDepth() const { return resolvedControl ? 6 : 4; }
     // Keep the analytic pairs independent of the screened depth ladder.
     int pairDepth() const { return std::min(low,mesh()?2:6); }
     double controlScreen() const { return resolvedControl && mesh() ? 2.e-4 : 8.e-4; }
     double beamFirst() const {
         if(!mesh())return D>=3.*H?6.:44.;
+        if(kind==0)return largeClearIce()?6.:20.;
         if(largeFacetedIce())return kind==2?21.:20.;
-        return kind==4?65.:kind==2?50.:20.;
+        return kind==4?65.:50.;
     }
     double beamLast() const {
         if(!mesh())return D>=3.*H?174.:124.;
-        return kind==0?160.:kind==2?173.:175.;
+        if(kind==0)return largeClearIce()?172.:160.;
+        if(kind==2)return sideStart()<=180.?179.:173.;
+        return 175.;
     }
     bool guides(double theta) const { return theta>=beamFirst() && theta<=beamLast(); }
     // Keep a single proposal across the four levels, the pilot and every
@@ -78,6 +85,13 @@ struct Model {
     bool basalPole() const { return !mesh() && extra>depth+2; }
     bool plateCone() const {
         return basalPole() && H>0. && D>=3.*H && 6.283185307179586*D>=400.*lambda;
+    }
+    // The full job selects the incidence law once. A tile containing no
+    // beam-guided detector still uses it in the same angular band.
+    double sideStart() const {
+        if(!resolvedControl || cpu || !mixed || phi!=32 || extra<=depth+2 ||
+           !largeFacetedIce() || tau!=1.e-7)return 181.;
+        return kind==4 ? 175. : kind==2 ? 173. : 181.;
     }
 };
 struct Row {

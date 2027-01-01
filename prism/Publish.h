@@ -242,6 +242,7 @@ struct Report {
          <<",\"beam_azimuth_range\":"<<(model.beamAzimuth()?"["+str(model.beamFirst())+","+str(model.beamLast())+"]":"null")
          <<",\"basal_pole_focus\":"<<yes(model.basalPole()&&o.b==180.)
          <<",\"plate_cone_focus\":"<<yes(model.plateCone()&&o.containsRearAngles())
+         <<",\"side_incidence_from_deg\":"<<(model.sideStart()<=o.b?str(model.sideStart()):"null")
          <<",\"final_checks\":"<<yes(o.finalChecks)<<",\"independent_final_validation\":false"
          <<",\"epsilon\":"<<o.epsilon<<",\"statistical_budget\":"<<o.statBudget()<<",\"interpolation_budget\":0,\"fixed_reserve\":"<<o.reserve()
          <<",\"error_budget_policy\":\"direct-plus-depth-reserve-v1\",\"combined_error95\":"<<total

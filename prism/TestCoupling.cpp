@@ -51,7 +51,8 @@ void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solid
     if(m.beamAzimuth()){
         // A sparse pass can lose every guided angle, or consist only of
         // guided angles. Both must retain the original shifted samples.
-        for(int i:{1,2,3}){
+        for(int i:{1,2,3,5,6,7}){
+            if(i>=5 && m.sideStart()>180.)continue;
             auto isolated=m;
             if(!m.guides(angles[i]))isolated.guideAzimuth=false;
             auto one=make(isolated,{angles[i]});

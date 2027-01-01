@@ -7,6 +7,7 @@ def guided(n, data):
     if n == 'src/cli.hpp':
         return replace(data, '    bool three = false, mbsLattice',
                        '    double beamFirst = 0., beamLast = 180.;\n'
+                       '    double sideStart = 181.;\n'
                        '    int beamDepth = 4;\n'
                        '    bool three = false, mbsLattice')
     if n == 'src/multilevel.hpp':

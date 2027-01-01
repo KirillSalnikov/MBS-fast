@@ -100,6 +100,12 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     // both terms of its control variate.
     if(m.im>0. || m.mesh() || m.extra>m.depth+2)c.tirCycles=0;
     c.theta=theta;
+    if(theta.back()>=m.sideStart()){
+        if(!c.domain.mirror || std::abs(c.domain.gammaRange-pi/6.)>1.e-12 ||
+           c.domain.cosineRange!=(m.kind==2?2.:1.) || c.planeFocus || c.prismFocus || c.coneFocus)
+            throw std::logic_error("incompatible side incidence domain");
+        c.sideStart=m.sideStart();
+    }
     c.beamDepth=m.guideDepth();
     c.beamFirst=m.beamFirst();
     c.beamLast=m.beamLast();

@@ -62,7 +62,13 @@ struct Device {
         qx += basal.correction(x, flat);''')
     if n=='src/lattice.hpp':
         code=Path(__file__).with_name('BasalIncidence.h').read_text(encoding='utf-8')
-        data=replace(data,'class Lattice {',code+'\nclass Lattice {\n    BasalIncidence basal;\n    bool plateCone = false;')
+        data=replace(data,'class Lattice {',code+'\nclass Lattice {\n    BasalIncidence basal;\n    SideIncidence side;\n    bool plateCone = false;')
+        data=replace(data,'    void focusPlanes(double ka)',
+                     '''    void focusSides(double kLength) { side.enable(kLength,domain.cosineRange==2.); }
+    void focusPlanes(double ka)''')
+        data=replace(data,'        if (planes.width > 0.)',
+                     '''        if (side.azimuth) weight=side.apply(u,v);
+        else if (planes.width > 0.)''')
         data=replace(data,'        cone.setup(kH, diameter, index, theta);',
                      '''        cone.setup(kH, diameter, index, theta);
         if (plateCone && cone.n) cone.basal.enable(cone.kd);''')
@@ -76,7 +82,24 @@ struct Device {
         return replace(data,'''            weight = 1. / (px * py);
         } else if (focused) {''','''            weight = 1. / (px * py * normal);
         } else if (focused) {''')
+    if n=='src/checkpoint.hpp':
+        data=replace(data,'    if (c.beamFocus) s << "-b1";',
+                     '''    if (c.beamFocus) s << "-b1-" << c.beamDepth << '-' << c.beamFirst << '-' << c.beamLast;
+    if (c.sideStart<=180.) s << "-side1-" << c.sideStart;''')
     if n=='src/multilevel.hpp':
+        # A given theta must see the same shifted samples on every level
+        # and after any refinement. Partition only when crossing a bound.
+        data=replace(data,'        Lattice rule = lattice;',
+                     '''        Lattice rule = lattice;
+        if (c.theta[ids.front()]>=c.sideStart) rule.focusSides(kH);''')
+        data=replace(data,'            if (c.coneFocus && c.theta[active.front()] < ConeDensity::angle &&',
+                     '''            if (c.theta[active.front()] < c.sideStart && c.theta[active.back()] >= c.sideStart) {
+                auto split = std::lower_bound(active.begin(),active.end(),c.sideStart,
+                                              [&](int i,double angle){return c.theta[i]<angle;});
+                extend(id, first, end, std::vector<int>(split, active.end()), joint);
+                active.erase(split, active.end());
+            }
+            if (c.coneFocus && c.theta[active.front()] < ConeDensity::angle &&''')
         data=replace(data,'#include <chrono>','#include <chrono>\n#include <functional>')
         # The generic nonconvex host tracer has no affine absorption term.
         # The convex panel transport supports both CPU and CUDA.

@@ -101,6 +101,34 @@ def check_prism_views(exe, root):
             print(label, "beam azimuth", guide, "depth", state["target_depth"])
 
 
+def check_mesh_views(exe, root):
+    """An isolated rear band may have a different law from the adjacent view."""
+    for label, args, lo, hi, side in [
+            ("droxtal", "--particle 4 32.35 71.81 55 --symmetry 2 6".split(), 20, 175, 175),
+            ("bullet", "--particle 2 110 46 --symmetry 1 6".split(), 21, 179, 173),
+            ("file", ["--particle-file", str(root/"input.dat"), "--resize-dmax-um", "110",
+                      "--symmetry", "1", "1", "--fullauto-mirror", "off"], 6, 172, None)]:
+        grid = root / (label + ".txt")
+        angles = sorted({0, lo-.01, lo, 90, 172.99, 173, hi, hi+.01, 180})
+        grid.write_text("".join(str(t)+"\n" for t in angles))
+        dest = root / (label + "-views")
+        flags = [str(Path(exe).resolve()), "--prism-fem", "--prism-depth-tail", "--method", "po",
+                 "--backend", "cuda", "--wavelength-um", ".532", "--ri", "1.3116", "1.4898e-9",
+                 "--fullauto", ".10", "--phi-points", "32", "--trace-cutoff-jones", "1e-7",
+                 "--fullauto-checkpoint-seconds", "0", "--fullauto-depth-max", "192",
+                 "--theta-grid-file", str(grid), "--threads", "3", "--output", str(dest)]
+        trial = subprocess.run(flags + args, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=300)
+        assert trial.returncode == 0, trial.stdout[-1024:]
+        state = json.loads((dest/"fullauto_status.json").read_text(), object_pairs_hook=unique)
+        assert state["accuracy_resolved"] and state["direct_theta"] == len(angles)
+        assert not state["checkpoint"] and not state["interpolated_theta"]
+        assert state["beam_azimuth_range"] == [lo, hi]
+        assert state["side_incidence_from_deg"] == side
+        assert state["beam_azimuth_depth"] == (4 if label == "file" else 6)
+        print(label, "beam and incidence", lo, hi, side, flush=True)
+
+
 def main(exe, backend):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -116,6 +144,7 @@ def main(exe, backend):
         compare(rear, front, backend)
         if backend == "cuda":
             check_prism_views(exe, root)
+            check_mesh_views(exe, root)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ static void extendedPilot(){
     check(!other.plateCone(),"small particle treated as a large plate");
     {
         auto o=grid;
-        o.a=0.;o.b=180.;o.tail=true;o.maxDepth=192;
+        o.a=0.;o.b=180.;o.tail=true;o.maxDepth=192;o.tau=1.e-7;
         o.epsilon=.01;
         const Counts shortPrefix{1024,128,128,128},protectedPrefix{8192,128,128,128};
         o.H=o.D=100.;
@@ -49,6 +49,24 @@ static void extendedPilot(){
             u=m;u.H=u.D=79.*u.lambda;check(!u.beamAzimuth(),"small particle proposal");
             o.uniformAzimuth=true;check(!o.model(40).beamAzimuth(),"uniform override ignored");
             o.uniformAzimuth=false;
+        }
+        {
+            auto file=o;
+            file.kind=0;file.H=file.D=200.*o.lambda;
+            const auto m=file.model(40),p=file.model(40,true);
+            check(m.beamAzimuth() && m.guides(6.) && !m.guides(5.999) &&
+                  m.guides(172.) && !m.guides(172.001) && p.guides(6.) && p.guides(172.),
+                  "extended convex-file guide interval");
+            check(!m.resolvedControl && m.low==6 && m.pairDepth()==2 &&
+                  m.guideDepth()==4 && m.controlScreen()==8.e-4 &&
+                  m.sideStart()>180. && file.firstSample(m,12.)==shortPrefix,
+                  "convex file inherited the built-in mesh law");
+            file.uniformAzimuth=true;
+            check(!file.model(40).beamAzimuth(),"uniform file proposal");
+            file.uniformAzimuth=false;
+            file.im=.00042407;
+            check(!file.model(40).guides(10.) && !file.model(40).guides(170.),
+                  "absorbing file guide changed");
         }
         for(int shape:{2,4}){
             o.kind=shape;
@@ -74,14 +92,24 @@ static void extendedPilot(){
             auto onlyPoles=sparse.model(40);
             check(!onlyPoles.beamAzimuth() && onlyPoles.low==m.low &&
                   onlyPoles.controlScreen()==m.controlScreen(),"tile-dependent control");
+            check(m.sideStart()==(shape==4?175.:173.) && onlyPoles.sideStart()==m.sideStart() &&
+                  p.sideStart()==m.sideStart(),"tile-dependent side sampling");
+            check(m.beamLast()==(shape==4?175.:179.) && m.guides(m.sideStart()) &&
+                  !m.guides(179.001),"changed azimuth interval around the side proposal");
+            if(shape==2){
+                auto otherCutoff=o;
+                otherCutoff.tau=1.e-6;
+                check(otherCutoff.model(40).sideStart()>180. &&
+                      otherCutoff.model(40).beamLast()==173.,"custom cutoff changed the cone");
+            }
             o.uniformAzimuth=true;
             auto uniform=o.model(40);
-            check(!uniform.beamAzimuth() && uniform.low==6 &&
+            check(!uniform.beamAzimuth() && uniform.sideStart()>180. && uniform.low==6 &&
                   uniform.controlScreen()==8.e-4,"uniform sampler override");
             o.uniformAzimuth=false;
             o.H=o.D=199.*o.lambda;
             m=o.model(40);
-            check(!m.guides(first) && m.low==6 && m.guideDepth()==4 &&
+            check(!m.guides(first) && m.sideStart()>180. && m.low==6 && m.guideDepth()==4 &&
                   m.controlScreen()==8.e-4,"small mesh control changed");
         }
         o.kind=1;
