@@ -13,7 +13,10 @@ options = parser.parse_args()
 root = options.out.resolve()
 root.mkdir(parents=True, exist_ok=True)
 binary = str(options.binary.resolve())
+# The assertions below inspect per-block command.args files. Memory storage
+# does not publish those files, even when recovery snapshots are enabled.
 base = ['--method','po','--backend','cpu','--particle','1','.2','.1','--ri','1.3116','0',
+        '--fullauto-storage','legacy',
         '--wavelength-um','1','--max-reflections','4','--threads','1','--fullauto','.1',
         '--fullauto-resources','off','--fullauto-cutoffs','off','--cutoff-profile','off',
         '--fullauto-mirror','off','--fullauto-rotation-symmetry','off','--fullauto-analytic-controls','off',

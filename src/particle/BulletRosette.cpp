@@ -16,63 +16,22 @@ BulletRosette::BulletRosette(const complex &refrIndex, double diameter,
 
 	Init(8, refrIndex);
 
-	std::vector<Particle> bullets;
+	// Place a single arm by its prism centre before making the six copies.
+	// Keep the component order and the tip offsets of both rosette models.
+	Bullet arm(refrIndex, diameter, height, peakHeight, Bullet::Origin::Prism);
 	const double centerShift = height / 2 + peakHeight + (joinedTips ? 0.0 : 1.0);
-
+	arm.Move(0, 0, -centerShift);
+	arm.Fix();
+	std::vector<Particle> bullets(6, arm);
+	for (int i = 1; i < 6; ++i)
 	{
-		Bullet b(refrIndex, diameter, height, peakHeight);
-		b.Move(0, 0, -centerShift);
-		b.Fix();
-		bullets.push_back(b);
-	}
-
-	{
-		Bullet b(refrIndex, diameter, height, peakHeight);
-		b.Move(0, 0, -centerShift);
-		b.Fix();
-		b.Rotate(DegToRad(90), 0, 0);
-		b.Fix();
-		bullets.push_back(b);
-	}
-
-	{
-		Bullet b(refrIndex, diameter, height, peakHeight);
-		b.Move(0, 0, -centerShift);
-		b.Fix();
-		b.Rotate(DegToRad(180), 0, 0);
-		b.Fix();
-		bullets.push_back(b);
-	}
-
-	{
-		Bullet b(refrIndex, diameter, height, peakHeight);
-		b.Move(0, 0, -centerShift);
-		b.Fix();
-		b.Rotate(DegToRad(270), 0, 0);
-		b.Fix();
-		bullets.push_back(b);
-	}
-
-	{
-		Bullet b(refrIndex, diameter, height, peakHeight);
-		b.Move(0, 0, -centerShift);
-		b.Fix();
-		b.Rotate(DegToRad(90), 0, 0);
-		b.Fix();
-		b.Rotate(0, 0, DegToRad(90));
-		b.Fix();
-		bullets.push_back(b);
-	}
-
-	{
-		Bullet b(refrIndex, diameter, height, peakHeight);
-		b.Move(0, 0, -centerShift);
-		b.Fix();
-		b.Rotate(DegToRad(90), 0, 0);
-		b.Fix();
-		b.Rotate(0, 0, DegToRad(270));
-		b.Fix();
-		bullets.push_back(b);
+		bullets[i].Rotate(DegToRad(i < 4 ? 90 * i : 90), 0, 0);
+		bullets[i].Fix();
+		if (i >= 4)
+		{
+			bullets[i].Rotate(0, 0, DegToRad(i == 4 ? 90 : 270));
+			bullets[i].Fix();
+		}
 	}
 
 	Concate(bullets);

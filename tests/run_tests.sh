@@ -581,6 +581,15 @@ else
 fi
 echo ""
 
+echo "=== Test 15: single bullet reference plane and orientation domain ==="
+if python3 "$PROJECT_DIR/tests/test_bullet_reference.py" "$MBS" > "$WORK_DIR/bullet_reference.log" 2>&1; then
+    pass_test "Test 15: centred bullet, full beta and both rosette placements"
+else
+    cat "$WORK_DIR/bullet_reference.log"
+    fail_test "Test 15" "Bullet geometry or automatic orientation domain changed"
+fi
+echo ""
+
 # =============================================================================
 # Summary
 # =============================================================================

@@ -1847,6 +1847,10 @@ struct Engine {
         // File headers can declare an unverified fundamental domain. Use
         // the full Haar measure for arbitrary files unless explicitly set.
         if(!args.IsCatched("sym")){base.push_back("--symmetry");base.push_back("1");base.push_back("1");fingerprint<<"verified_orientation_domain=full_SO3_initial\n";}
+        // Even a certified binary bridge cannot mix projected shadows from
+        // different reference planes, or reuse the old single-hemisphere domain.
+        if(args.IsCatched("p") && args.GetIntValue("p")==2)
+            fingerprint<<"bullet_geometry=box_center_full_beta_v1\n";
         size_t implicitShadowFingerprint=std::string::npos,implicitShadowBase=0;
         if(!go){
             const std::string shadow=args.IsCatched("po_shadow_model")?args.GetStringValue("po_shadow_model"):"projected";

@@ -2547,13 +2547,20 @@ static bool LoadCheckpoint(const std::string &path, Arr2D &M, Arr2D &M_ns,
     return true;
 }
 
-static unsigned long HashParams(double wave, double ri_re, double ri_im, int nActs, int nOrient,
-                                 double L, double D, int nAz, int nZen)
+static unsigned long HashParams(double wave, const Particle &particle, int nActs, int nOrient,
+                                int nAz, int nZen)
 {
     unsigned long h = 0;
     auto mix = [&](double v) { h ^= std::hash<double>{}(v) + 0x9e3779b9 + (h<<6) + (h>>2); };
     auto mixi = [&](int v) { h ^= std::hash<int>{}(v) + 0x9e3779b9 + (h<<6) + (h>>2); };
-    mix(wave); mix(ri_re); mix(ri_im); mixi(nActs); mixi(nOrient); mix(L); mix(D); mixi(nAz); mixi(nZen);
+    const ::complex &ri = particle.GetRefractiveIndex();
+    mix(wave); mix(real(ri)); mix(imag(ri)); mixi(nActs); mixi(nOrient);
+    mix(particle.MaximalDimention());
+    // Dmax is translation invariant. Tag the new bullet convention in the
+    // previously zero slot, leaving other native checkpoint keys unchanged.
+    constexpr double boxCentredBulletV1 = 1.0;
+    mix(dynamic_cast<const Bullet *>(&particle) ? boxCentredBulletV1 : 0.0);
+    mixi(nAz); mixi(nZen);
     return h;
 }
 
@@ -2937,10 +2944,8 @@ void TracerPOTotal::TraceRandom(const AngleRange &betaRange,
         oldautoCheckpoint = false;
     }
     std::string oldautoCkptPath = m_resultDirName + "_oldauto_checkpoint.bin";
-    const ::complex ri = m_particle->GetRefractiveIndex();
-    unsigned long oldautoParamHash = HashParams(m_scattering->m_wave,
-        real(ri), imag(ri), m_scattering->GetMaxReflections(), nOrientations,
-        m_particle->MaximalDimention(), 0, nAz + 1, nZen + 1);
+    unsigned long oldautoParamHash = HashParams(m_scattering->m_wave, *m_particle,
+        m_scattering->GetMaxReflections(), nOrientations, nAz + 1, nZen + 1);
     MixHashDouble(oldautoParamHash, betaRange.min);
     MixHashDouble(oldautoParamHash, betaRange.max);
     MixHashDouble(oldautoParamHash, betaRange.step);
@@ -3780,10 +3785,8 @@ void TracerPOTotal::TraceFromFile(const std::string &orientFile,
     // Checkpoint is opt-in because frequent binary dumps add avoidable I/O
     // overhead to ordinary orientation-file runs.
     std::string ckptPath = m_resultDirName + "_checkpoint.bin";
-    const ::complex ri = m_particle->GetRefractiveIndex();
-    unsigned long paramHash = HashParams(m_scattering->m_wave,
-        real(ri), imag(ri), m_scattering->GetMaxReflections(),
-        nOrientations, m_particle->MaximalDimention(), 0, nAz, nZen);
+    unsigned long paramHash = HashParams(m_scattering->m_wave, *m_particle,
+        m_scattering->GetMaxReflections(), nOrientations, nAz, nZen);
     MixHashInt(paramHash, computeNoShadow ? 1 : 0);
     MixHashInt(paramHash, m_scattering->UsesSurfaceShadow() ? 1 : 0);
     for (const auto &bg : orientations)

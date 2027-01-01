@@ -18,13 +18,18 @@ int main(int argc,const char* argv[]){try{
     std::vector<std::string> command={self,"--method","po","--backend","cpu","--particle","1","2","1",
         "--ri","1.3116","0","--wavelength-um",".532","--symmetry","2","6","--threads","1",
         "--fullauto",".04","--output",root,"--close","--fullauto-resume-compatible",origin};
-    std::ostringstream old;old<<FileHash(origin)<<'\n';
-    for(size_t i=1;i<command.size();++i){if(command[i]=="--fullauto-resume-compatible"){++i;continue;}old<<command[i]<<'\n';}
-    old<<FormatRuntimeEnvironmentReport(QueryRuntimeEnvironmentSnapshot());
     char host[256]={};Require(gethostname(host,sizeof(host)-1)==0,"hostname");
-    old<<"host="<<host<<"\nthreads=1\nanalytic_mean_threads=1\nvisible="<<(getenv("CUDA_VISIBLE_DEVICES")?getenv("CUDA_VISIBLE_DEVICES"):"")<<"\ngpu=\n";
-    const std::string legacy=Hash(old.str());
-    Atomic(root+"/configuration.txt",legacy+"\n");Atomic(root+"/controller_command.json","{}\n");Atomic(root+"/fullauto_parameters.json","{}\n");
+    auto writeLegacyIdentity=[&](const std::vector<std::string>& values){
+        std::ostringstream old;old<<FileHash(origin)<<'\n';
+        for(size_t i=1;i<values.size();++i){if(values[i]=="--fullauto-resume-compatible"){++i;continue;}old<<values[i]<<'\n';}
+        old<<FormatRuntimeEnvironmentReport(QueryRuntimeEnvironmentSnapshot());
+        old<<"host="<<host<<"\nthreads=1\nanalytic_mean_threads=1\nvisible="<<(getenv("CUDA_VISIBLE_DEVICES")?getenv("CUDA_VISIBLE_DEVICES"):"")<<"\ngpu=\n";
+        const std::string hash=Hash(old.str());
+        Atomic(root+"/configuration.txt",hash+"\n");
+        return hash;
+    };
+    std::string legacy=writeLegacyIdentity(command);
+    Atomic(root+"/controller_command.json","{}\n");Atomic(root+"/fullauto_parameters.json","{}\n");
     auto check=[&](const std::vector<std::string>& values,bool expectMigration){
         std::vector<const char*> a;for(const auto& s:values)a.push_back(s.c_str());
         ArgPP args;RegisterCliOptions(args);args.Parse(a.size(),a.data());
@@ -39,9 +44,20 @@ int main(int argc,const char* argv[]){try{
     changed=command;changed.insert(changed.end(),{"--po-shadow-model","surface"});check(changed,false);
     changed=command;changed[std::find(changed.begin(),changed.end(),"--fullauto")-changed.begin()+1]=".05";check(changed,false);
     changed=command;changed[std::find(changed.begin(),changed.end(),"--ri")-changed.begin()+1]="1.4";check(changed,false);
+    // Same command and both hemispheres in both versions. Only the projected
+    // shadow origin changed. The certificate must not bypass that difference.
+    changed=command;
+    *(std::find(changed.begin(),changed.end(),"--particle")+1)="2";
+    *(std::find(changed.begin(),changed.end(),"--symmetry")+1)="1";
+    // This identity-only probe does not construct the particle for sizing.
+    changed.insert(changed.end(),{"--scattering-grid","0","180","8","180","--fullauto-initial","512"});
+    legacy=writeLegacyIdentity(changed);
+    check(changed,false);
+    legacy=writeLegacyIdentity(command);
+    check(command,true);
     Require(unlink(receipt.c_str())==0,"remove test certificate");
     bool rejected=false;try{check(command,true);}catch(const std::exception& e){rejected=std::string(e.what()).find("numerical certification")!=std::string::npos;}
     Require(rejected,"uncertified legacy resume accepted");
-    std::cout<<"legacy shadow: preserved identity/recipe; explicit models, changed accuracy/material and missing certificate rejected\n";
+    std::cout<<"legacy shadow: preserved column recipe, rejected old bullet origin, changed settings and missing certificate\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

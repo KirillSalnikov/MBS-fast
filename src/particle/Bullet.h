@@ -5,8 +5,11 @@
 class Bullet : public Hexagonal
 {
 public:
+	// A rosette positions each arm relative to the centre of its prism.
+	enum class Origin { BoundingBox, Prism };
 	Bullet();
-	Bullet(const complex &refrIndex, double diameter, double height, double peakHeight);
+	Bullet(const complex &refrIndex, double diameter, double height, double peakHeight,
+		   Origin origin = Origin::BoundingBox);
 
 private:
 	void SetBaseFacet(Facet &facet);

@@ -6,13 +6,15 @@ Bullet::Bullet()
 
 }
 
-Bullet::Bullet(const complex &refrIndex, double diameter, double height, double peakHeight)
+Bullet::Bullet(const complex &refrIndex, double diameter, double height, double peakHeight,
+			   Origin origin)
 {
 	isConcave = false;
 	SetSize(diameter, height);
 	Init(13, refrIndex);
 
-	SetSymmetry(M_PI/2, M_PI/3);
+	// The tip and the flat end are distinct. Only gamma has a rotational period.
+	SetSymmetry(M_PI, M_PI/3);
 	SetFacetParams();
 
 	Facet baseTop;
@@ -20,6 +22,16 @@ Bullet::Bullet(const complex &refrIndex, double diameter, double height, double 
 	SetSides(baseTop, defaultFacets[7]);
 	Point3f peak = Point3f(0, 0, m_height/2 + peakHeight);
 	SetPeakFacets(8, 13, baseTop.arr, peak); // top facets (triangles)
+
+	// The projected PO shadow is on the laboratory plane through the origin.
+	// Match the paired solver's body-frame box centre *before* rotation, so
+	// its relative phase includes the tip. L remains the prism length.
+	if (origin == Origin::BoundingBox)
+	{
+		for (int i = 0; i < nFacets; ++i)
+			for (int j = 0; j < defaultFacets[i].nVertices; ++j)
+				defaultFacets[i].arr[j].cz -= peakHeight / 2;
+	}
 
 	SetDefaultNormals();
 	Reset();

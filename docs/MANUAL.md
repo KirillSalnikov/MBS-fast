@@ -673,12 +673,21 @@ Built-in particle types:
 | Type | Shape | Parameters |
 |---:|---|---|
 | 1 | Hexagonal column/plate | `L D` |
-| 2 | Bullet | `L D` |
+| 2 | Single bullet | `L D`. Prismatic shaft length excluding the tip and diameter across opposite base vertices. |
 | 3 | Bullet rosette | `L D [cap]`. Use `--rosette-joined` to place the six tips at the center. The default tip offset is 1 µm. `L` is the length of one prismatic shaft and `D` its diameter across opposite vertices. |
 | 4 | Droxtal | `L D extra`, uses the extra shape parameter |
 | 10 | Concave hexagonal | `L D concavity` |
 | 12 | Hexagonal aggregate | `L D count` |
 | 999 | Built-in aggregate | `extra` |
+
+For a single bullet the pyramid height is `h = D √3 tan(62°) / 4` and the
+total length is `L + h`. The origin lies halfway between the flat base and
+the apex. The projected shadow plane passes through this origin. Its position
+sets the phase of the shadow relative to the outgoing beams in coherent PO.
+The native and paired solvers use the same centre. Orientation averaging
+covers both hemispheres, with `--symmetry 1 6` (β from 0 to 180°, γ from
+0 to 60°). Use the original binary to resume an older run centred on the
+shaft. Start a calculation with the new centre in a separate directory.
 
 Equivalent-size scaling:
 
