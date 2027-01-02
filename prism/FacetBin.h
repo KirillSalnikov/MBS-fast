@@ -5,6 +5,7 @@
 struct FacetBin {
     Echo first{};
     const Echo* tail=nullptr;
+    const float* power=nullptr;
     int n=0;
     void assign(const Packet& bin, std::vector<Echo>& overflow) {
         n=bin.n;

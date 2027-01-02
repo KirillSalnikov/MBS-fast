@@ -137,7 +137,12 @@ def main(exe, backend):
         cmd[cmd.index("--fullauto")+1] = ".16"
         cmd += ["--prism-tile", "32"]
         rear, front = root / "rear", root / "front"
-        angles = run(cmd, rear, False)
+        angles = run(cmd + ["--prism-angle-auto"], rear, False)
+        order = (rear / "prism_angular_control.csv").read_text().splitlines()[1:]
+        assert [float(row.split(",")[0]) for row in order] == angles
+        state = json.loads((rear / "fullauto_status.json").read_text())
+        assert state["angular_auto_requested"] and state["angular_auto_scout_incidents"] > 0
+        assert state["angular_auto_direct_rows"] + state["angular_auto_planned_rows"] == len(angles)
         grid = root / "angles.txt"
         grid.write_text("".join(format(t, ".17g") + "\n" for t in angles))
         assert angles == run(cmd + ["--theta-grid-file", str(grid)], front, True)

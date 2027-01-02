@@ -9,6 +9,12 @@ import tempfile
 import time
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    assert len(fields) == len(pairs), "duplicate field"
+    return fields
+
+
 def stop_during_cuda_round(exe, root):
     dest=root/'cancel'
     cmd=[exe,'--prism-fem','--prism-depth-tail','--method','po','--backend','cuda',
@@ -95,6 +101,37 @@ def run_tests(exe, backend, progress=None):
             invalid[invalid.index(k)+(2 if k=='--ri' else 1)]='0.02' if k=='--ri' else arg
             cmd(root/'input',rc=2,base=invalid)
         cmd(root/'input',['--incoherent'],2)
+        cmd(root/'input',['--prism-angle-rear'],2)
+        cmd(root/'input',['--prism-angle-auto'],2)
+        cmd(root/'input',['--prism-auto-orientations'],2)
+        fresh=[s for s in args if s!='--checkpoint']
+        cmd(root/'input',['--prism-angle-auto','--prism-angle-control'],2,base=fresh)
+        cmd(root/'single-auto',['--prism-angle-auto'],base=fresh)
+        read(root/'single-auto')
+        one=json.loads((root/'single-auto'/'fullauto_status.json').read_text())
+        assert one['angular_auto_requested'] and one['angular_auto_direct_rows']==1
+        assert not one['angular_auto_scout_incidents'] and not one['angular_control_rows']
+        cmd(root/'single-survey',['--prism-auto-orientations','--prism-facet-power'],base=fresh)
+        other=json.loads((root/'single-survey'/'fullauto_status.json').read_text(),
+                         object_pairs_hook=unique_fields)
+        assert other['facet_power_requested'] and not one['facet_power_requested']
+        assert other['angular_auto_requested'] and other['orientation_auto_requested']
+        assert not other['common_azimuth_rows'] and not other['angular_auto_scout_incidents']
+        plan=(root/'single-survey'/'prism_orientation_plan.csv').read_text().splitlines()
+        assert len(plan)==2 and plan[1].endswith(',native,,0')
+        notes=[json.loads(line) for line in (root/'single-survey'/'fullauto_history.jsonl').read_text().splitlines()]
+        assert any(p['event']=='orientation_survey' and p['data']['regions']==[] for p in notes)
+        cmd(root/'input',['--prism-angle-groups'],2)
+        cmd(root/'input',['--prism-angle-levels','1','--prism-angle-groups'],2)
+        cmd(root/'input',['--prism-field-blocks','--checkpoint'],2)
+        for n in ('0','1','257','7.5'):
+            cmd(root/'input',['--prism-azimuth-span',n],2)
+        cmd(root/'input',['--prism-azimuth-span','128','--checkpoint'],2)
+        cmd(root/'input',['--prism-azimuth-span','128','--prism-angle-auto'],2)
+        cmd(root/'input',['--prism-angle-levels','2','--prism-angle-groups'],2)
+        cmd(root/'input',['--prism-angle-levels','2','--prism-angle-rear'],2)
+        for value in ('2049','8192','8193'):
+            cmd(root/'input',['--prism-tile',value],2)
         for value in ('0','-1','1.5','4097'):
             cmd(root/'input',['--batch',value],2)
         cmd(root/'input',['--prism-independent-depth','--prism-join-depth'],2)

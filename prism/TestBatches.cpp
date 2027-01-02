@@ -20,6 +20,51 @@ double difference(const Samples& ref,const Samples& test){
     return e;
 }
 struct Trial { Timing t;std::vector<Row> rows; };
+void checkMeridian(){
+    Model m{0.,112.2,.532,1.3116,1.4898e-9,1.e-7,.01,6,24,40,192,
+            32,0,82091,16777216,true,false,true};
+    m.kind=4; // The ordinary hexagon uses a distinct cone law for each theta.
+    m.gpuBudgetMiB=2800;
+    m.guideAzimuth=true;
+    std::vector<double> x{0.};
+    for(int j=1;j<=640;++j)x.push_back(j*.006);
+    for(int j=0;j<68;++j)x.push_back(90.+j*.006);
+    for(int j=64;j>0;--j)x.push_back(180.-j*.006);
+    x.push_back(180.);
+    auto calc=[&](bool enable){
+        m.fieldBlocks=enable;
+        auto engine=make(m,x);
+        std::vector<Counts> targets(x.size(),{128,128,128,128});
+        engine->fill(targets);
+        auto dense=engine->timing();
+        targets.at(1)=targets.at(91)=targets.at(667)={256,256,256,256};
+        engine->fill(targets);
+        Trial result{engine->timing(),{}};
+        require(result.t.arcTargets==dense.arcTargets,"sparse continuation used stale field nodes");
+        for(int i=0;i<int(x.size());++i){
+            result.rows.push_back(engine->read(i));
+            require(result.rows.back().counts==targets[i],"field interpolation changed sample count");
+        }
+        return result;
+    };
+    auto a=calc(false),b=calc(true);
+    require(a.t.arcTargets==0 && b.t.arcTargets>b.t.windowTargets && b.t.windowTargets>0,
+            "expected both local Fourier and short meridian scans");
+    require(b.t.pivotNodes<b.t.pivotTargets && b.t.windowTargets+b.t.pivotTargets<=b.t.arcTargets,
+            "missing or overlapping harmonic stencils");
+    require(b.t.arcNodes<b.t.arcTargets && b.t.windowNodes<b.t.windowTargets &&
+            b.t.joined==a.t.joined && b.t.traced==a.t.traced,"meridian did extra work");
+    double e=0.;
+    for(size_t j=0;j<x.size();++j){
+        const auto& u=a.rows[j];
+        const auto& v=b.rows[j];
+        e=std::max({e,difference(u.final,v.final),difference(u.deeper,v.deeper)});
+    }
+    std::cout<<"field nodes "<<b.t.arcNodes<<"/"<<b.t.arcTargets
+             <<" local Fourier "<<b.t.windowNodes<<"/"<<b.t.windowTargets
+             <<" max replica difference/M11 "<<e<<std::endl;
+    require(e<5.e-4,"meridian altered the mixed-precision estimate");
+}
 void checkColumnPackets(){
     Model m{1000.,220.1,.532,1.3116,1.4898e-9,1.e-7,.01,6,24,128,192,
             32,0,82091,16777216,true,false,true};
@@ -214,6 +259,7 @@ void checkCancellation(Model m){
 }
 
 int main(){
+    checkMeridian();
     checkColumnPackets();
     // At 192 orders, a grazing ray through this thin plate produces a
     // broad fan. The shallow trace of the same illumination is inexpensive.

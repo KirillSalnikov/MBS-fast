@@ -90,6 +90,10 @@ struct Device {
     if n=='src/multilevel.hpp':
         # A given theta must see the same shifted samples on every level
         # and after any refinement. Partition only when crossing a bound.
+        data=replace(data,'        const auto z = row.term(level);',
+                     '''        return variationTerm(row.term(level),e);
+    }
+    double variationTerm(const Replicas& z, const Precision& e) const {''')
         data=replace(data,'        Lattice rule = lattice;',
                      '''        Lattice rule = lattice;
         if (c.theta[ids.front()]>=c.sideStart) rule.focusSides(kH);''')

@@ -30,6 +30,24 @@ inline std::string counted(int n,int m){return "["+std::to_string(n)+","+std::to
 struct Report {
     const Options& o;
     std::vector<Record> rows;
+    // Kept outside Record to preserve the restart layout of the local
+    // depth solver. Extended runs do not write prefix checkpoints.
+    struct Support {
+        int evaluated,logical;
+        double left,right,weight;
+        int evaluatedMiddle,logicalMiddle;
+        double center=0., centerWeight=0.;
+        int centerLow=0,centerMiddle=0;
+    };
+    std::vector<Support> support;
+    int corrected=0,correctedMiddle=0;
+    std::ostringstream angularPlan;
+    std::ostringstream orientationPlan;
+    double surveySeconds=0.;
+    int commonAzimuthRows=0,skippedFitRows=0;
+    double scoutSeconds=0.;
+    long long scoutTraced=0;
+    int autoPlanned=0,autoDirect=0;
     int lock=-1,depth=0,rounds=0,tileStart=0,tileEnd=0;
     int tileLimit=o.tile;
     double start=monotonic(),prior=0.,lastWrite=0.;
@@ -204,7 +222,30 @@ struct Report {
          <<",\"transport_backend\":"<<quote(o.cpu?"cpu":"cuda")<<",\"precision\":"<<quote(o.mixed?"mixed":"double")
          <<",\"round\":"<<rounds<<",\"elapsed_seconds\":"<<seconds()<<",\"requested_theta\":"<<o.grid
          <<",\"evaluated_theta\":"<<evaluated<<",\"accepted_theta\":"<<rows.size()
-         <<",\"direct_theta\":"<<rows.size()<<",\"interpolated_theta\":0,\"theta_policy\":\"all_requested_direct\""
+         <<",\"direct_theta\":"<<rows.size()<<",\"interpolated_theta\":0,\"theta_policy\":"
+         <<quote(corrected?"direct_with_paired_angular_control":"all_requested_direct")
+         <<",\"angular_control_requested\":"<<yes(o.angleControl)
+         <<",\"angular_control_levels\":"<<(o.pairMiddle?2:o.angleControl?1:0)
+         <<",\"angular_control_rear_requested\":"<<yes(o.pairRear)
+         <<",\"angular_control_groups_requested\":"<<yes(o.angleGroups)
+         <<",\"angular_control_group_span\":"<<model.groupStep()
+         <<",\"angular_control_group_divisor\":"<<model.groupDivisor()
+         <<",\"angular_control_rows\":"<<corrected
+         <<",\"angular_control_middle_rows\":"<<correctedMiddle
+         <<",\"angular_auto_requested\":"<<yes(o.angleAuto)
+         <<",\"orientation_auto_requested\":"<<yes(o.orientationAuto)
+         <<",\"orientation_survey_seconds\":"<<surveySeconds
+         <<",\"common_azimuth_rows\":"<<commonAzimuthRows
+         <<",\"orientation_direct_only_rows\":"<<skippedFitRows
+         <<",\"facet_power_requested\":"<<yes(o.facetPower)
+         <<",\"field_blocks_requested\":"<<yes(o.fieldBlocks)
+         <<",\"phase_groups_requested\":"<<yes(o.phaseGroups)
+         <<",\"azimuth_span\":"<<o.azimuthSpan
+         <<",\"angular_auto_scout_seconds\":"<<scoutSeconds
+         <<",\"angular_auto_scout_incidents\":"<<scoutTraced
+         <<",\"angular_auto_planned_rows\":"<<autoPlanned
+         <<",\"angular_auto_direct_rows\":"<<autoDirect
+         <<",\"shared_trace_eligible\":"<<yes(o.shareTrace(model))
          <<",\"theta_grid_source\":"<<quote(o.explicitAngles.empty()?"size":"file")
          <<",\"theta_start_offset\":"<<o.firstThetaIndex()<<",\"ice_depth_hint\":"<<o.iceStart()
          <<",\"habit\":"<<quote(o.habit())<<",\"dmax_um\":"<<o.span()
@@ -231,7 +272,8 @@ struct Report {
          <<",\"incident_batches\":"<<numbers(batches)<<",\"batch_reductions\":"<<numbers(reductions)
          <<",\"estimated_depth95\":"<<std::max(paired,depthError)<<",\"phi\":"<<o.phi<<",\"phi_scope\":\"randomized conditional azimuth\""
          <<",\"selected_cutoff\":\"paired staged, final trace tau "<<o.tau<<"\",\"cutoff_budget\":0"
-         <<",\"mirror_gamma\":"<<yes(o.gamma()!=1)<<",\"rotation_beta\":"<<o.beta()<<",\"rotation_gamma\":"<<o.gamma()
+         <<",\"mirror_gamma\":"<<yes(o.orbit().vertical)<<",\"rotation_beta\":"<<o.beta()<<",\"rotation_gamma\":"<<o.gamma()
+         <<",\"gamma_sector_degrees\":"<<360./o.orbit().sectors()
          <<",\"sampling\":"<<quote(std::string(o.kind!=1?"convex mesh extended":o.b>=175.?"prism extended + cone 175-180":"prism extended")+
                                      (model.beamAzimuth()?" + beam azimuth":""))<<",\"pair_bins\":"<<o.bins
          <<",\"beam_azimuth\":"<<yes(model.beamAzimuth())
@@ -241,6 +283,7 @@ struct Report {
          <<",\"beam_azimuth_depth\":"<<(model.beamAzimuth()?std::to_string(model.guideDepth()):"null")
          <<",\"beam_azimuth_screen\":"<<(model.beamAzimuth()?str(model.guideScreen()):"null")
          <<",\"column_control\":"<<yes(model.columnControl)
+         <<",\"mesh_control\":"<<yes(model.meshControl)
          <<",\"coarse_flux\":"<<model.controlScreen()<<",\"coarse_aperture\":"<<model.controlScreen()
          <<",\"mid_flux\":"<<model.middleFlux()<<",\"mid_aperture\":"<<model.middleArea()
          <<",\"beam_azimuth_start_per_seed\":"<<(model.beamAzimuth()?std::to_string(o.guidedStart(model)):"null")

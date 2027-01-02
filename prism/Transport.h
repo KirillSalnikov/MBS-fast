@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <functional>
 #include <cstdint>
 #include <memory>
@@ -13,6 +14,41 @@ namespace mbsprism {
 using Cell = std::array<double,16>;
 using Samples = std::array<Cell,8>;
 using Counts = std::array<int,4>; // low, middle, high, paired depth test
+// Eight independent pilot shifts. The shortlist uses Q0 + (Q1-Q0).
+// Validation adds the unscreened difference Q2-Q1 at its own length.
+struct AngularPilot {
+    Samples low{}, middle{}, fine{};
+};
+// Costs of the angular probe only, in the same time units as Timing.
+// Traces are shared among detectors and charged once per incidence.
+struct ScoutClock {
+    struct Step {
+        double trace=0., field=0.;
+        long long incidents=0;
+    };
+    std::array<Step,3> level{};
+};
+inline uint32_t angularPilotSeed(int seed) {
+    // Both the production seed and the depth pilot use the low half.
+    return uint32_t(seed)^0x80000000u;
+}
+// Each corrected term uses its own direct prefix and the increment
+// of the same term at two nearby detectors in this tile. The middle
+// term is already a matched difference, never an absolute field.
+struct AngularPrefix {
+    int direct=0,logical=0,left=0,right=0;
+    double weight=0.;
+    int directMiddle=0,logicalMiddle=0;
+    // Optional third support for the paired, detector-local difference.
+    // Negative when the interval is too short or far from uniform.
+    int pivot=-1;
+    double pivotWeight=0.;
+    int pivotCount(int level,int available) const {
+        return std::min((level?logicalMiddle:logical)/2,available);
+    }
+    bool shared() const { return logical>direct; }
+    bool sharedMiddle() const { return logicalMiddle>directMiddle; }
+};
 constexpr double pi=3.1415926535897932384626433832795;
 inline double opticalDepth(double im,double D,double lambda){return (4.*pi)*im*D/lambda;}
 struct Model {
@@ -43,20 +79,38 @@ struct Model {
     // later tile contains only directions outside the guided interval.
     bool resolvedControl=false;
     bool columnControl=false;
+    // Convex files keep the original screen and analytic pair table.
+    // Only the first estimate and its shared detector proposal grow together.
+    bool meshControl=false;
     // Host-only notification. Indices count incidences across all replicas
     // within this extension. They never enter the estimator or a checkpoint.
     std::function<void(int,int,int,int,int,bool)> onIncidences{};
+    bool angleGroups=false;
+    bool angleAuto=false;
+    bool facetPower=false;
+    bool fieldBlocks=false;
+    bool phaseGroups=false;
+    // Alternate positive importance densities may be compared on the
+    // private pilot. Explicitly pinned azimuth laws must never change.
+    bool previewAzimuth=false;
+    std::vector<double> proposalAngles{};
+    bool canPreview() const {
+        return angleAuto && previewAzimuth && !cpu && mixed && phi==32 &&
+               low>=4 && extra>depth+2 && lambda>0.;
+    }
     bool mesh() const { return kind!=1; }
     double azimuthScale() const { return kind==2 ? H : mesh() ? D : std::max(H,D); }
     bool largeClearIce() const {
         return lambda>0. && azimuthScale()>=200.*lambda &&
                re>=1.30 && re<=1.33 && opticalDepth(im,D,lambda)<.1;
     }
-    // The control-depth ladder and side-incidence law are calibrated
-    // only on the built-in habits. A convex file may change the detector
-    // proposal, but retains its geometry, pair order and screening.
+    // The side-incidence law and the tighter screens are specific to
+    // built-in habits. Convex files retain their full incidence domain.
     bool largeFacetedIce() const { return kind!=0 && largeClearIce(); }
-    int guideDepth() const { return columnControl ? 14 : resolvedControl ? 6 : 4; }
+    int guideDepth() const {
+        if(meshControl)return low;
+        return columnControl ? 14 : resolvedControl ? 6 : 4;
+    }
     // Keep the analytic pairs independent of the screened depth ladder.
     int pairDepth() const { return std::min(low,mesh()?2:6); }
     double controlScreen() const {
@@ -78,6 +132,31 @@ struct Model {
         return 175.;
     }
     bool guides(double theta) const { return theta>=beamFirst() && theta<=beamLast(); }
+    // Anchor the azimuth proposal to the physical angle on the *full*
+    // nominal grid. Active sets, tile size, and depth refinements must
+    // never move the proposal assigned to one detector.
+    double groupIntervals() const { return std::ceil(16.*pi*D/lambda); }
+    int groupStep() const {
+        if(!angleGroups)return 0;
+        // Approximately 0.2 degrees, limited in units of the phase grid.
+        return 8*int(std::max(2.,std::min(6.,std::round(groupIntervals()/7200.))));
+    }
+    int groupDivisor() const {
+        if(!angleGroups)return 1;
+        // Nearest dyadic number of intervals in 0.1 degrees. Keep one
+        // extra octave of direct data when rounding a span upwards.
+        const double intervals=std::max(1.,groupIntervals()/1800.);
+        return 1<<int(std::clamp(std::round(std::log2(intervals)),3.,5.));
+    }
+    double groupIndex(double theta) const {
+        return std::floor(std::round(theta*groupIntervals()/180.)/(groupStep()+1));
+    }
+    double groupAzimuthCenter(double theta) const {
+        if(!angleGroups || !guides(theta))return theta;
+        const int stride=groupStep();
+        const double center=groupIndex(theta)*(stride+1)+stride/2;
+        return std::clamp(180.*center/groupIntervals(),beamFirst(),beamLast());
+    }
     // The azimuth law must not depend on the pilot outcome or on other
     // angles remaining in the current block.
     bool apertureGuide() const {
@@ -131,12 +210,21 @@ struct Timing {
     long long poleTiles=0;
     long long frontReuse=0,frontRetries=0;
     long long indexedGuides=0,splitFields=0;
+    long long arcNodes=0,arcTargets=0;
+    long long windowNodes=0,windowTargets=0;
+    long long pivotNodes=0,pivotTargets=0;
+    long long phaseBase=0,phaseEvaluated=0,phaseGroups=0;
 };
 class Transport {
   public:
     virtual ~Transport() = default;
     virtual void fill(const std::vector<Counts>& target)=0;
-    virtual Row read(int i)const=0;
+    virtual Row read(int i,const AngularPrefix* spec=nullptr)const=0;
+    // Frozen once any production direction has been integrated. Only the
+    // importance distribution changes, never the detector coordinate.
+    virtual void proposals(const std::vector<double>& centers)=0;
+    virtual std::vector<AngularPilot> scout(int n,const std::vector<uint8_t>& active,int fine=0,
+                                            ScoutClock* cost=nullptr)=0;
     virtual void fillPilot(int count,bool audit)=0;
     virtual void fillPilot(const std::vector<int>& counts,bool audit)=0;
     virtual Row readPilot(int i,bool audit)const=0;

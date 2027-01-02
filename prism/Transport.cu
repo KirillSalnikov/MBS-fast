@@ -1,5 +1,6 @@
 #include "PatchTransfer.h"
 #include "BatchPlan.h"
+#include "AzimuthOrbit.h"
 // Compile this TU twice. Isolate all FEM types (including the CUDA kernels)
 // and the inline mesh factory, whose layout depends on Mask::limit.
 #ifdef MBS_WIDE_PATCH
@@ -16,6 +17,31 @@ namespace eik {
 struct MbsAccess {
     static const std::vector<Record>& rows(const Integrator& a) { return a.rows; }
     static std::vector<Record>& rows(Integrator& a) { return a.rows; }
+    // Use the same incidence distribution and analytical pair tables.
+    // Only the randomization and the prefix store are private to the pilot.
+    // Restore both before a patch retry can snapshot this integrator.
+    class PilotScope {
+        Integrator& a;
+        std::vector<Record> keep;
+        Lattice original;
+      public:
+        explicit PilotScope(Integrator& v):a(v),keep(v.rows.size()),original(v.lattice){
+            const auto& c=a.c;
+            const auto seed=mbsprism::angularPilotSeed(c.seed);
+            Lattice pilot(seed,2./(a.kH*sqrt(1.+c.diameter*c.diameter)),c.azimuths,
+                          c.focus,c.mbsLattice,c.extendedLattice,c.domain,c.owen);
+            a.lattice.seedOffset=seed;
+            for(int k=0;k<shifts;++k)for(int j=0;j<3;++j)
+                a.lattice.offset[k][j]=pilot.offset[k][j];
+            keep.swap(a.rows);
+        }
+        ~PilotScope(){
+            keep.swap(a.rows);
+            a.lattice=std::move(original);
+        }
+        PilotScope(const PilotScope&)=delete;
+        PilotScope& operator=(const PilotScope&)=delete;
+    };
     static void enableBatches(Integrator& a) { a.adaptiveBatches=true; }
     static void enableColumnPackets(Integrator& a) { a.deepPacketLimit=mbsprism::columnPacketLimit; }
     static void setPlateLimits(Integrator& a,int id,const mbsprism::PlateLimits& counts){
@@ -55,6 +81,9 @@ struct MbsAccess {
     static double variation(const Integrator& a, int i, int level, const Precision& e) {
         return a.variation(a.rows.at(i),level,e);
     }
+    static double termVariation(const Integrator& a,const Replicas& z,const Precision& e){
+        return a.variationTerm(z,e);
+    }
 };
 }
 namespace mbsprism {
@@ -64,10 +93,24 @@ std::string number(double v) {
     s<<std::setprecision(17)<<v;
     return s.str();
 }
+bool checkProposals(bool allowed,const std::vector<double>& theta,const std::vector<double>& centers){
+    if(!centers.empty() && centers.size()!=theta.size())
+        throw std::invalid_argument("missing angular proposal");
+    bool any=false;
+    for(size_t i=0;i<centers.size();++i){
+        const double center=centers[i];
+        if(center==-1.)continue; // Preserve this detector's default law.
+        if(!allowed || !(center>0. && center<180.) || theta[i]==0. || theta[i]==180.)
+            throw std::invalid_argument("invalid proposal angle");
+        any=true;
+    }
+    return any;
+}
 eik::Config configure(const Model& m, const std::vector<double>& theta) {
     if (!(m.im>=0. && m.im<=.0005)) throw std::invalid_argument("unsupported extinction index");
     if (m.extra<=m.depth || m.extra>512 || m.middle>m.depth || m.low>m.middle || m.low<1 ||
-        theta.empty() || theta.size()>2048) throw std::invalid_argument("invalid depth ladder or tile");
+        theta.empty() || theta.size()>(m.meshControl||m.angleAuto?8192u:2048u))
+        throw std::invalid_argument("invalid depth ladder or tile");
     eik::Mesh mesh=icePanels(m);
     const bool guide=m.beamAzimuth(theta);
     std::vector<std::string> flags{"mbs_prism_fem","--backend",m.cpu?"cpu":"cuda"};
@@ -89,6 +132,7 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     std::vector<char*> argv;
     for (auto& f: flags) argv.push_back(f.data());
     eik::Config c(int(flags.size()),argv.data(),m.mesh()?&mesh:nullptr);
+    AzimuthOrbit::forKind(m.kind).check(c.domain);
     // Keep the prism distribution for the other angles and for the poles.
     // Beam-selected azimuths change neither the incidence rule nor the
     // analytic pair table.
@@ -103,6 +147,7 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     // both terms of its control variate.
     if(m.im>0. || m.mesh() || m.extra>m.depth+2)c.tirCycles=0;
     c.theta=theta;
+    c.mbsFacetPower=m.facetPower;
     if(theta.back()>=m.sideStart()){
         if(!c.domain.mirror || std::abs(c.domain.gammaRange-pi/6.)>1.e-12 ||
            c.domain.cosineRange!=(m.kind==2?2.:1.) || c.planeFocus || c.prismFocus || c.coneFocus)
@@ -111,14 +156,24 @@ eik::Config configure(const Model& m, const std::vector<double>& theta) {
     }
     c.beamDepth=m.guideDepth();
     c.beamScreen=m.guideScreen();
-    c.beamFirst=m.beamFirst();
+    c.beamFirst=guide?m.beamFirst():181.;
     c.beamLast=m.beamLast();
+    if(!m.proposalAngles.empty()){
+        if(m.proposalAngles.size()!=theta.size() || m.angleGroups)
+            throw std::invalid_argument("invalid angular proposal list");
+        c.beamCenters=m.proposalAngles;
+        if(checkProposals(m.canPreview(),theta,c.beamCenters))c.beamFocus=true;
+    }else if(m.angleGroups && guide){
+        c.beamCenters.reserve(theta.size());
+        for(double angle:theta)c.beamCenters.push_back(m.guides(angle)?m.groupAzimuthCenter(angle):-1.);
+    }
     c.restore=true;
     c.minRestored=128;
     return c;
 }
 class Engine final : public Transport {
     eik::Config c;
+    const bool nativeGuide,allowGuide;
     eik::Shape shape;
     eik::Device d;
     eik::Buffer<eik::Shape> body;
@@ -195,7 +250,8 @@ class Engine final : public Transport {
     }
   public:
     Engine(const Model& m,const std::vector<double>& x):
-        c(configure(m,x)),shape(c.n,c.diameter,c.mu,c.wholeCaps),d(c.cpu),body(d,1),
+        c(configure(m,x)),nativeGuide(m.beamAzimuth(x)),allowGuide(m.canPreview()),
+        shape(c.n,c.diameter,c.mu,c.wholeCaps),d(c.cpu),body(d,1),
         rims(d,c.mesh.rims.size()),panels(d,c.mesh.panels.size()) {
         if(m.mesh()){
             panels.set(c.mesh.panels.data());
@@ -223,6 +279,21 @@ class Engine final : public Transport {
         d.fronts.enabled=!d.cpu && d.reflectionWindow>1 && m.predictFronts;
         d.parallelPole=!d.cpu && m.extra>m.depth+2 && m.parallelPole;
         d.batchGuides=!d.cpu && m.mixed && m.extra>m.depth+2 && m.batchGuides;
+        d.usePhaseGroups=m.phaseGroups;
+        if(m.fieldBlocks && c.projected && ((d.cpu && !c.prismFocus) ||
+                                            (!d.cpu && m.mixed && c.azimuths==32))){
+            // Every convex exit aperture is contained in the original face.
+            // Orthogonal projection of a shadow cannot enlarge this radius.
+            for(int i=0;i<shape.count;++i){
+                const auto& f=m.mesh()?c.mesh.panels.at(i):shape.facet(i);
+                eik::Mask mask;mask.fullFace(f,c.mesh.rims.data());
+                for(int j=0;j<mask.n;++j){
+                    const auto v=mask.v[j];
+                    d.arcRadius=std::max(d.arcRadius,std::sqrt(eik::norm2(f.point(v.x,v.y))));
+                }
+            }
+            d.arcRadius*=1.+1.e-9;
+        }
         integrator.reset(new eik::Integrator(c,d,shape,body.p,stats,times,c.cpu?1:128));
         eik::MbsAccess::monitor(*integrator,m);
         // The lattice applies this only to the 180-degree proposal.
@@ -312,12 +383,29 @@ class Engine final : public Transport {
         d.fronts.retries=state.timing.frontRetries;
         d.indexedGuides=state.timing.indexedGuides;
         d.splitFields=state.timing.splitFields;
+        d.arcNodes=state.timing.arcNodes;
+        d.arcTargets=state.timing.arcTargets;
+        d.windowNodes=state.timing.windowNodes;
+        d.windowTargets=state.timing.windowTargets;
+        d.pivotNodes=state.timing.pivotNodes;
+        d.pivotTargets=state.timing.pivotTargets;
+        d.phaseBase=state.timing.phaseBase;
+        d.phaseEvaluated=state.timing.phaseEvaluated;
+        d.phaseGroups=state.timing.phaseGroups;
         previousPeak=state.timing.peak;
         widenedAt=state.order;
         recovering=widenedAt>=0;
         stats.remaining=state.remaining;
     }
 #endif
+    void proposals(const std::vector<double>& centers)override{
+        const bool any=checkProposals(allowGuide,c.theta,centers);
+        for(const auto& row:eik::MbsAccess::rows(*integrator))
+            for(int i=0;i<4;++i)
+                if(row.count(i))throw std::logic_error("cannot change proposal after sampling");
+        c.beamCenters=centers;
+        c.beamFocus=nativeGuide || any;
+    }
     void fill(const std::vector<Counts>& goals)override {
         if(goals.size()!=c.theta.size())throw std::invalid_argument("missing row targets");
         std::vector<eik::Counts> t;
@@ -333,6 +421,40 @@ class Engine final : public Transport {
         recovering=false;
         for(int i=0;i<2;++i)eik::MbsAccess::fill(*integrator,i,t);
         high(t,true);
+    }
+    std::vector<AngularPilot> scout(int n,const std::vector<uint8_t>& active,int fine,
+                                    ScoutClock* cost)override{
+        if(active.size()!=c.theta.size() || n<128 || n>c.maxSamples || !eik::powerOfTwo(n) ||
+           (fine && (fine<128 || fine>n || !eik::powerOfTwo(fine))))
+            throw std::invalid_argument("invalid angular scout");
+        eik::MbsAccess::PilotScope scope(*integrator);
+        std::vector<eik::Counts> t;
+        t.reserve(active.size());
+        for(bool on:active){
+            const int count=on?n:0;
+            const int last=on && fine?fine:count;
+            t.push_back({count,last,count,last});
+        }
+        if(cost)*cost={};
+        for(int i=0;i<(fine?3:2);++i){
+            const auto start=times;
+            const auto before=integrator->traced;
+            eik::MbsAccess::fill(*integrator,i,t);
+            if(cost)cost->level[i]={times.transport-start.transport+times.prepare-start.prepare,
+                                     times.diffraction-start.diffraction,integrator->traced-before};
+        }
+        const auto& rows=eik::MbsAccess::rows(*integrator);
+        std::vector<AngularPilot> out(rows.size());
+        for(size_t i=0;i<rows.size();++i)if(active[i]){
+            const auto a=rows[i].term(0,n),b=rows[i].term(1,n);
+            const auto unscreened=fine?rows[i].term(2,fine):eik::Replicas{};
+            for(int k=0;k<8;++k)for(int j=0;j<16;++j){
+                out[i].low[k][j]=a[k].m[j];
+                out[i].middle[k][j]=b[k].m[j];
+                out[i].fine[k][j]=unscreened[k].m[j];
+            }
+        }
+        return out;
     }
     // With equal prefix lengths all cheap levels telescope out. No
     // screened fields are needed to measure the two unscreened means.
@@ -376,13 +498,68 @@ class Engine final : public Transport {
         }
         return out;
     }
-    Row read(int i)const override {
-        const auto& r=eik::MbsAccess::rows(*integrator).at(i);
+    Row read(int i,const AngularPrefix* spec)const override {
+        const auto& rows=eik::MbsAccess::rows(*integrator);
+        const auto& r=rows.at(i);
         Row out;
-        eik::Replicas a{};
+        eik::Replicas a{},adjusted[2]{};
+        const int low=r.count(0),mid=r.count(1);
+        const bool both=spec && (spec->directMiddle || spec->logicalMiddle);
+        const int direct[]={spec?spec->direct:low,both?spec->directMiddle:mid};
+        const int logical[]={spec?spec->logical:low,both?spec->logicalMiddle:mid};
+        if(spec){
+            if(direct[1]<r.count(2) || direct[0]<direct[1] || logical[0]<logical[1])
+                throw std::logic_error("unpaired angular correction");
+            for(int j=0;j<2;++j)
+                if(logical[j]<direct[j] || logical[j]>c.maxSamples || direct[j]>r.count(j) ||
+                   !eik::powerOfTwo(direct[j]) || !eik::powerOfTwo(logical[j]))
+                    throw std::logic_error("inconsistent angular prefixes");
+        }
         for(int l=0;l<4;++l) {
             out.counts[l]=r.count(l);
-            const auto term=r.term(l);
+            const bool panel=spec && l<2;
+            auto term=r.term(l,panel?direct[l]:0);
+            if(panel){
+                out.counts[l]=logical[l];
+                if(logical[l]>direct[l]){
+                    if(!(spec->left<i && i<spec->right && spec->weight>0. && spec->weight<1.))
+                        throw std::logic_error("invalid angular control indices");
+                    // term(1,n) subtracts the matching low prefix at n.
+                    // Subtract before mixing detectors, within each shift.
+                    const auto& left=rows.at(spec->left);
+                    const auto& right=rows.at(spec->right);
+                    const auto al=left.term(l,logical[l]),ar=right.term(l,logical[l]);
+                    const auto bl=left.term(l,direct[l]),br=right.term(l,direct[l]);
+                    for(int k=0;k<8;++k)
+                        for(int j=0;j<16;++j)
+                            term[k].m[j]+=(1.-spec->weight)*(al[k].m[j]-bl[k].m[j])+
+                                         spec->weight*(ar[k].m[j]-br[k].m[j]);
+                    // Correct the curvature of this zero-mean increment.
+                    // The middle detector has only half the long prefix.
+                    // Both endpoints must use exactly its two lengths.
+                    // This is applied to individual shifts and terms, not
+                    // to the final matrix, uncertainties, or ratios.
+                    if(spec->pivot>=0 && spec->pivot!=i){
+                        const double h=spec->pivotWeight, t=spec->weight;
+                        if(!(spec->left<spec->pivot && spec->pivot<spec->right &&
+                             h>=.325 && h<=.675))
+                            throw std::logic_error("invalid angular midpoint");
+                        const auto& center=rows.at(spec->pivot);
+                        const int count=spec->pivotCount(l,center.count(l));
+                        if(count>direct[l]){
+                            const auto ac=center.term(l,count),bc=center.term(l,direct[l]);
+                            const auto cl=left.term(l,count),cr=right.term(l,count);
+                            const double f=t*(1.-t)/(h*(1.-h));
+                            for(int k=0;k<8;++k)
+                                for(int j=0;j<16;++j)
+                                    term[k].m[j]+=f*((ac[k].m[j]-bc[k].m[j])-
+                                                 (1.-h)*(cl[k].m[j]-bl[k].m[j])-
+                                                     h*(cr[k].m[j]-br[k].m[j]));
+                        }
+                    }
+                }
+                adjusted[l]=term;
+            }
             for (int k=0;k<8;++k)
                 for(int j=0;j<16;++j) {
                     a[k].m[j]+=term[k].m[j];
@@ -391,7 +568,10 @@ class Engine final : public Transport {
                 }
         }
         auto e=eik::estimate(a);
-        for(int j=0;j<4;++j)out.variation[j]=eik::MbsAccess::variation(*integrator,i,j,e);
+        for(int j=0;j<4;++j)
+            out.variation[j]=spec && j<2 ?
+                eik::MbsAccess::termVariation(*integrator,adjusted[j],e) :
+                eik::MbsAccess::variation(*integrator,i,j,e);
         return out;
     }
     Timing timing()const override {
@@ -407,6 +587,15 @@ class Engine final : public Transport {
         result.frontRetries=d.fronts.retries;
         result.indexedGuides=d.indexedGuides;
         result.splitFields=d.splitFields;
+        result.arcNodes=d.arcNodes;
+        result.arcTargets=d.arcTargets;
+        result.windowNodes=d.windowNodes;
+        result.windowTargets=d.windowTargets;
+        result.pivotNodes=d.pivotNodes;
+        result.pivotTargets=d.pivotTargets;
+        result.phaseBase=d.phaseBase;
+        result.phaseEvaluated=d.phaseEvaluated;
+        result.phaseGroups=d.phaseGroups;
         return result;
     }
     void save(const std::string& p,double elapsed)override {
@@ -451,10 +640,20 @@ class Adaptive final : public Transport {
     }
   public:
     Adaptive(const Model& m,const std::vector<double>& x):model(m),angles(x),compact(new Engine(m,x)){}
+    void proposals(const std::vector<double>& centers)override{
+        current().proposals(centers);
+        model.proposalAngles=centers;
+    }
     void fill(const std::vector<Counts>& t)override{advance([&]{current().fill(t);});}
+    std::vector<AngularPilot> scout(int n,const std::vector<uint8_t>& active,int fine,
+                                    ScoutClock* cost)override{
+        std::vector<AngularPilot> out;
+        advance([&]{out=current().scout(n,active,fine,cost);});
+        return out;
+    }
     void fillPilot(int n,bool a)override{advance([&]{current().fillPilot(n,a);});}
     void fillPilot(const std::vector<int>& n,bool a)override{advance([&]{current().fillPilot(n,a);});}
-    Row read(int i)const override{return current().read(i);}
+    Row read(int i,const AngularPrefix* spec)const override{return current().read(i,spec);}
     Row readPilot(int i,bool a)const override{return current().readPilot(i,a);}
     Timing timing()const override{return current().timing();}
     void save(const std::string& p,double elapsed)override{current().save(p,elapsed);}

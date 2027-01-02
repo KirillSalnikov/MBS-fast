@@ -1,4 +1,5 @@
 #include "Control.h"
+#include "AngularControl.h"
 #include "BatchPlan.h"
 #include <iostream>
 using namespace mbsprism;
@@ -37,18 +38,29 @@ static void extendedPilot(){
             o.kind=shape;
             auto m=o.model(40);
             check(m.beamAzimuth() && o.model(40,true).beamAzimuth(),"mixed mesh pilot proposal");
+            check(o.shareTrace(m)==(shape!=0) && !o.shareTrace(o.model(64)),
+                  "unverified deep shared trace plan");
             check(o.firstSample(m,90.)==shortPrefix,"mesh sample floor changed");
             check(!m.beamAzimuth({0.,15.,175.1,180.}) && m.beamAzimuth({0.,90.,180.}),
                   "mesh angular eligibility");
             check(m.guides(m.beamFirst()) && m.guides(m.beamLast()) &&
                   !m.guides(m.beamFirst()-.01) && !m.guides(m.beamLast()+.01),"guide boundary");
             auto u=m;u.cpu=true;check(!u.beamAzimuth(),"CPU beam proposal");
+            check(!o.shareTrace(u),"CPU shared trace");
             u=m;u.mixed=false;check(!u.beamAzimuth(),"double beam proposal");
             u=m;u.phi=16;check(!u.beamAzimuth(),"non-warp detector packet");
             u=m;u.extra=u.depth+2;check(!u.beamAzimuth(),"local quadrature changed");
             u=m;u.H=u.D=79.*u.lambda;check(!u.beamAzimuth(),"small particle proposal");
             o.uniformAzimuth=true;check(!o.model(40).beamAzimuth(),"uniform override ignored");
             o.uniformAzimuth=false;
+        }
+        {
+            auto prism=o;
+            prism.kind=1;prism.H=398.1;prism.D=138.9;
+            check(prism.shareTrace(prism.model(26)) && !prism.shareTrace(prism.model(96)),
+                  "column trace policy");
+            std::swap(prism.H,prism.D);
+            check(!prism.shareTrace(prism.model(26)),"unexpected plate barrier");
         }
         {
             auto file=o;
@@ -61,6 +73,408 @@ static void extendedPilot(){
                   m.guideDepth()==4 && m.controlScreen()==8.e-4 &&
                   m.sideStart()>180. && file.firstSample(m,12.)==shortPrefix,
                   "convex file inherited the built-in mesh law");
+            auto large=file;
+            large.D=256.*large.lambda;
+            const auto guided=large.model(26),trial=large.model(26,true);
+            {
+                auto paired=large;
+                paired.angleControl=true;
+                check(paired.firstSample(guided,6.)==shortPrefix,"single-level prefix changed");
+                paired.pairMiddle=true;
+                for(double theta:{6.,6.32050,90.,172.})
+                    check(paired.firstSample(guided,theta)==Counts{2048,128,128,128},
+                          "guided mesh row accepted before the angular minimum");
+                for(double theta:{0.,5.999,172.001,180.})
+                    check(paired.firstSample(guided,theta)==shortPrefix,
+                          "uniform prefix changed");
+                check(paired.firstSample(m,12.)==shortPrefix,"small convex prefix changed");
+                paired.orientationAuto=paired.angleAuto=true;
+                check(paired.firstSample(guided,34.04681)==Counts{4096,128,128,128} &&
+                      paired.firstSample(guided,5.999)==shortPrefix &&
+                      paired.firstSample(m,34.)==shortPrefix,"adaptive proposal prefix");
+                paired.cap=2048;
+                check(paired.firstSample(guided,34.)==Counts{2048,128,128,128},
+                      "adaptive proposal exceeded the sample cap");
+            }
+            auto mesh=guided;
+            mesh.cap=65536;
+            std::vector<double> dense{0.,5.999};
+            for(int i=0;i<17;++i)dense.push_back(6.+.01*i);
+            for(int i=0;i<18;++i)dense.push_back(171.84+.01*i);
+            dense.push_back(180.);
+            AngularControl panel(true,mesh,dense);
+            check(!AngularControl(false,mesh,dense).enabled() &&
+                  !AngularControl(true,m,dense).enabled() &&
+                  !AngularControl(true,mesh,{0.,5.,90.,180.}).enabled() &&
+                  panel.enabled(),"angular controls applied outside dense guided files");
+            {
+                const Counts start{4096,256,128,128},next{8192,512,256,256};
+                std::vector<Row> rows(dense.size());
+                for(auto& row:rows)row.counts=start;
+                std::vector<Counts> proposals(dense.size(),start);
+                proposals[9]=proposals[11]=next;
+                auto goals=proposals;
+                // Include an interior *anchor*, keeping the order and depth
+                // decisions local. Disabled controls never reschedule it.
+                check(!AngularControl(false,mesh,dense).includeIsolated(rows,proposals,goals) &&
+                      goals==proposals,"disabled angular control joined an interval");
+                check(panel.includeIsolated(rows,proposals,goals)==1 &&
+                      goals[10]==Counts{8192,512,128,128} &&
+                      goals[9]==next && goals[11]==next,"isolated anchor omitted");
+                goals=proposals;
+                goals[11]=start;
+                check(!panel.includeIsolated(rows,proposals,goals),"borrowed a deferred neighbor");
+                goals=proposals;
+                proposals[10]=next;
+                check(!panel.includeIsolated(rows,proposals,goals),"changed a deferred correction");
+                proposals[10]=start;
+                rows[10].counts[0]=2048;
+                goals[10]=proposals[10]=rows[10].counts;
+                check(!panel.includeIsolated(rows,proposals,goals),"joined a short pilot");
+                rows[10].counts=start;
+                for(int index:{2,18,19,35}){
+                    proposals.assign(rows.size(),start);
+                    proposals[index-1]=proposals[index+1]=next;
+                    goals=proposals;
+                    check(!panel.includeIsolated(rows,proposals,goals),"crossed a gap or guide boundary");
+                }
+                proposals.assign(rows.size(),start);
+                proposals[4]=proposals[7]=next;
+                goals=proposals;
+                check(!panel.includeIsolated(rows,proposals,goals),"cascaded across two settled rows");
+                proposals[7]=start;
+                proposals[4]=proposals[6]=Counts{8192,256,256,128};
+                goals=proposals;
+                check(panel.includeIsolated(rows,proposals,goals)==1 &&
+                      goals[5]==Counts{8192,256,128,128},"low prefix forced a higher correction");
+                proposals[4]=proposals[6]=Counts{4096,512,128,128};
+                goals=proposals;
+                check(panel.includeIsolated(rows,proposals,goals)==1 &&
+                      goals[5]==Counts{4096,512,128,128},"middle interval failed to join");
+                proposals[4]=proposals[6]=Counts{mesh.cap,256,128,128};
+                goals=proposals;
+                check(!panel.includeIsolated(rows,proposals,goals),"forced a cap fallback");
+                goals.pop_back();
+                bool invalid=false;
+                try{panel.includeIsolated(rows,proposals,goals);}catch(const std::runtime_error&){invalid=true;}
+                check(invalid,"accepted a short neighbor plan");
+            }
+            std::vector<Counts> expected(dense.size(),shortPrefix);
+            check(panel.targets(expected)==expected,"unexpected short angular reduction");
+            expected[3][0]=32768;
+            auto raw=panel.targets(expected);
+            const auto* stencil=panel.spec(3);
+            check(stencil && stencil->shared() && stencil->left==2 && stencil->right==10 &&
+                  std::abs(stencil->weight-.125)<1.e-12 && raw[2][0]==32768 &&
+                  raw[10][0]==32768 && raw[3][0]==4096 &&
+                  raw[1]==shortPrefix && raw[19]==shortPrefix &&
+                  !panel.spec(2)->shared(),"angular prefix did not respect grid boundaries");
+            expected[3][1]=16384;
+            check(panel.targets(expected)[3][0]==16384,"unpaired middle correction");
+            expected[3][0]=mesh.cap;
+            raw=panel.targets(expected);
+            check(raw[3][0]==mesh.cap && raw[2][0]==32768 && raw[10][0]==32768 &&
+                  !panel.spec(3)->shared(),"sample cap did not restore the direct estimator");
+            bool rejected=false;
+            expected[3][0]=32768;
+            try{panel.targets(expected);}catch(const std::runtime_error&){rejected=true;}
+            check(rejected,"decreasing logical control prefix");
+            {
+                std::vector<double> x;
+                for(int i=0;i<33;++i)x.push_back(90.+.01*i);
+                AngularControl dual(true,mesh,x,true);
+                check(dual.enabled(),"missing dual control");
+                std::vector<Counts> k(x.size(),shortPrefix);
+                k[1]={32768,8192,128,128};
+                k[17]={32768,16384,8192,256};
+                auto got=dual.targets(k);
+                check(got[1]==Counts{2048,2048,128,128} &&
+                      got[17]==Counts{8192,8192,8192,256} &&
+                      got[0]==Counts{32768,8192,128,128} &&
+                      got[16]==Counts{32768,16384,128,128} &&
+                      got[32]==got[16] && dual.spec(1)->sharedMiddle() &&
+                      dual.spec(16)->logicalMiddle==128 &&
+                      dual.evaluated(16,0,1)==16384,"missing paired angular terms");
+                k[1][0]=mesh.cap;
+                got=dual.targets(k);
+                check(!dual.spec(1)->sharedMiddle() && got[1]==k[1] &&
+                      got[0][1]==8192,"sample cap dropped an existing anchor");
+                k[17][1]=8192;
+                bool refused=false;
+                try{dual.targets(k);}catch(const std::runtime_error&){refused=true;}
+                check(refused,"decreasing middle prefix accepted");
+            }
+            {
+                std::vector<double> x;
+                for(int i=0;i<33;++i)x.push_back(90.+.01*i);
+                AngularControl dual(true,mesh,x,true);
+                std::vector<Counts> k(x.size(),shortPrefix);
+                k[1]={32768,8192,128,128};
+                k[2]={8192,512,128,128};
+                k[17]={16384,1024,128,128};
+                k[18]={8192,512,128,128};
+                auto got=dual.targets(k);
+                check(dual.reuseAvailable()==5 && !dual.reuseAvailable(),
+                      "reusing the same anchors twice");
+                check(dual.spec(16)->logical==32768 && dual.spec(16)->direct==32768 &&
+                      dual.spec(16)->directMiddle==8192 && !dual.spec(16)->sharedMiddle() &&
+                      dual.spec(32)->direct==16384 && dual.spec(32)->directMiddle==1024,
+                      "leaving a short estimate at a fully traced support");
+                check(dual.spec(2)->logical==32768 && dual.spec(2)->direct==2048 &&
+                      dual.spec(2)->logicalMiddle==2048 && dual.spec(2)->directMiddle==512 &&
+                      dual.spec(18)->logical==16384 && dual.spec(18)->logicalMiddle==1024,
+                      "missing, unbalanced or too short angular supports");
+                check(dual.spec(3)->logical==1024 && dual.spec(3)->logicalMiddle==128 &&
+                      dual.spec(3)->direct==1024 && dual.spec(3)->directMiddle==128,
+                      "reused a short immature prefix");
+                for(size_t i=0;i<k.size();++i){
+                    k[i][0]=dual.spec(i)->logical;
+                    k[i][1]=dual.spec(i)->logicalMiddle;
+                }
+                check(got==dual.targets(k),"reuse added physical work");
+                k[2][0]=mesh.cap;
+                got=dual.targets(k);
+                dual.reuseAvailable();
+                check(!dual.spec(2)->shared() && !dual.spec(2)->sharedMiddle() &&
+                      dual.spec(2)->direct==mesh.cap && got[2]==k[2],
+                      "reuse changed the direct cap fallback");
+                AngularControl single(true,mesh,x);
+                single.targets(k);
+                check(!single.reuseAvailable() && !AngularControl(false,mesh,x,true).reuseAvailable(),
+                      "changed an unpaired estimator");
+            }
+            {
+                std::vector<double> x;
+                for(int i=0;i<33;++i)x.push_back(90.+.01*i);
+                std::vector<Row> rows(x.size());
+                const Counts start{32768,4096,128,128};
+                for(auto& row:rows)row.counts=start;
+                auto plans=std::vector<Counts>(x.size(),start);
+                AngularControl dual(true,mesh,x,true);
+                dual.targets(plans);
+                plans[5][0]=plans[6][0]=mesh.cap;
+                check(!dual.refineLocal(rows,plans) && plans[5][0]==mesh.cap,
+                      "interrupted a common long trace");
+                plans[5]=plans[6]=start;
+                plans[0][0]=mesh.cap;
+                check(!dual.refineLocal(rows,plans),"shortened a direct anchor");
+                plans[0]=start;
+                plans[6]={mesh.cap,mesh.cap,256,256};
+                check(!dual.refineLocal(rows,plans),"postponed a required middle prefix");
+                plans[6]={mesh.cap,8192,256,256};
+                check(!AngularControl(false,mesh,x,true).refineLocal(rows,plans) &&
+                      !AngularControl(true,mesh,x,false).refineLocal(rows,plans),
+                      "changed an unpaired schedule");
+                check(dual.refineLocal(rows,plans)==1 && plans[6]==Counts{32768,8192,256,256},
+                      "missing direct refinement or dropped corrections");
+                auto got=dual.targets(plans);
+                check(got[6]==Counts{4096,2048,256,256} && got[0][0]==32768 &&
+                      got[16][0]==32768 && dual.spec(6)->logical==32768,
+                      "extra long anchor prefix in a local refinement");
+                rows[6].counts=plans[6];
+                plans[6][0]=mesh.cap;
+                check(!dual.refineLocal(rows,plans) && dual.targets(plans)[6]==plans[6] &&
+                      !dual.spec(6)->shared(),"repeated a local trial at fixed length");
+                AngularControl ready(true,mesh,x,true);
+                plans[6]=start;
+                rows[6].counts=start;
+                rows[0].counts[0]=plans[0][0]=mesh.cap;
+                rows[16].counts[0]=plans[16][0]=mesh.cap;
+                ready.targets(plans);
+                plans[6][0]=mesh.cap;
+                check(!ready.refineLocal(rows,plans),"ignored available anchor prefixes");
+            }
+            {
+                // Long, isolated rear detector from the 223.9 um replay.
+                // A second direct doubling must preserve all requested
+                // corrections and leave the long support counts unchanged.
+                auto tail=guided;
+                tail.D=223.9;tail.lambda=.4;tail.cap=16777216;
+                std::vector<double> x;
+                for(int i=0;i<129;++i)x.push_back((27207+i)*180./28137.);
+                AngularControl dual(true,tail,x,true,true);
+                std::vector<Row> rows(x.size());
+                const int N=2097152;
+                std::vector<Counts> k(x.size(),Counts{N,32768,128,128});
+                for(size_t i=0;i<k.size();++i)rows[i].counts=k[i];
+                dual.targets(k);
+                check(dual.spec(10)->direct==65536,"wrong rear replay geometry");
+                k[10][0]=2*N;
+                bool again=true;
+                check(dual.refineLocal(rows,k,&again)==1 && !again && k[10][0]==N,
+                      "first attempt not scheduled");
+                dual.targets(k);
+                check(dual.spec(10)->direct==131072,"first attempt not executed");
+                k[10]=k[11]=Counts{2*N,65536,256,256};
+                check(!dual.refineLocal(rows,k,&again) && !again && k[10][0]==2*N,
+                      "second attempt postponed a shared prefix");
+                k[11]=rows[11].counts;
+                check(dual.refineLocal(rows,k,&again)==1 && again &&
+                      k[10]==Counts{N,65536,256,256},"dropped a requested correction");
+                const auto& targets=dual.targets(k);
+                check(targets[10]==Counts{262144,8192,256,256} &&
+                      targets[0][0]==N && targets[16][0]==N,
+                      "second refinement increased its anchors");
+                rows[10].counts=k[10];
+                k[10][0]=2*N;
+                check(!dual.refineLocal(rows,k,&again) && !again && k[10][0]==2*N,
+                      "unbounded local retry");
+                dual.targets(k);
+                check(dual.spec(10)->logical==2*N,"lost normal prefix growth");
+            }
+            {
+                // The two azimuth proposals can share the incidence trace,
+                // but an interpolant must not cross the law or the pole.
+                auto fixed=mesh;
+                fixed.cap=131072;
+                std::vector<double> x;
+                for(int i=-32;i<=33;++i)x.push_back(172.+.01*i);
+                for(int i=-33;i<=0;++i)x.push_back(180.+.01*i);
+                AngularControl mainOnly(true,fixed,x,true);
+                AngularControl both(true,fixed,x,true,true);
+                std::vector<Counts> k(x.size(),{65536,8192,128,128});
+                const auto a=mainOnly.targets(k),b=both.targets(k);
+                check(a[31]==Counts{4096,2048,128,128} && a[31]==b[31] &&
+                      both.spec(31)->right==32 && b[32]==k[32] &&
+                      b[33]==k[33] && a[34]==k[34] &&
+                      b[34]==Counts{2048,1024,128,128} &&
+                      both.spec(34)->left==33 && both.spec(34)->right==49 &&
+                      b[65]==k[65] && b[66]==k[66] &&
+                      b[97]==Counts{8192,4096,128,128} && b[98]==k[98] &&
+                      both.spec(97)->left==94 &&
+                      both.spec(97)->right==98 && b[99]==k[99] &&
+                      !both.spec(99)->shared(),"uniform rear segment crossed a law, a gap or the pole");
+                k[35]={65536,16384,4096,128};
+                k[36][0]=fixed.cap;
+                const auto& c=both.targets(k);
+                check(c[35]==Counts{4096,4096,4096,128} &&
+                      c[36]==k[36] && !both.spec(36)->sharedMiddle() &&
+                      c[33][1]==16384 && c[49][1]==16384,
+                      "uniform control lost a matching prefix");
+                check(!AngularControl(true,fixed,{172.,173.,179.99,180.},true,true).enabled(),
+                      "short uniform interval accepted");
+                std::vector<double> flank;
+                for(int j=0;j<=32;++j)flank.push_back(177.+.005*j);
+                AngularControl medium(true,fixed,flank,true,true);
+                auto lo=medium.targets(std::vector<Counts>(flank.size(),k.front()));
+                check(lo[1]==Counts{4096,2048,128,128} && medium.spec(1)->right==8,
+                      "intermediate rear support spacing");
+                auto larger=fixed;
+                larger.D*=2.;
+                AngularControl distant(true,larger,flank,true,true);
+                lo=distant.targets(std::vector<Counts>(flank.size(),k.front()));
+                check(lo[1]==Counts{2048,1024,128,128} && distant.spec(1)->right==16,
+                      "rear support widths did not scale with the particle");
+            }
+            {
+                auto g=guided;
+                g.D=316.2;g.lambda=.4;g.cap=4194304;
+                auto joint=large;
+                const double dt=180./g.groupIntervals();
+                std::vector<double> d{0.,dt*4096,dt*4150,dt*4223,dt*4224,175.,180.};
+                check(joint.fieldCenters(g,d).empty(),"unexpected proposal sharing");
+                joint.azimuthSpan=128;
+                auto c=joint.fieldCenters(g,d);
+                check(c.size()==d.size() && c.front()==-1. && c.back()==-1. && c[5]==-1. &&
+                      c[1]==c[2] && c[2]==c[3] && c[3]!=c[4] &&
+                      joint.fieldCenters(g,{d[2],d[4]})==std::vector<double>{c[2],c[4]} &&
+                      joint.fieldCenters(g,{0.,180.}).empty(),
+                      "fixed azimuth proposal moved at a new tile or a pole");
+                g.angleGroups=true;
+                check(g.groupStep()==48 && g.groupDivisor()==16 && g.groupAzimuthCenter(0.)==0. &&
+                      g.groupAzimuthCenter(175.)==175. && g.groupAzimuthCenter(180.)==180.,
+                      "outside the angular group domain");
+                std::vector<double> x;
+                for(int q=0;q<245;++q)x.push_back((49*400+q)*180./g.groupIntervals());
+                AngularControl p(true,g,x,true,true);
+                std::vector<Counts> k(x.size(),Counts{131072,8192,128,128});
+                auto a=p.targets(k);
+                check(a[0]==k[0] && a[48]==k[0] && a[49]==k[0] &&
+                      a[24]==Counts{65536,4096,128,128} &&
+                      a[1]==Counts{8192,2048,128,128} && p.spec(1)->pivot==24,
+                      "wrong three-support schedule");
+                for(size_t t=0;t<x.size();++t){
+                    const auto *v=p.spec(t);
+                    check(g.groupAzimuthCenter(x[t])==g.groupAzimuthCenter(x[v->left]) &&
+                          g.groupAzimuthCenter(x[t])==g.groupAzimuthCenter(x[v->right]),
+                          "different azimuth laws in one group");
+                }
+                k[4]={1048576,65536,1024,128};
+                auto b=p.targets(k);
+                check(b[24]==Counts{524288,32768,128,128} && b[0]==Counts{1048576,65536,128,128},
+                      "missing direct prefixes of the center");
+                p.reuseAvailable();
+                for(size_t t=0;t<k.size();++t){
+                    k[t][0]=p.spec(t)->logical;
+                    k[t][1]=p.spec(t)->logicalMiddle;
+                }
+                k[4][0]=g.cap;
+                check(p.targets(k)[4][0]==g.cap && !p.spec(4)->shared() &&
+                      !p.spec(4)->sharedMiddle(),"lost full fallback at cap");
+                // Shift the first detector with respect to the physical
+                // grid and remove a row in the middle of a group.
+                x.erase(x.begin(),x.begin()+7);
+                x.erase(x.begin()+113);
+                AngularControl shifted(true,g,x,true,true);
+                check(shifted.enabled(),"test grid has no angular support");
+                for(size_t t=0;t<x.size();++t){
+                    const auto *v=shifted.spec(t);
+                    check((t<113)==(v->left<113) && (t<113)==(v->right<113) &&
+                          g.groupIndex(x[t])==g.groupIndex(x[v->left]) &&
+                          g.groupIndex(x[t])==g.groupIndex(x[v->right]),"crossed group or gap");
+                }
+                g.D=112.2;
+                check(g.groupStep()==16 && g.groupDivisor()==8,"lower group width");
+                g.D=1000.;
+                check(g.groupStep()==48 && g.groupDivisor()==32,"upper group width");
+            }
+            check(guided.meshControl && guided.low==12 && guided.guideDepth()==guided.low &&
+                  guided.middle==24 && guided.depth==26 && guided.extra==192 &&
+                  guided.pairDepth()==2 && guided.controlScreen()==8.e-4 &&
+                  guided.guideScreen()==guided.controlScreen() && guided.middleFlux()==1.e-5 &&
+                  guided.middleArea()==2.e-5 && !guided.resolvedControl && !guided.columnControl &&
+                  guided.sideStart()>180. && !guided.apertureGuide() &&
+                  large.firstSample(guided,90.)==shortPrefix,
+                  "convex-file detector ladder");
+            check(trial.meshControl && trial.low==guided.low && trial.guideDepth()==guided.guideDepth() &&
+                  trial.seed!=guided.seed && trial.bins==0 && !guided.beamAzimuth({179.,180.}) &&
+                  guided.beamAzimuth({92.}) && !large.model(18).meshControl,
+                  "mesh pilot, active subset or short reference changed");
+            auto original=[](const Options& run){
+                const auto a=run.model(26);
+                check(!a.meshControl && a.low==6 && a.guideDepth()==4,
+                      "convex-file fallback changed");
+            };
+            auto variant=large;variant.uniformAzimuth=true;original(variant);
+            variant=large;variant.im=.00042407;original(variant);
+            variant=large;variant.phi=16;original(variant);
+            variant=large;variant.cpu=true;original(variant);
+            variant=large;variant.mixed=false;original(variant);
+            variant=large;variant.epsilon=.04;original(variant);
+            variant=large;variant.explicitAngles={0.,180.};variant.grid=2;original(variant);
+            // Hold a whole correction pair, leave an already completed row
+            // alone, and always advance at least one requested interval.
+            std::vector<Row> current(4);
+            current[0].counts={4096,256,128,128};
+            current[1].counts={4096,128,128,128};
+            current[2].counts={1024,128,128,128};
+            current[3].counts={8192,512,256,128};
+            std::vector<Counts> goals{{8192,512,256,256},{4096,256,128,128},
+                                     current[2].counts,current[3].counts};
+            const auto planned=goals;
+            check(groupIncidentPrefixes(current,goals)==1 && goals[0]==current[0].counts &&
+                  goals[1]==planned[1] && goals[2]==planned[2] && goals[3]==planned[3],
+                  "shared incidence group lost a correction");
+            current[1].counts=goals[1];
+            goals[0]=goals[1]=planned[0];
+            check(groupIncidentPrefixes(current,goals)==0 && goals[0]==planned[0] &&
+                  goals[1]==goals[0],"ready prefixes failed to advance together");
+            current[0].counts=current[1].counts=goals[0];
+            check(!groupIncidentPrefixes(current,goals),"settled rows were rescheduled");
+            large.cap=16777216;large.grid=4097;large.rounds=138;
+            check(!large.canGroupPrefixes(0,2048,2048) &&
+                  large.canGroupPrefixes(0,4096,2048) &&
+                  !large.canGroupPrefixes(69,4096,2048),"ignored remaining round budget");
             file.uniformAzimuth=true;
             check(!file.model(40).beamAzimuth(),"uniform file proposal");
             file.uniformAzimuth=false;

@@ -21,6 +21,131 @@ double compare(const Samples& x,const Samples& y){
     }
     return high;
 }
+void checkAngularPrefix(bool cpu){
+    // Difference two saved direct solutions. Only the lowest level
+    // changes between calls, so it must match the paired correction.
+    Model m{32.,11.25,.532,1.3116,0.,1e-7,.01,6,8,8,10,16,16,
+            330472,2048,!cpu,cpu,false};
+    auto engine=make(m,{90.,90.01,90.04});
+    bool rejected=false;
+    try {engine->proposals({90.02,90.02,90.02});}catch(const std::invalid_argument&){rejected=true;}
+    require(rejected,"enabled an incompatible guide");
+    engine->proposals({-1.,-1.,-1.});
+    engine->proposals({});
+    const Counts small{128,128,128,128},large{256,128,128,128};
+    engine->fill({small,small,small});
+    bool frozen=false;
+    try {engine->proposals({});}catch(const std::logic_error&){frozen=true;}
+    require(frozen,"changed importance distribution during a production shift");
+    Row left=engine->read(0),center=engine->read(1),right=engine->read(2);
+    {
+        ScoutClock shortTime, longTime;
+        const auto probes=engine->scout(128,{1,0,1},0,&shortTime);
+        require(shortTime.level[0].incidents==1024 && shortTime.level[1].incidents==1024 &&
+                shortTime.level[2].incidents==0,"wrong first pilot price");
+        require(probes.size()==3 && probes[1].low==Samples{} && probes[1].middle==Samples{},
+                "angular pilot included inactive rows");
+        const auto again=engine->scout(128,{1,0,1},128,&longTime);
+        for(const auto& step:longTime.level)
+            require(step.incidents==1024 && step.trace>=0. && step.field>=0.,
+                    "wrong pilot level price");
+        require(again[0].fine!=Samples{} && again[1].fine==Samples{},
+                "missing or extraneous unscreened pilot contribution");
+        require(compare(probes[0].low,again[0].low)<1.e-5,"unstable pilot shifts");
+        require(compare(probes[0].low,left.final)>1.e-5,"pilot did not use independent shifts");
+        require(engine->read(0).final==left.final && engine->read(1).counts==small,
+                "pilot modified production prefixes");
+        auto reference=make(m,{90.,90.01,90.04});
+        reference->fill({large,small,large});
+        engine->fill({large,small,large});
+        require(compare(reference->read(0).final,engine->read(0).final)<1.e-5,
+                "pilot changed subsequent production shifts");
+        // All three terms have a common length. Their sum should differ
+        // from the production result only because the shifts are different.
+        auto q=probes[0].low;
+        for(int k=0;k<8;++k)for(int j=0;j<16;++j)
+            q[k][j]+=probes[0].middle[k][j]+again[0].fine[k][j];
+        require(compare(q,left.final)>1.e-5,"reused a production prefix for pilot");
+    }
+    engine->fill({large,small,large});
+    const auto a=engine->read(0),b=engine->read(2);
+    AngularPrefix p{128,256,0,2,.25};
+    const auto shared=engine->read(1,&p);
+    for(auto fld:{&Row::final,&Row::deeper}){
+        for(int k=0;k<8;++k)for(int j=0;j<16;++j)
+            (center.*fld)[k][j]+=.75*((a.*fld)[k][j]-(left.*fld)[k][j])+
+                                 .25*((b.*fld)[k][j]-(right.*fld)[k][j]);
+        require(compare(center.*fld,shared.*fld)<1.e-12,"mismatched angular control term");
+    }
+    require(shared.counts==large && engine->read(1).counts==small,"angular prefix changed a direct count");
+    p.logical=p.direct;
+    const auto saved=engine->read(0,&p);
+    require(saved.counts==small && compare(saved.final,left.final)==0. &&
+            saved.variation==left.variation,"extra anchor work changed a settled row");
+    bool missing=false;
+    p.logical=512;
+    try {engine->read(1,&p);}catch(const std::out_of_range&){missing=true;}
+    require(missing,"used an absent angular prefix");
+    // At fixed low order, advancing only the middle order changes
+    // precisely the paired term. Test both terms separately and together.
+    const Counts two{256,256,128,128};
+    engine->fill({two,small,two});
+    const auto fullL=engine->read(0),fullR=engine->read(2);
+    for(bool useLow:{false,true}){
+        p={128,useLow?256:128,0,2,.25,128,256};
+        if(!useLow){
+            // Increasing only the middle target cannot exceed the low
+            // target at the same detector.
+            bool rejected=false;
+            try{engine->read(1,&p);}catch(const std::logic_error&){rejected=true;}
+            require(rejected,"middle target exceeds low target");
+            engine->fill({two,large,two});
+            p.direct=p.logical=256;
+        }
+        AngularPrefix shortTerm{p.direct,p.direct,1,1,0.,128,128};
+        auto expected=engine->read(1,&shortTerm);
+        const auto result=engine->read(1,&p);
+        require(result.counts==two,"logical paired counts missing");
+        for(auto fld:{&Row::final,&Row::deeper}){
+            const auto& x=(useLow?left:a).*fld;
+            const auto& y=(useLow?right:b).*fld;
+            for(int k=0;k<8;++k)for(int j=0;j<16;++j)
+                (expected.*fld)[k][j]+=.75*((fullL.*fld)[k][j]-x[k][j])+
+                                        .25*((fullR.*fld)[k][j]-y[k][j]);
+            require(compare(expected.*fld,result.*fld)<1.e-12,"middle increment was not paired");
+        }
+    }
+    AngularPrefix original{128,128,0,0,0.,128,128};
+    const auto originalRow=engine->read(0,&original);
+    require(compare(originalRow.final,left.final)==0. && originalRow.variation==left.variation,
+            "longer paired prefixes changed the selected anchor estimate");
+    // Compare the entire quadratic increment, for both inexpensive terms,
+    // to independent differences of ordinary full rows. The third anchor
+    // has exactly half the support at the interval ends.
+    auto other=make(m,{90.,90.01,90.02,90.04});
+    const Counts longPair{512,512,128,128};
+    other->fill({small,small,small,small});
+    const auto lo=other->read(0),c0=other->read(2),hi=other->read(3);
+    auto direct=other->read(1);
+    other->fill({two,small,two,two});
+    const auto cl=other->read(0),cc=other->read(2),cr=other->read(3);
+    other->fill({longPair,small,two,longPair});
+    const auto full0=other->read(0),full3=other->read(3);
+    AngularPrefix quadratic{128,512,0,3,.25,128,512,2,.5};
+    const auto corrected=other->read(1,&quadratic);
+    for(auto fld:{&Row::final,&Row::deeper}){
+        for(int k=0;k<8;++k)for(int j=0;j<16;++j){
+            const auto v=[&](const Row& x){return (x.*fld)[k][j];};
+            const double curv=v(cc)-v(c0)-.5*((v(cl)-v(lo))+(v(cr)-v(hi)));
+            (direct.*fld)[k][j]+=.75*(v(full0)-v(lo))+.25*(v(full3)-v(hi))+.75*curv;
+        }
+        require(compare(direct.*fld,corrected.*fld)<1.e-12,"curvature used unequal matched prefixes");
+    }
+    quadratic.pivotWeight=0.;
+    bool invalid=false;
+    try {other->read(1,&quadratic);}catch(const std::logic_error&){invalid=true;}
+    require(invalid,"accepted singular angular midpoint");
+}
 void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solidH=0.,bool large=false,
           bool column=false){
     Model m{32.,11.25,.532,1.3116,loss,1e-7,.024,6,std::min(12,n),n,n+2,
@@ -174,10 +299,43 @@ void test(int n,int phi,double loss,bool cpu,bool mixed,int habit=1,double solid
     require(delta<((mixed&&!cpu)?5e-5:5e-10),"paired coherent field changed");
 }
 }
+void testProposals(){
+    Model m{32.,11.25,.532,1.3116,0.,1e-7,.01,6,8,8,18,32,16,
+            330472,2048,true,false};
+    m.angleAuto=m.previewAzimuth=true;
+    const std::vector<double> x{0.,70.,171.,171.01,180.};
+    const std::vector<double> centers{-1.,-1.,171.005,171.005,-1.};
+    const std::vector<uint8_t> selected{0,1,1,1,0};
+    auto engine=make(m,x);
+    auto fail=[&](std::vector<double> p){
+        try {engine->proposals(p);}catch(const std::invalid_argument&){return true;}
+        return false;
+    };
+    require(fail({0.})&&fail({1.,-1.,-1.,-1.,-1.})&&fail({-1.,-1.,-1.,-1.,179.})&&
+            fail({-1.,-1.,-1.,-2.,-1.}),"invalid alternate guide accepted");
+    const auto a=engine->scout(128,selected,128);
+    engine->proposals(centers);
+    const auto b=engine->scout(128,selected,128);
+    engine->proposals({});
+    const auto c=engine->scout(128,selected,128);
+    require(compare(a[1].low,b[1].low)<1.e-5 && compare(a[2].low,b[2].low)>1.e-5 &&
+            compare(a[2].low,c[2].low)<1.e-5,"incorrect pilot proposal routing");
+    engine->proposals(centers);
+    m.proposalAngles=centers;
+    auto fresh=make(m,x);
+    const std::vector<Counts> targets(x.size(),{128,128,128,128});
+    engine->fill(targets);fresh->fill(targets);
+    for(int i=0;i<int(x.size());++i)
+        require(compare(engine->read(i).final,fresh->read(i).final)<1.e-5 &&
+                compare(engine->read(i).deeper,fresh->read(i).deeper)<1.e-5,
+                "new transport changed a locked guide");
+}
 int main(int argc,char**argv){
     bool cpu=argc>1&&std::string(argv[1])=="cpu";
+    checkAngularPrefix(cpu);
     test(8,16,0.,cpu,false);
     if(cpu)return 0;
+    testProposals();
     test(12,32,.00042407,false,true);
     test(18,16,0.,false,true);
     test(26,32,1.4898e-9,false,true);

@@ -1,5 +1,6 @@
 #pragma once
 #include "Diagnostics.h"
+#include "AzimuthOrbit.h"
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -63,6 +64,16 @@ struct Options {
     bool joinDepth=false,shortPilot=false,independentDepth=false;
     bool uniformAzimuth=false;
     bool classicAzimuth=false;
+    bool angleControl=false;
+    bool pairMiddle=false;
+    bool pairRear=false;
+    bool angleGroups=false;
+    bool angleAuto=false;
+    bool orientationAuto=false;
+    bool facetPower=false;
+    bool fieldBlocks=false;
+    bool phaseGroups=false;
+    int azimuthSpan=0;
     bool mixed=true,cpu=false,checkpoint=false,finalChecks=true,explicitStart=false;
     fs::path out,importTiles;
     std::string priorIdentity;
@@ -103,8 +114,9 @@ struct Options {
         }
         return kind==1?std::hypot(H,D):D;
     }
-    int beta()const{return kind==0||kind==2?1:2;}
-    int gamma()const{return kind==0?1:6;}
+    AzimuthOrbit orbit()const{return AzimuthOrbit::forKind(kind);}
+    int beta()const{return orbit().horizontal?2:1;}
+    int gamma()const{return orbit().order;}
     const char* habit()const{
         switch(kind){
             case 2:return "bullet";
@@ -168,12 +180,53 @@ struct Options {
     // every output row is direct. Keep extra room for independent shifts
     // on a dense rear cone. This is not a familywise confidence guarantee.
     double statBudget()const{return (b>=145.?.40:.53)*epsilon;}
+    bool shareTrace(const Model& m)const{
+        // The large-plate cost is often in the higher corrections. A
+        // low-prefix barrier needlessly delays those separate refinements.
+        return m.meshControl || (tail && epsilon==.01 && m.beamAzimuth() &&
+               m.depth<=40 && (kind==2 || kind==4 || (kind==1 && H>=D)));
+    }
+    // At fixed depth a row can advance each of its four dyadic prefixes
+    // from 128 to cap at most log2(cap/128) times. A shared trace can
+    // require extra controller passes. Leave enough passes for ordinary
+    // refinement of all remaining tiles at the current depth and width.
+    bool canGroupPrefixes(int used,int completed,int tileWidth)const{
+        int passes=1;
+        for(int n=128;n<cap;n*=2)passes+=4;
+        const auto tiles=(grid-completed+tileWidth-1)/tileWidth;
+        return rounds-used>int64_t(tiles)*passes;
+    }
+    // With both increments coupled, do not stop a guided mesh detector
+    // before its low prefix is long enough to reuse its two anchors.
+    static constexpr int angularMinimum=2048;
     int guidedStart(const Model& m)const{
         // On dense grids eight short shifts occasionally agree before
         // the first level resolves the broad side-scattering lobes.
         if(epsilon>.01 || !m.beamAzimuth())return 1024;
         if(!m.mesh())return std::min(cap,8192);
+        // A selected common guide can correlate deceptively quiet
+        // neighbouring rows. The adaptive survey may change its choice
+        // with hardware timings. Protect both candidates identically,
+        // before any production value is observed.
+        if(orientationAuto && m.meshControl)return std::min(cap,2*angularMinimum);
+        if(pairMiddle && !angleAuto && m.meshControl)return std::min(cap,angularMinimum);
         return m.resolvedControl ? std::min(cap,4096) : 1024;
+    }
+    // A group index is a function of the physical angle alone. Never
+    // recenter the density on the list of detectors still being refined.
+    // This also keeps angular-control anchors paired across memory retries.
+    std::vector<double> fieldCenters(const Model& m,const std::vector<double>& x)const{
+        if(!azimuthSpan || !m.beamAzimuth(x))return {};
+        const double steps=m.groupIntervals();
+        if(!std::isfinite(steps) || steps<=0.)
+            throw std::invalid_argument("invalid angular scale for the beam proposal");
+        const double dx=180./steps;
+        std::vector<double> ans(x.size(),-1.);
+        for(size_t h=0;h<x.size();++h)if(m.guides(x[h])){
+            const double start=std::floor(std::round(x[h]/dx)/azimuthSpan)*azimuthSpan;
+            ans[h]=std::clamp(dx*(start+.5*(azimuthSpan-1)),m.beamFirst(),m.beamLast());
+        }
+        return ans;
     }
     Counts firstSample(const Model& m,double theta)const{
         // Extend just the cheap prefix. The three corrections and the
@@ -223,7 +276,22 @@ struct Options {
             }
             m.guideAzimuth=first<grid && m.guides(angle(first));
             if(m.guideAzimuth && angle(first)>m.apertureLast)m.apertureLast=-1.;
+            // Choose this once from the entire requested grid, before the
+            // depth pilot. Late narrow peaks in convex files can otherwise
+            // enter the field without entering the detector proposal. Keep
+            // the same screen and proposal in all paired prefix differences.
+            if(m.guideAzimuth && kind==0 && n>=24 && epsilon<=.01 &&
+               m.largeClearIce() && D>=256.*lambda && tau==1.e-7){
+                m.low=12;
+                m.meshControl=true;
+                m.angleGroups=angleGroups;
+            }
         }
+        m.angleAuto=angleAuto;
+        m.facetPower=facetPower;
+        m.fieldBlocks=fieldBlocks;
+        m.phaseGroups=phaseGroups;
+        m.previewAzimuth=tail && !pilot && !uniformAzimuth && !classicAzimuth;
         return m;
     }
     Options(int argc,char**argv){
@@ -302,9 +370,22 @@ struct Options {
             else if(k=="--trace-cutoff-jones")tau=real();
             else if(k=="--prism-precision"){auto v=text();check(v=="double"||v=="mixed","precision");mixed=v=="mixed";}
             else if(k=="--batch")batchLimit=integer(1,4096);
-            else if(k=="--prism-tile"){tile=integer(1,2048);customTile=true;}
+            else if(k=="--prism-tile"){tile=integer(1,8192);customTile=true;}
             else if(k=="--prism-independent-depth")independentDepth=true;
             else if(k=="--prism-uniform-azimuth")uniformAzimuth=true;
+            else if(k=="--prism-angle-control")angleControl=true;
+            else if(k=="--prism-angle-auto")angleAuto=true;
+            else if(k=="--prism-auto-orientations")orientationAuto=true;
+            else if(k=="--prism-facet-power")facetPower=true;
+            else if(k=="--prism-field-blocks")fieldBlocks=true;
+            else if(k=="--prism-phase-groups")phaseGroups=fieldBlocks=true;
+            else if(k=="--prism-azimuth-span")azimuthSpan=integer(2,256);
+            else if(k=="--prism-angle-rear")pairRear=true;
+            else if(k=="--prism-angle-groups")angleGroups=true;
+            else if(k=="--prism-angle-levels"){
+                pairMiddle=integer(1,2)==2;
+                angleControl=true;
+            }
             else if(k=="--prism-classic-azimuth")classicAzimuth=true;
             else if(k=="--prism-join-depth")joinDepth=true;
             else if(k=="--prism-short-pilot")shortPilot=true;
@@ -370,9 +451,57 @@ struct Options {
             check(std::isfinite(n)&&n<=999999,"angular grid too large");
             grid=(a==b)?1:1+std::max(32,int(n));
         }else grid=static_cast<int>(explicitAngles.size());
+        check(!angleControl || (epsilon==.01 && kind==0 && model(maxDepth).meshControl &&
+                               cap>2048 && tile>=17 && grid>=17),
+              "--prism-angle-control requires a large weakly absorbing convex file, "
+              "mixed CUDA --prism-depth-tail at 1%, at least 17 detectors and a sample cap above 2048");
+        check(!pairMiddle || (tile>=33 && grid>=33),
+              "--prism-angle-levels 2 requires at least 33 detectors per tile and grid");
+        check(!pairRear || pairMiddle,
+              "--prism-angle-rear requires --prism-angle-levels 2");
+        check(!angleGroups || (pairMiddle && tile>=2*model(maxDepth).groupStep()+1 &&
+                               std::isfinite(model(maxDepth).groupIntervals())),
+              "--prism-angle-groups requires --prism-angle-levels 2 and a tile of at least two group spans plus one");
+        angleAuto|=orientationAuto;
+        if(angleAuto){
+            check(!angleControl && !pairRear && !angleGroups && !checkpoint,
+                  "--prism-angle-auto requires a fresh run without fixed angular controls or checkpoints");
+            angleControl=pairMiddle=true;
+        }
+        check(tile<=2048 || (pairMiddle && memory>=1024),
+              "tiles above 2048 require --prism-angle-levels 2 or --prism-angle-auto and --fullauto-memory-mib >= 1024");
         check(importTiles.empty() || checkpoint,"--prism-import-tiles requires --checkpoint");
+        check(!fieldBlocks || !checkpoint,"--prism-field-blocks currently requires no checkpoints");
+        check(!phaseGroups || (kind!=1 && (cpu || (mixed && model(maxDepth).phi==32))),
+              "--prism-phase-groups requires a convex mesh, droxtal or bullet and CPU or mixed CUDA with 32 azimuths");
+        check(!azimuthSpan || (!angleAuto && !angleGroups && !checkpoint &&
+                  tail && !cpu && mixed && !classicAzimuth && !uniformAzimuth && model(maxDepth).phi==32),
+              "--prism-azimuth-span requires a fresh mixed CUDA depth-tail run, 32 azimuths, "
+              "and no other azimuth policy or automatic angular survey");
         priorIdentity=digest(std::string(scheme)+" "+femRevision+" "+tileRelease+sig.substr(prefixBytes));
         identity=digest(sig);
     }
 };
+
+// Each angular row has its own accuracy test and four target counts.
+// While some rows are only refining a correction, hold the rows that
+// would start a longer low-order prefix. They can then share the next
+// incidence trace. A held row keeps all four counts together, so no
+// difference is ever formed against a missing lower-level prefix.
+template<class RowType>
+inline int groupIncidentPrefixes(const std::vector<RowType>& rows,std::vector<Counts>& targets){
+    check(rows.size()==targets.size(),"inconsistent angular prefix plan");
+    int next=0;
+    for(size_t i=0;i<rows.size();++i)
+        if(targets[i]!=rows[i].counts && (!next || targets[i][0]<next))next=targets[i][0];
+    if(next<2048)return 0;
+    int held=0;
+    for(size_t i=0;i<rows.size();++i){
+        if(targets[i][0]>next && targets[i]!=rows[i].counts){
+            targets[i]=rows[i].counts;
+            ++held;
+        }
+    }
+    return held;
+}
 }
